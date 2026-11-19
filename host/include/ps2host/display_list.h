@@ -178,6 +178,13 @@ struct ListBlendOptions {
     // (its lights) blended in a line.
     bool world_heading = false;
     float world_share = 0.7f;
+    // Only a camera that moved this much (its view's move, a share of a
+    // cut's: ListBlend::view) is blended in the world: a camera creeping on
+    // (the player walking, its follow) moves every row about as much
+    // through any camera - the test tells nothing, a row taken for the
+    // wrong camera's threw a thing across the picture - and in a line its
+    // small move is right. A slow mouse turn is ~0.24, a fast one past 1.
+    float world_least = 0.02f;
 };
 
 struct ListBlend {

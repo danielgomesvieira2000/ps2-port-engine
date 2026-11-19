@@ -386,6 +386,7 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
 // The plan whose cameras this list's things are judged by (PlanListBlend sets it: none, not in the world).
 thread_local const ListBlendPlan* t_world = nullptr;
 
+
 // This step's matched things' rows in the world, by their first UNPACK's
 // words: how many were seen, and how many of each row a camera carried (by
 // camera) - for a thing new this step, its rows by its kind's (WorldNew).
@@ -435,6 +436,13 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
         if (size <= 0.0f) continue;
         const float moved = Length4(dm) / size;
         if (lights(r)) continue;            // (its lights: in a line, whatever they do)
+        // A row that hardly moved (a camera creeping on as the player walks,
+        // a float's last bits) tells no camera from another: its world column
+        // "hardly changes" through any of them, and a clip row or one of no
+        // camera's at all was taken for the screen's - shown through an inverse
+        // not its own, a thing across the street (File #2, walking, 2026-11-19).
+        // In a line it is right as it is.
+        if (moved < 1e-3f) continue;
         if (moved > 0.02f) ++moving;
         float best = 1e30f;
         int camera = -1;
@@ -1176,7 +1184,7 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
             bool view_cut = ViewJumps(a.words, ca, sa[best].first, b.words, cb, s, o.jump, o.view_first,
                                       o.view_axes_end, o.view_end, &r.view);
             // In the world: the cameras and their move (a still camera: as before, nothing in the world).
-            if (!o.world_cameras.empty() && r.view > 1e-4f &&
+            if (!o.world_cameras.empty() && r.view > std::max(1e-4f, o.world_least) &&
                 WorldCameras(a.words, ca, sa[best].first, b.words, cb, s, o, plan)) {
                 t_world = &plan;
                 world_turned = true;
