@@ -503,8 +503,22 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
     // pictures. As before, then (the room's things are wholly a camera's).
     // In the world when most of its moving rows are (world_share; all of
     // them without the heading camera): the others by their nearest row's
-    // camera - a bone animated past the loose test is a bone still.
-    const bool whole = from.heading ? unfit_places == 0 && float(moving - others) >= o.world_share * float(moving)
+    // camera when that is the heading's - a bone animated past the loose
+    // test is a bone still. One by a screen's or a clip's row fitting
+    // neither is no bone (a direction of the thing's own, given the
+    // screen's camera, swung across the picture aiming): the thing stays out.
+    u32 fills = 0;
+    for (u32 r = 0; r < n && from.heading; ++r) {
+        if (!unfit[r]) continue;
+        u32 near = ~0u;
+        for (u32 q = 1; q < n && near == ~0u; ++q) {
+            if (r >= q && carried_by[r - q] != ~0u) near = carried_by[r - q];
+            else if (r + q < n && carried_by[r + q] != ~0u) near = carried_by[r + q];
+        }
+        if (near == heading) ++fills;
+    }
+    const bool whole = from.heading ? unfit_places == 0 && fills == others &&
+                                          float(moving - others) >= o.world_share * float(moving)
                                     : others == 0;
     if (!whole || plan.world.size() == start) {
         plan.world.resize(start);
@@ -518,7 +532,7 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
             if (r >= q && carried_by[r - q] != ~0u) near = carried_by[r - q];
             else if (r + q < n && carried_by[r + q] != ~0u) near = carried_by[r + q];
         }
-        if (near == ~0u) continue;
+        if (near == ~0u || near != heading) continue;
         float ma[4], mb[4];
         for (u32 k = 0; k < 4; ++k) {
             ma[k] = Float(a[x.at + 1 + 4 * r + k]);
