@@ -159,6 +159,25 @@ struct ListBlendOptions {
     // port tells its own cuts (a snap) apart.
     bool world_turns = false;
     float world_most = 1.05f;
+    // The camera (of world_cameras, by its place there) whose lanes 0, 1 and
+    // 3 are the view's x, y and depth, scaled - a perspective's clip matrix
+    // (Outbreak's 1: rows 7-10). Set, the move is the view's (V_a^-1 V_b,
+    // rigid), and each camera's projection (the camera times V^-1) blended
+    // in a line: a zoom (MODERN's aim, the field of view easing in) blends
+    // too, where C_a^-1 C_b was no turn and the step a cut. -1: the cameras'
+    // move as they are (a zoom no world).
+    int world_view = -1;
+    // With world_view: one more camera, the view's heading alone - a turn
+    // about the world's y by the view's forward's bearing, no tilt, no move.
+    // Outbreak's characters' bones (992-word headers, rows 24 on) are in a
+    // frame turned so: each step's bones the last's turned by the camera's
+    // own turn (35 degrees a step) and their animation. Its rows judged
+    // more loosely (their animation changes them too: within half their
+    // move), and a thing is in the world when most of its moving rows are
+    // (world_share): the rest by the camera of their nearest row, step_rows
+    // (its lights) blended in a line.
+    bool world_heading = false;
+    float world_share = 0.7f;
 };
 
 struct ListBlend {
@@ -222,7 +241,20 @@ struct ListBlendPlan {
     struct Camera {
         float a[16], b[16];
         float inverse_a[16], inverse_b[16];
+        float projection_a[16], projection_b[16];   // the camera times V^-1 (world_view), else a, a
     };
+    float view_a[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};   // the older view (identity: none)
+    // The heading camera's (world_heading: the last of `cameras`): its bearing in the two steps.
+    bool heading = false;
+    float heading_a = 0.0f, heading_b = 0.0f;
+    // The camera's place in the world in the two steps (world_view: -R^T t of the view).
+    bool placed = false;
+    float eye_a[3] = {0, 0, 0}, eye_b[3] = {0, 0, 0};
+    // The camera's place in a line between them (its turn as the screw's)
+    // where the screw's path strays from it: a camera moving in on the
+    // player as it aims turned about an axis far away, its place swung on a
+    // wide arc through the player's body between steps.
+    bool straight = false;
     std::vector<Camera> cameras;
     float axis[3] = {0, 0, 1}, point[3] = {0, 0, 0}, angle = 0.0f, slide = 0.0f, move[3] = {0, 0, 0};
     struct WorldRow {

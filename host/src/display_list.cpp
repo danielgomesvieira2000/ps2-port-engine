@@ -174,6 +174,13 @@ float Length4(const float* v) {
     return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
 }
 
+/* The heading camera at a bearing: a turn about y by -bearing. */
+void HeadingCamera(float bearing, float* out) {
+    const float c = std::cos(-bearing), sn = std::sin(-bearing);
+    const float m[16] = {c, 0, -sn, 0, 0, 1, 0, 0, sn, 0, c, 0, 0, 0, 0, 1};
+    std::memcpy(out, m, sizeof m);
+}
+
 /* The camera's move `t` of the way (ListBlendPlan's screw): a 4x4. */
 void ScrewAt(const ListBlendPlan& plan, float t, float* out) {
     const float* u = plan.axis;
@@ -190,6 +197,14 @@ void ScrewAt(const ListBlendPlan& plan, float t, float* out) {
         out[4 * i + 3] = 0.0f;
     }
     out[15] = 1.0f;
+    if (plan.straight) {
+        // The eye in a line: the move takes the eye at t to the older eye
+        // (V_t = V_a D(t), V_a's eye V_a^-1's 0) - D(t) x = R(t) x + e_a - R(t) e_t.
+        float e[3];
+        for (int i = 0; i < 3; ++i) e[i] = plan.eye_a[i] + t * (plan.eye_b[i] - plan.eye_a[i]);
+        for (int i = 0; i < 3; ++i)
+            out[12 + i] = plan.eye_a[i] - (r[3 * i] * e[0] + r[3 * i + 1] * e[1] + r[3 * i + 2] * e[2]);
+    }
 }
 
 /* The cameras of the camera's segment (ListBlendOptions::world_cameras) in
@@ -220,7 +235,62 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
     }
     if (plan.cameras.empty()) return false;
     float d[16];
-    MatMul(plan.cameras[0].inverse_a, plan.cameras[0].b, d);
+    const bool by_view = o.world_view >= 0 && size_t(o.world_view) < plan.cameras.size();
+    if (by_view) {
+        // The view from the clip camera's lanes: x and y scaled (normalised
+        // by their axes' length), depth as it is; then each camera's
+        // projection, the camera times the view's inverse.
+        float va[16], vb[16];
+        const auto view_of = [](const float* k, float* v) {
+            const int lanes[3] = {0, 1, 3};
+            for (int i = 0; i < 3; ++i) {
+                const int l = lanes[i];
+                const float n = std::sqrt(k[l] * k[l] + k[4 + l] * k[4 + l] + k[8 + l] * k[8 + l]);
+                for (int c = 0; c < 4; ++c) v[4 * c + i] = n > 0.0f ? k[4 * c + l] / n : 0.0f;
+            }
+            for (int c = 0; c < 4; ++c) v[4 * c + 3] = c == 3 ? 1.0f : 0.0f;
+        };
+        view_of(plan.cameras[size_t(o.world_view)].a, va);
+        view_of(plan.cameras[size_t(o.world_view)].b, vb);
+        float ia[16], ib[16];
+        if (!MatInvert(va, ia) || !MatInvert(vb, ib)) return false;
+        MatMul(ia, vb, d);
+        std::memcpy(plan.view_a, va, sizeof va);
+        for (ListBlendPlan::Camera& c : plan.cameras) {
+            MatMul(c.a, ia, c.projection_a);
+            MatMul(c.b, ib, c.projection_b);
+        }
+        // (the eye: -R^T t, R the view's turn, t its move - column-major, R(i, j) = v[4 j + i])
+        const auto eye_of = [](const float* v, float* e) {
+            for (int j = 0; j < 3; ++j) e[j] = -(v[4 * j + 0] * v[12] + v[4 * j + 1] * v[13] + v[4 * j + 2] * v[14]);
+        };
+        eye_of(va, plan.eye_a);
+        eye_of(vb, plan.eye_b);
+        plan.placed = true;
+        plan.heading = false;
+        if (o.world_heading) {
+            // (the view's forward in the world: its third row)
+            plan.heading_a = std::atan2(va[2], va[10]);
+            plan.heading_b = std::atan2(vb[2], vb[10]);
+            ListBlendPlan::Camera h;
+            HeadingCamera(plan.heading_a, h.a);
+            HeadingCamera(plan.heading_b, h.b);
+            if (!MatInvert(h.a, h.inverse_a) || !MatInvert(h.b, h.inverse_b)) return false;
+            std::memcpy(h.projection_a, h.a, sizeof h.a);
+            std::memcpy(h.projection_b, h.b, sizeof h.b);
+            plan.cameras.push_back(h);
+            plan.heading = true;
+        }
+    } else {
+        MatMul(plan.cameras[0].inverse_a, plan.cameras[0].b, d);
+        const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        std::memcpy(plan.view_a, identity, sizeof identity);
+        plan.placed = false;
+        for (ListBlendPlan::Camera& c : plan.cameras) {
+            std::memcpy(c.projection_a, c.a, sizeof c.a);
+            std::memcpy(c.projection_b, c.a, sizeof c.a);
+        }
+    }
     // Rigid: its turn orthonormal, its last row 0 0 0 1.
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) {
@@ -232,8 +302,9 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
     if (std::fabs(d[3]) > 1e-4f || std::fabs(d[7]) > 1e-4f || std::fabs(d[11]) > 1e-4f ||
         std::fabs(d[15] - 1.0f) > 1e-4f)
         return false;
-    // Every camera the same move (the clip's and the screen's: one view).
-    for (size_t c = 1; c < plan.cameras.size(); ++c) {
+    // Every camera the same move (the clip's and the screen's: one view) - by
+    // the view, each its own projection.
+    for (size_t c = 1; c < plan.cameras.size() && !by_view; ++c) {
         float e[16];
         MatMul(plan.cameras[c].inverse_a, plan.cameras[c].b, e);
         for (int k = 0; k < 16; ++k)
@@ -268,6 +339,25 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
         }
         plan.slide = along;
     }
+    // The screw's eye half way against the eye in a line: strayed by more than
+    // a quarter of the eye's way (a move in, as aiming, about a far axis) - in
+    // a line (an orbit's arc strays 8% of its chord at 35 degrees: kept).
+    plan.straight = false;
+    if (plan.placed && plan.angle > 0.0f) {
+        float half[16], inverse[16];
+        ScrewAt(plan, 0.5f, half);
+        if (MatInvert(half, inverse)) {
+            float ea[4] = {plan.eye_a[0], plan.eye_a[1], plan.eye_a[2], 1.0f}, es[4];
+            MatVec(inverse, ea, es);
+            float stray = 0.0f, way = 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                const float line = 0.5f * (plan.eye_a[i] + plan.eye_b[i]);
+                stray += (es[i] - line) * (es[i] - line);
+                way += (plan.eye_b[i] - plan.eye_a[i]) * (plan.eye_b[i] - plan.eye_a[i]);
+            }
+            plan.straight = std::sqrt(stray) > 0.25f * std::sqrt(way) + 1e-3f;
+        }
+    }
     // ...made again at t = 1, or none.
     float back[16];
     ScrewAt(plan, 1.0f, back);
@@ -276,6 +366,20 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
             plan.cameras.clear();
             return false;
         }
+    // ...and every camera made again at t = 1 (its projection b, the view a moved all the way).
+    for (size_t ci = 0; ci < plan.cameras.size() - (plan.heading ? 1 : 0); ++ci) {
+        const ListBlendPlan::Camera& c = plan.cameras[ci];
+        float vt[16], cam[16];
+        MatMul(plan.view_a, back, vt);
+        MatMul(c.projection_b, vt, cam);
+        float most = 0.0f;
+        for (int k = 0; k < 16; ++k) most = std::max(most, std::fabs(c.b[k]));
+        for (int k = 0; k < 16; ++k)
+            if (std::fabs(cam[k] - c.b[k]) > 1e-3f * most) {
+                plan.cameras.clear();
+                return false;
+            }
+    }
     return true;
 }
 
@@ -299,14 +403,22 @@ thread_local std::unordered_map<u32, WorldKind> t_world_kinds;
    turning. A row as the camera's own (identical camera rows, the camera's
    segment): skipped here, planned apart. */
 void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>& b, const Code& y,
-               ListBlendPlan& plan, std::vector<u8>& rows, u32 segment) {
+               ListBlendPlan& plan, std::vector<u8>& rows, u32 segment, const ListBlendOptions& o) {
     const ListBlendPlan& from = *t_world;
     const u32 n = y.words / 4;
     rows.assign(n, 0);
     const size_t start = plan.world.size();
-    u32 others = 0;     // rows that moved and are no camera's
+    u32 others = 0, moving = 0, unfit_places = 0;     // rows that moved and are no camera's; rows that moved; places of them
     static thread_local std::vector<u32> carried_by;
+    static thread_local std::vector<u8> unfit;
     carried_by.assign(n, ~0u);
+    unfit.assign(n, 0);
+    const auto lights = [&](u32 r) {
+        for (const auto& q : o.step_rows)
+            if (q.words == y.words && r >= q.first_row && r < q.end_row) return true;
+        return false;
+    };
+    const size_t heading = from.heading ? from.cameras.size() - 1 : ~size_t(0);
     for (u32 r = 0; r < n; ++r) {
         float ma[4], mb[4];
         bool ok = true, same = true;
@@ -322,7 +434,9 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
         const float size = std::max(Length4(ma), Length4(mb));
         if (size <= 0.0f) continue;
         const float moved = Length4(dm) / size;
-        float best = 0.1f * moved;
+        if (lights(r)) continue;            // (its lights: in a line, whatever they do)
+        if (moved > 0.02f) ++moving;
+        float best = 1e30f;
         int camera = -1;
         float best_a[4], best_b[4];
         for (size_t c = 0; c < from.cameras.size(); ++c) {
@@ -332,8 +446,28 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
             const float dw[4] = {wb[0] - wa[0], wb[1] - wa[1], wb[2] - wa[2], wb[3] - wa[3]};
             const float wsize = std::max(Length4(wa), Length4(wb));
             if (wsize <= 0.0f) continue;
-            const float changed = Length4(dw) / wsize;
-            if (changed < best) {
+            float relative = Length4(dw) / wsize;
+            // A place (its w not 0) by a camera with a place of its own: its
+            // move against its distance from the eye, not from the world's
+            // middle - a small value through the clip camera's inverse lands
+            // near the eye, far from the middle (1,500 away), and a texture's
+            // cell (0.75 to 0, 1/8s) changing "hardly moved": the picture
+            // white for one picture (File #2's street).
+            if (from.placed && c != heading && std::fabs(wa[3]) > 1e-3f && std::fabs(wb[3]) > 1e-3f) {
+                if (std::fabs(wa[3] - wb[3]) > 0.01f * std::max(std::fabs(wa[3]), std::fabs(wb[3]))) continue;
+                float pa[3], pb[3], da = 0.0f, db = 0.0f, d = 0.0f;
+                for (int k = 0; k < 3; ++k) {
+                    pa[k] = wa[k] / wa[3];
+                    pb[k] = wb[k] / wb[3];
+                    da += (pa[k] - from.eye_a[k]) * (pa[k] - from.eye_a[k]);
+                    db += (pb[k] - from.eye_b[k]) * (pb[k] - from.eye_b[k]);
+                    d += (pb[k] - pa[k]) * (pb[k] - pa[k]);
+                }
+                relative = std::sqrt(d) / std::max(std::sqrt(std::max(da, db)), 1e-3f);
+            }
+            // (within a tenth of the row's move; the heading's, half: its animation too)
+            const float changed = relative / ((c == heading ? 0.5f : 0.1f) * std::max(moved, 1e-12f));
+            if (changed < 1.0f && changed < best) {
                 best = changed;
                 camera = int(c);
                 std::memcpy(best_a, wa, sizeof wa);
@@ -341,7 +475,15 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
             }
         }
         if (camera < 0) {
-            if (moved > 0.02f) ++others;
+            if (moved > 0.02f) {
+                ++others;
+                unfit[r] = 1;
+                // (a place - w 1 - fitting no camera: no neighbour's camera
+                // makes it one; File #1's bones' places, in a frame of their
+                // own, given the heading's put a character's vertices across
+                // the room)
+                if (ma[3] == 1.0f || mb[3] == 1.0f) ++unfit_places;
+            }
             continue;
         }
         ListBlendPlan::WorldRow w;
@@ -359,10 +501,37 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
     // turns with the camera) had its matrices turned in the world while the
     // rest went in a straight line - a gun laid across the street for two
     // pictures. As before, then (the room's things are wholly a camera's).
-    if (others) {
+    // In the world when most of its moving rows are (world_share; all of
+    // them without the heading camera): the others by their nearest row's
+    // camera - a bone animated past the loose test is a bone still.
+    const bool whole = from.heading ? unfit_places == 0 && float(moving - others) >= o.world_share * float(moving)
+                                    : others == 0;
+    if (!whole || plan.world.size() == start) {
         plan.world.resize(start);
         rows.assign(n, 0);
         return;
+    }
+    for (u32 r = 0; r < n && others; ++r) {
+        if (!unfit[r]) continue;
+        u32 near = ~0u;
+        for (u32 q = 1; q < n && near == ~0u; ++q) {
+            if (r >= q && carried_by[r - q] != ~0u) near = carried_by[r - q];
+            else if (r + q < n && carried_by[r + q] != ~0u) near = carried_by[r + q];
+        }
+        if (near == ~0u) continue;
+        float ma[4], mb[4];
+        for (u32 k = 0; k < 4; ++k) {
+            ma[k] = Float(a[x.at + 1 + 4 * r + k]);
+            mb[k] = Float(b[y.at + 1 + 4 * r + k]);
+        }
+        ListBlendPlan::WorldRow w;
+        w.at = y.at + 1 + 4 * r;
+        w.camera = near;
+        w.segment = segment;
+        MatVec(from.cameras[near].inverse_a, ma, w.a);
+        MatVec(from.cameras[near].inverse_b, mb, w.b);
+        plan.world.push_back(w);
+        rows[r] = 1;
     }
     WorldKind& kind = t_world_kinds[y.words];
     ++kind.seen;
@@ -459,7 +628,7 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
         world_rows.clear();
         if (first_floats && t_world && x.words == y.words && skip_hi == 0 &&
             std::memcmp(&a[x.at + 1], &b[y.at + 1], y.words * 4) != 0)
-            WorldRows(a, x, b, y, plan, world_rows, segment);
+            WorldRows(a, x, b, y, plan, world_rows, segment, o);
         const auto in_world = [&](u32 k) { return !world_rows.empty() && world_rows[k / 4]; };
         // (Not an UNPACK to the double buffer, FLG: a batch's own data -
         // model-space vertices, the same each step, and where not, values
@@ -852,6 +1021,14 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
         std::memcpy(plan.axis, o.world_from->axis, sizeof plan.axis);
         std::memcpy(plan.point, o.world_from->point, sizeof plan.point);
         std::memcpy(plan.move, o.world_from->move, sizeof plan.move);
+        std::memcpy(plan.view_a, o.world_from->view_a, sizeof plan.view_a);
+        plan.heading = o.world_from->heading;
+        plan.placed = o.world_from->placed;
+        plan.straight = o.world_from->straight;
+        std::memcpy(plan.eye_a, o.world_from->eye_a, sizeof plan.eye_a);
+        std::memcpy(plan.eye_b, o.world_from->eye_b, sizeof plan.eye_b);
+        plan.heading_a = o.world_from->heading_a;
+        plan.heading_b = o.world_from->heading_b;
         plan.angle = o.world_from->angle;
         plan.slide = o.world_from->slide;
         t_world = &plan;
@@ -1198,7 +1375,22 @@ void ApplyListBlend(const ListBlendPlan& plan, float t, std::vector<u32>& words,
         ScrewAt(plan, t, screw);
         float now[4][16];
         const size_t cams = std::min<size_t>(plan.cameras.size(), 4);
-        for (size_t c = 0; c < cams; ++c) MatMul(plan.cameras[c].a, screw, now[c]);
+        float view[16];
+        MatMul(plan.view_a, screw, view);
+        for (size_t c = 0; c < cams; ++c) {
+            if (plan.heading && c + 1 == plan.cameras.size()) {
+                float turn = plan.heading_b - plan.heading_a;
+                while (turn > 3.14159265f) turn -= 6.2831853f;
+                while (turn < -3.14159265f) turn += 6.2831853f;
+                HeadingCamera(plan.heading_a + t * turn, now[c]);
+                continue;
+            }
+            float projection[16];
+            for (int k = 0; k < 16; ++k)
+                projection[k] = plan.cameras[c].projection_a[k] +
+                                t * (plan.cameras[c].projection_b[k] - plan.cameras[c].projection_a[k]);
+            MatMul(projection, view, now[c]);
+        }
         // Thing by thing (its rows together): the camera turned on its arc
         // between two places it was kept out of things at may pass by or
         // through one near it (MODERN's orbit and a lamp post beside it: the
