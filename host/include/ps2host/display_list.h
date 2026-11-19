@@ -41,6 +41,8 @@
 
 namespace ps2host {
 
+struct ListBlendPlan;
+
 struct ListBlendOptions {
     float cut = 100000.0f;      // a value changing by more: not motion (not blended)
     // A value changing by more than `cut` blended all the same where it moves
@@ -134,6 +136,29 @@ struct ListBlendOptions {
     // its own (cut_segment < 0): its things' moves past the cut but within
     // the jump's reach are the camera's motion, as in the scene's list.
     bool camera_moving = false;
+    // Blended in the world: the camera's matrices in its segment's first
+    // UNPACK of floats (cut_segment's), each 4 rows from one of these -
+    // each row a column (the VU's v' = c0 x + c1 y + c2 z + c3 w). Where the
+    // camera's move from the older step to the newer is rigid (C_a^-1 C_b:
+    // the projection cancels - a turn and a move), a thing's row that is a
+    // camera times a world column (C^-1 m changes far less than m) is
+    // blended as that world column and shown through the camera moved that
+    // much of the way, as a screw (a turn about an axis, and along it): a
+    // fast turn behind the shoulder (Outbreak's MODERN, 30 degrees a step)
+    // turned every thing's screen rows by more than a jump and stepped the
+    // picture at 30; blended in a straight line the picture between shrank.
+    // Empty: none (as before). Outbreak: 3, the screen's; 7, the clip's.
+    std::vector<u32> world_cameras;
+    // A list with no camera of its own: the plan whose cameras (and move)
+    // its things are judged by - the scene list's, planned first.
+    const ListBlendPlan* world_from = nullptr;
+    // The camera is the port's own, following the player (Outbreak's RE4,
+    // RE7, MODERN): its turns are no cut - a rigid move of at most
+    // `world_most` radians a step is blended in the world whatever its view's
+    // rows did (ViewJumps, view_sudden: a fast turn's every step a cut). The
+    // port tells its own cuts (a snap) apart.
+    bool world_turns = false;
+    float world_most = 1.05f;
 };
 
 struct ListBlend {
@@ -187,6 +212,26 @@ struct ListBlendPlan {
         u32 at, from, to, bytes;
     };
     std::vector<Color> colors;
+    // Blended in the world (ListBlendOptions::world_cameras): the cameras of
+    // the two steps (column-major 4x4: a[4 * column + row]), the camera's
+    // move between them as a screw - a turn by `angle` about `axis` through
+    // `point`, and `slide` along it (in the older camera's world) - and the
+    // rows shown through the camera moved `t` of the way: each a row's
+    // world column in the two steps (the camera's own rows: its axes, 1 0 0 0
+    // ... unchanged). No cameras: nothing in the world.
+    struct Camera {
+        float a[16], b[16];
+        float inverse_a[16], inverse_b[16];
+    };
+    std::vector<Camera> cameras;
+    float axis[3] = {0, 0, 1}, point[3] = {0, 0, 0}, angle = 0.0f, slide = 0.0f, move[3] = {0, 0, 0};
+    struct WorldRow {
+        u32 at;
+        u32 camera;
+        u32 segment;    // its thing's (a thing's rows together, in order)
+        float a[4], b[4];
+    };
+    std::vector<WorldRow> world;
 };
 
 /* The blend of `a` (older) into `b` (newer), planned. `moving`: the words of

@@ -78,7 +78,10 @@ def main(argv=None) -> int:
         card = tempfile.mkdtemp(prefix="regress_card_")
         run_args = [arg.replace("{memcard}", card) for arg in run_args]
     command = [executable, elf] + (["--disc", disc] if disc and os.path.exists(disc) else []) + run_args + [
-        "--timeout", "14400", "--frames", pictures, "--frames-every", str(args.every)]
+        "--timeout", "14400", "--frames", pictures]
+    # (a run's own --frames-every and --frames-from: its pictures where it looks - a high frame rate's turn)
+    if "--frames-every" not in run_args:
+        command += ["--frames-every", str(args.every)]
     if args.gpu:
         command.append("--gpu")
     if args.vu_fast:

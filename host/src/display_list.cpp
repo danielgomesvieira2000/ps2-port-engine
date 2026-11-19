@@ -118,6 +118,290 @@ float Float(u32 w) {
     return v;
 }
 
+// ------------------------------------------------------------ in the world
+//
+// 4x4 matrices column-major (m[4 * column + row]), as the VU's: v' = c0 x +
+// c1 y + c2 z + c3 w, each column a row (quadword) of the UNPACK.
+
+void MatMul(const float* x, const float* y, float* out) {
+    float r[16];
+    for (int c = 0; c < 4; ++c)
+        for (int i = 0; i < 4; ++i) {
+            double v = 0.0;
+            for (int k = 0; k < 4; ++k) v += double(x[4 * k + i]) * double(y[4 * c + k]);
+            r[4 * c + i] = float(v);
+        }
+    std::memcpy(out, r, sizeof r);
+}
+
+void MatVec(const float* m, const float* v, float* out) {
+    double r[4];
+    for (int i = 0; i < 4; ++i)
+        r[i] = double(m[i]) * v[0] + double(m[4 + i]) * v[1] + double(m[8 + i]) * v[2] + double(m[12 + i]) * v[3];
+    for (int i = 0; i < 4; ++i) out[i] = float(r[i]);
+}
+
+/* m's inverse (Gauss-Jordan in doubles): false when singular. */
+bool MatInvert(const float* m, float* out) {
+    double a[4][8];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            a[i][j] = m[4 * j + i];
+            a[i][4 + j] = i == j ? 1.0 : 0.0;
+        }
+    for (int c = 0; c < 4; ++c) {
+        int pivot = c;
+        for (int i = c + 1; i < 4; ++i)
+            if (std::fabs(a[i][c]) > std::fabs(a[pivot][c])) pivot = i;
+        if (std::fabs(a[pivot][c]) < 1e-30) return false;
+        if (pivot != c)
+            for (int j = 0; j < 8; ++j) std::swap(a[c][j], a[pivot][j]);
+        const double d = a[c][c];
+        for (int j = 0; j < 8; ++j) a[c][j] /= d;
+        for (int i = 0; i < 4; ++i) {
+            if (i == c) continue;
+            const double f = a[i][c];
+            if (f != 0.0)
+                for (int j = 0; j < 8; ++j) a[i][j] -= f * a[c][j];
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) out[4 * j + i] = float(a[i][4 + j]);
+    return true;
+}
+
+float Length4(const float* v) {
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+}
+
+/* The camera's move `t` of the way (ListBlendPlan's screw): a 4x4. */
+void ScrewAt(const ListBlendPlan& plan, float t, float* out) {
+    const float* u = plan.axis;
+    const float th = plan.angle * t, c = std::cos(th), sn = std::sin(th), k = 1.0f - c;
+    float r[9];     // row-major Rodrigues
+    r[0] = c + u[0] * u[0] * k;        r[1] = u[0] * u[1] * k - u[2] * sn; r[2] = u[0] * u[2] * k + u[1] * sn;
+    r[3] = u[1] * u[0] * k + u[2] * sn; r[4] = c + u[1] * u[1] * k;        r[5] = u[1] * u[2] * k - u[0] * sn;
+    r[6] = u[2] * u[0] * k - u[1] * sn; r[7] = u[2] * u[1] * k + u[0] * sn; r[8] = c + u[2] * u[2] * k;
+    const float* q = plan.point;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) out[4 * j + i] = r[3 * i + j];
+        out[12 + i] = q[i] - (r[3 * i] * q[0] + r[3 * i + 1] * q[1] + r[3 * i + 2] * q[2]) +
+                      t * (plan.slide * u[i] + plan.move[i]);
+        out[4 * i + 3] = 0.0f;
+    }
+    out[15] = 1.0f;
+}
+
+/* The cameras of the camera's segment (ListBlendOptions::world_cameras) in
+   the two steps, and its move between them as a screw: false (none) unless
+   the move is rigid (C_a^-1 C_b: the projection cancels - a turn and a
+   move; a zoom, a field of view changing, is not), the same for every
+   camera, and the screw found makes it again. */
+bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, const std::vector<u32>& b,
+                  const std::vector<Code>& cb, const Segment& s, const ListBlendOptions& o, ListBlendPlan& plan) {
+    plan.cameras.clear();
+    for (u32 j = s.first; j < s.end; ++j) {
+        const Code& y = cb[j];
+        const Code& x = ca[sa + (j - s.first)];
+        if (!y.floats || !y.words || (y.code & 0x8000)) continue;
+        if (x.words != y.words) return false;
+        for (u32 first : o.world_cameras) {
+            if ((first + 4) * 4 > y.words) return false;
+            ListBlendPlan::Camera cam;
+            for (u32 k = 0; k < 16; ++k) {
+                cam.a[k] = Float(a[x.at + 1 + first * 4 + k]);
+                cam.b[k] = Float(b[y.at + 1 + first * 4 + k]);
+                if (!Plausible(cam.a[k]) || !Plausible(cam.b[k])) return false;
+            }
+            if (!MatInvert(cam.a, cam.inverse_a) || !MatInvert(cam.b, cam.inverse_b)) return false;
+            plan.cameras.push_back(cam);
+        }
+        break;
+    }
+    if (plan.cameras.empty()) return false;
+    float d[16];
+    MatMul(plan.cameras[0].inverse_a, plan.cameras[0].b, d);
+    // Rigid: its turn orthonormal, its last row 0 0 0 1.
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            float dot = 0.0f;
+            for (int k = 0; k < 3; ++k) dot += d[4 * i + k] * d[4 * j + k];
+            if (std::fabs(dot - (i == j ? 1.0f : 0.0f)) > 2e-3f) return false;
+        }
+    const float reach = std::max(1.0f, std::sqrt(d[12] * d[12] + d[13] * d[13] + d[14] * d[14]));
+    if (std::fabs(d[3]) > 1e-4f || std::fabs(d[7]) > 1e-4f || std::fabs(d[11]) > 1e-4f ||
+        std::fabs(d[15] - 1.0f) > 1e-4f)
+        return false;
+    // Every camera the same move (the clip's and the screen's: one view).
+    for (size_t c = 1; c < plan.cameras.size(); ++c) {
+        float e[16];
+        MatMul(plan.cameras[c].inverse_a, plan.cameras[c].b, e);
+        for (int k = 0; k < 16; ++k)
+            if (std::fabs(e[k] - d[k]) > (k >= 12 ? 1e-3f * reach : 2e-3f)) return false;
+    }
+    // The screw: the turn's axis and angle, the point it turns about, the slide along it.
+    const float trace = d[0] + d[5] + d[10];
+    const float angle = std::acos(std::clamp((trace - 1.0f) * 0.5f, -1.0f, 1.0f));
+    const float tau[3] = {d[12], d[13], d[14]};
+    plan.angle = angle;
+    plan.slide = 0.0f;
+    for (int i = 0; i < 3; ++i) plan.point[i] = plan.move[i] = 0.0f;
+    if (angle < 1e-5f) {
+        plan.angle = 0.0f;
+        plan.axis[0] = 0.0f, plan.axis[1] = 0.0f, plan.axis[2] = 1.0f;
+        for (int i = 0; i < 3; ++i) plan.move[i] = tau[i];
+    } else {
+        if (angle > o.world_most || angle > 3.0f) return false;
+        // (R(i, j) = d[4 * j + i])
+        float u[3] = {d[6] - d[9], d[8] - d[2], d[1] - d[4]};
+        const float n = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        if (n < 1e-9f) return false;
+        for (float& v : u) v /= n;
+        const float along = u[0] * tau[0] + u[1] * tau[1] + u[2] * tau[2];
+        const float flat[3] = {tau[0] - along * u[0], tau[1] - along * u[1], tau[2] - along * u[2]};
+        const float cot = 1.0f / std::tan(angle * 0.5f);
+        const float cross[3] = {u[1] * flat[2] - u[2] * flat[1], u[2] * flat[0] - u[0] * flat[2],
+                                u[0] * flat[1] - u[1] * flat[0]};
+        for (int i = 0; i < 3; ++i) {
+            plan.axis[i] = u[i];
+            plan.point[i] = 0.5f * (flat[i] + cot * cross[i]);
+        }
+        plan.slide = along;
+    }
+    // ...made again at t = 1, or none.
+    float back[16];
+    ScrewAt(plan, 1.0f, back);
+    for (int k = 0; k < 16; ++k)
+        if (std::fabs(back[k] - d[k]) > (k >= 12 ? 1e-3f * reach : 2e-3f)) {
+            plan.cameras.clear();
+            return false;
+        }
+    return true;
+}
+
+// The plan whose cameras this list's things are judged by (PlanListBlend sets it: none, not in the world).
+thread_local const ListBlendPlan* t_world = nullptr;
+
+// This step's matched things' rows in the world, by their first UNPACK's
+// words: how many were seen, and how many of each row a camera carried (by
+// camera) - for a thing new this step, its rows by its kind's (WorldNew).
+struct WorldKind {
+    u32 seen = 0;
+    std::vector<u32> carried;       // [row * 4 + camera]
+};
+thread_local std::unordered_map<u32, WorldKind> t_world_kinds;
+
+/* The rows of a thing's first UNPACK of floats that are a camera times a
+   world column: each such row's world columns in the two steps added to
+   `plan.world`, and `rows` set for it (the rest of the thing left out of
+   them). A row whose world column changes by less than a tenth as much as
+   the row itself: a thing standing (or moving) in the world, the camera
+   turning. A row as the camera's own (identical camera rows, the camera's
+   segment): skipped here, planned apart. */
+void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>& b, const Code& y,
+               ListBlendPlan& plan, std::vector<u8>& rows, u32 segment) {
+    const ListBlendPlan& from = *t_world;
+    const u32 n = y.words / 4;
+    rows.assign(n, 0);
+    const size_t start = plan.world.size();
+    u32 others = 0;     // rows that moved and are no camera's
+    static thread_local std::vector<u32> carried_by;
+    carried_by.assign(n, ~0u);
+    for (u32 r = 0; r < n; ++r) {
+        float ma[4], mb[4];
+        bool ok = true, same = true;
+        for (u32 k = 0; k < 4; ++k) {
+            const u32 wa = a[x.at + 1 + 4 * r + k], wb = b[y.at + 1 + 4 * r + k];
+            ma[k] = Float(wa);
+            mb[k] = Float(wb);
+            ok &= Plausible(ma[k]) && Plausible(mb[k]);
+            same &= wa == wb;
+        }
+        if (!ok || same) continue;
+        float dm[4] = {mb[0] - ma[0], mb[1] - ma[1], mb[2] - ma[2], mb[3] - ma[3]};
+        const float size = std::max(Length4(ma), Length4(mb));
+        if (size <= 0.0f) continue;
+        const float moved = Length4(dm) / size;
+        float best = 0.1f * moved;
+        int camera = -1;
+        float best_a[4], best_b[4];
+        for (size_t c = 0; c < from.cameras.size(); ++c) {
+            float wa[4], wb[4];
+            MatVec(from.cameras[c].inverse_a, ma, wa);
+            MatVec(from.cameras[c].inverse_b, mb, wb);
+            const float dw[4] = {wb[0] - wa[0], wb[1] - wa[1], wb[2] - wa[2], wb[3] - wa[3]};
+            const float wsize = std::max(Length4(wa), Length4(wb));
+            if (wsize <= 0.0f) continue;
+            const float changed = Length4(dw) / wsize;
+            if (changed < best) {
+                best = changed;
+                camera = int(c);
+                std::memcpy(best_a, wa, sizeof wa);
+                std::memcpy(best_b, wb, sizeof wb);
+            }
+        }
+        if (camera < 0) {
+            if (moved > 0.02f) ++others;
+            continue;
+        }
+        ListBlendPlan::WorldRow w;
+        w.at = y.at + 1 + 4 * r;
+        w.camera = u32(camera);
+        w.segment = segment;
+        std::memcpy(w.a, best_a, sizeof w.a);
+        std::memcpy(w.b, best_b, sizeof w.b);
+        plan.world.push_back(w);
+        rows[r] = 1;
+        carried_by[r] = u32(camera);
+    }
+    // In the world whole, or not at all: a thing some of whose moving rows
+    // are no camera's (a character's bones, in a frame of their own that
+    // turns with the camera) had its matrices turned in the world while the
+    // rest went in a straight line - a gun laid across the street for two
+    // pictures. As before, then (the room's things are wholly a camera's).
+    if (others) {
+        plan.world.resize(start);
+        rows.assign(n, 0);
+        return;
+    }
+    WorldKind& kind = t_world_kinds[y.words];
+    ++kind.seen;
+    kind.carried.resize(size_t(n) * 4, 0);
+    for (u32 r = 0; r < n; ++r)
+        if (carried_by[r] < 4) ++kind.carried[size_t(r) * 4 + carried_by[r]];
+}
+
+/* A thing new this step (no match in the older list: come into the
+   picture as the camera turned): the rows its kind's matched things had in
+   the world (most of them, three or more seen) held where they are in the
+   world and shown through the camera moved t of the way - drawn as the newer
+   step has them, it stood at its newer place on the screen while the
+   picture between turned (a lamp post across the street for two pictures). */
+void WorldNew(const std::vector<u32>& b, const Code& y, ListBlendPlan& plan, u32 segment) {
+    const auto k = t_world_kinds.find(y.words);
+    if (k == t_world_kinds.end() || k->second.seen < 3) return;
+    const WorldKind& kind = k->second;
+    for (u32 r = 0; r < y.words / 4 && size_t(r) * 4 + 3 < kind.carried.size(); ++r)
+        for (u32 c = 0; c < 4 && c < t_world->cameras.size(); ++c) {
+            if (kind.carried[size_t(r) * 4 + c] * 10 < kind.seen * 9) continue;
+            float m[4];
+            bool ok = true;
+            for (u32 q = 0; q < 4; ++q) {
+                m[q] = Float(b[y.at + 1 + 4 * r + q]);
+                ok &= Plausible(m[q]);
+            }
+            if (!ok) break;
+            ListBlendPlan::WorldRow w;
+            w.at = y.at + 1 + 4 * r;
+            w.camera = c;
+            w.segment = segment;
+            MatVec(t_world->cameras[c].inverse_b, m, w.a);
+            std::memcpy(w.b, w.a, sizeof w.a);
+            plan.world.push_back(w);
+            break;
+        }
+}
+
 /* How far apart two segments' first UNPACKs are (each thing's matrices):
    0 the same, ~1 a value a word unlike; `words` the words that differ. */
 float Distance(const std::vector<u32>& a, const Code& ca, const std::vector<u32>& b, const Code& cb, u32* words) {
@@ -160,13 +444,23 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
     // The older list's code for the newer's j: the same place in the
     // segment, or `pairing`'s (~0u: none).
     const auto older = [&](u32 j) { return pairing ? (*pairing)[j - s.first] : sa + (j - s.first); };
-    const size_t mark = plan.at.size(), changed_mark = plan.changed.size();
+    const size_t mark = plan.at.size(), changed_mark = plan.changed.size(), world_mark = plan.world.size();
     float most = 0.0f;              // the largest move, as a share of its jump
     const auto skipped = [&](u32 at) { return at >= skip_lo && at < skip_hi; };
+    // (blended in the world: the rows of its first UNPACK of floats a camera carries - WorldRows)
+    static thread_local std::vector<u8> world_rows;
+    bool header = true;
     for (u32 j = s.first; j < s.end; ++j) {
         if (older(j) == ~0u) continue;
         const Code& y = cb[j];
         const Code& x = ca[older(j)];
+        const bool first_floats = header && y.floats && y.words && !(y.code & 0x8000);
+        if (first_floats) header = false;
+        world_rows.clear();
+        if (first_floats && t_world && x.words == y.words && skip_hi == 0 &&
+            std::memcmp(&a[x.at + 1], &b[y.at + 1], y.words * 4) != 0)
+            WorldRows(a, x, b, y, plan, world_rows, segment);
+        const auto in_world = [&](u32 k) { return !world_rows.empty() && world_rows[k / 4]; };
         // (Not an UNPACK to the double buffer, FLG: a batch's own data -
         // model-space vertices, the same each step, and where not, values
         // the program reads as other than coordinates: Outbreak's decal
@@ -189,7 +483,7 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
         };
         for (u32 k = 0; k < y.words; ++k) {
             const u32 wa = a[x.at + 1 + k], wb = b[y.at + 1 + k];
-            if (k < row_skipped || wa == wb || skipped(y.at + 1 + k)) continue;
+            if (k < row_skipped || wa == wb || skipped(y.at + 1 + k) || in_world(k)) continue;
             const float fa = Float(wa), fb = Float(wb);
             if (!Plausible(fa) || !Plausible(fb)) continue;
             float before = 0.0f;
@@ -277,6 +571,7 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
                 plan.from.resize(mark);
                 plan.to.resize(mark);
                 plan.segment.resize(mark);
+                plan.world.resize(world_mark);
                 // (its changes kept all the same: the next step's steady test)
                 for (u32 q = j; q < s.end; ++q) {
                     if (older(q) == ~0u) continue;
@@ -458,6 +753,27 @@ void PlanCamera(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, 
         const Code& x = ca[sa + (j - s.first)];
         if (!y.floats || !y.words || (y.code & 0x8000)) continue;
         const u32 rows = y.words / 4;
+        if (!plan.cameras.empty()) {
+            // In the world: the cameras' rows the camera moved t of the way
+            // (their world columns the axes), the rest as any thing's.
+            u32 first = ~0u, end = 0;
+            for (u32 c = 0; c < o.world_cameras.size(); ++c) {
+                const u32 r0 = o.world_cameras[c];
+                first = std::min(first, r0);
+                end = std::max(end, r0 + 4);
+                for (u32 k = 0; k < 4; ++k) {
+                    ListBlendPlan::WorldRow w;
+                    w.at = y.at + 1 + 4 * (r0 + k);
+                    w.camera = c;
+                    w.segment = ~0u;        // (the camera's own: never stepped by the near test)
+                    for (u32 i = 0; i < 4; ++i) w.a[i] = w.b[i] = i == k ? 1.0f : 0.0f;
+                    plan.world.push_back(w);
+                }
+            }
+            lo = y.at + 1 + 4 * std::min(first, rows);
+            hi = y.at + 1 + 4 * std::min(end, rows);
+            break;
+        }
         lo = y.at + 1 + 4 * std::min(o.view_first, rows);
         hi = y.at + 1 + 4 * std::min(o.view_end, rows);
         for (u32 at = lo; at < hi; ++at) {
@@ -525,7 +841,21 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
     plan.to.clear();
     plan.segment.clear();
     plan.colors.clear();
+    plan.world.clear();
+    plan.cameras.clear();
     plan.words = b.words.size();
+    // In the world: another list's cameras (the scene's), or the camera segment's below.
+    t_world = nullptr;
+    t_world_kinds.clear();
+    if (o.world_from && !o.world_from->cameras.empty()) {
+        plan.cameras = o.world_from->cameras;
+        std::memcpy(plan.axis, o.world_from->axis, sizeof plan.axis);
+        std::memcpy(plan.point, o.world_from->point, sizeof plan.point);
+        std::memcpy(plan.move, o.world_from->move, sizeof plan.move);
+        plan.angle = o.world_from->angle;
+        plan.slide = o.world_from->slide;
+        t_world = &plan;
+    }
     // The changes the plan before found (this plan's, a step ago) for its
     // steady test, then this step's anew.
     static thread_local std::vector<std::pair<u32, float>> before;
@@ -534,7 +864,7 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
     t_before = &before;
     t_camera_moved = o.cut_segment < 0 && o.camera_moving;     // (a list with no camera: the scene's verdict)
     struct Forget {
-        ~Forget() { t_before = nullptr, t_camera_moved = false; }
+        ~Forget() { t_before = nullptr, t_camera_moved = false, t_world = nullptr; }
     } forget;
     ListBlend& r = plan.stats;
     const float view_before = r.view;     // (this plan's a step ago: the camera's move then)
@@ -560,6 +890,7 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
 
     u32 expected = 0, matched = 0;
     bool camera_cut = false;        // (options.cut_segment's)
+    bool world_turned = false;      // (the camera's move in the world, the port's own: no sudden cut)
     static thread_local std::vector<std::pair<u32, u32>> unmatched;     // (newer segment, where its match was expected)
     unmatched.clear();
     struct Jumped { u32 newer, older; float d; };
@@ -651,8 +982,16 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
             // still for a step, then on).
             // (Out of its place is no cut: a thing before it came or went -
             // the virus gauge.)
-            camera_cut |= ViewJumps(a.words, ca, sa[best].first, b.words, cb, s, o.jump, o.view_first,
-                                    o.view_axes_end, o.view_end, &r.view);
+            bool view_cut = ViewJumps(a.words, ca, sa[best].first, b.words, cb, s, o.jump, o.view_first,
+                                      o.view_axes_end, o.view_end, &r.view);
+            // In the world: the cameras and their move (a still camera: as before, nothing in the world).
+            if (!o.world_cameras.empty() && r.view > 1e-4f &&
+                WorldCameras(a.words, ca, sa[best].first, b.words, cb, s, o, plan)) {
+                t_world = &plan;
+                world_turned = true;
+                if (o.world_turns) view_cut = false;    // (the port's own camera: its turn no cut)
+            }
+            camera_cut |= view_cut;
             t_camera_moved = !camera_cut && r.view > 1e-4f;
             float worst = 0.0f;
             PlanCamera(a.words, ca, sa[best].first, b.words, cb, s, o, plan, moving, &worst, jb);
@@ -684,7 +1023,8 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
     // Second: the things left unmatched by their work alone (Segment::work),
     // among the unused near where each was expected - the nearest values,
     // near enough - their UNPACKs paired in order.
-    static thread_local std::vector<u32> pairing, older_unpacks;
+    static thread_local std::vector<u32> pairing, older_unpacks, still_new;
+    still_new.clear();
     for (const auto& [jb, near_at] : unmatched) {
         const Segment& s = sb[jb];
         u32 best = ~0u, best_words = 0;
@@ -698,7 +1038,10 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
             const float d = Distance(a.words, ca[sa[i].first], b.words, cb[s.first], &words);
             if (best == ~0u || d < best_d) best = i, best_d = d, best_words = words;
         }
-        if (best == ~0u || best_d > 0.1f * float(std::max(1u, best_words))) continue;
+        if (best == ~0u || best_d > 0.1f * float(std::max(1u, best_words))) {
+            still_new.push_back(jb);
+            continue;
+        }
         older_unpacks.clear();
         for (u32 i = sa[best].first; i < sa[best].end; ++i)
             if (Unpack(ca[i].code)) older_unpacks.push_back(i);
@@ -722,6 +1065,17 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
         if (worst > 0.5f) ++r.near;
         if (worst > r.worst) r.worst = worst, r.worst_segment = jb;
     }
+    // The things still new (come into the picture), in the world: as their kind's.
+    if (t_world)
+        for (u32 jb : still_new) {
+            const Segment& s = sb[jb];
+            for (u32 j = s.first; j < s.end; ++j) {
+                const Code& y = cb[j];
+                if (!y.floats || !y.words || (y.code & 0x8000)) continue;
+                WorldNew(b.words, y, plan, jb);
+                break;
+            }
+        }
     // Third: a thing that jumped paired again with a far nearer one near its
     // partner, of any key (its UNPACKs paired in order, as the second pass
     // does): alike things that swap places in the list as the camera turns
@@ -813,7 +1167,7 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
     if (o.cut_segment >= 0 && r.view >= o.new_view && float(r.unmatched) >= o.new_share * float(r.segments))
         camera_cut = true;
     if (o.cut_segment >= 0 && o.view_sudden > 0.0f && r.view >= o.view_sudden_least &&
-        r.view >= o.view_sudden * (view_before + 0.01f))
+        r.view >= o.view_sudden * (view_before + 0.01f) && !(world_turned && o.world_turns))
         camera_cut = true;
     if (o.cut_segment == -2 ? false
                             : o.cut_segment >= 0 ? camera_cut : matched && float(r.jumps + r.moved) > o.cut_share * float(matched)) {
@@ -823,8 +1177,11 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
         plan.to.clear();
         plan.segment.clear();
         plan.colors.clear();
+        plan.world.clear();
+        plan.cameras.clear();
     }
-    r.blended = plan.at.size();
+    if (plan.world.empty()) plan.cameras.clear();
+    r.blended = plan.at.size() + 4 * plan.world.size();
     return r;
 }
 
@@ -835,6 +1192,56 @@ void ApplyListBlend(const ListBlendPlan& plan, float t, std::vector<u32>& words,
         if (at >= words.size()) continue;
         const float v = plan.from[i] + t * (plan.to[i] - plan.from[i]);
         std::memcpy(&words[at], &v, 4);
+    }
+    if (!plan.cameras.empty() && !plan.world.empty()) {
+        float screw[16];
+        ScrewAt(plan, t, screw);
+        float now[4][16];
+        const size_t cams = std::min<size_t>(plan.cameras.size(), 4);
+        for (size_t c = 0; c < cams; ++c) MatMul(plan.cameras[c].a, screw, now[c]);
+        // Thing by thing (its rows together): the camera turned on its arc
+        // between two places it was kept out of things at may pass by or
+        // through one near it (MODERN's orbit and a lamp post beside it: the
+        // post filled the picture at half a step). A thing whose place comes
+        // nearer the camera than half its nearer step's depth (its place's
+        // w, a world column ...1's: the view's depth by either camera) is
+        // shown as the newer step has it - stepped, as the game.
+        const auto& rows = plan.world;
+        for (size_t i = 0; i < rows.size();) {
+            size_t end = i + 1;
+            while (end < rows.size() && rows[end].segment == rows[i].segment) ++end;
+            bool near = false;
+            for (size_t q = i; q < end && !near && rows[i].segment != ~0u; ++q) {
+                const ListBlendPlan::WorldRow& w = rows[q];
+                if (w.camera >= cams || std::fabs(w.a[3] - 1.0f) > 1e-3f || std::fabs(w.b[3] - 1.0f) > 1e-3f) continue;
+                float ma[4], mb[4], mt[4];
+                MatVec(plan.cameras[w.camera].a, w.a, ma);
+                MatVec(plan.cameras[w.camera].b, w.b, mb);
+                const float v[4] = {w.a[0] + t * (w.b[0] - w.a[0]), w.a[1] + t * (w.b[1] - w.a[1]),
+                                    w.a[2] + t * (w.b[2] - w.a[2]), 1.0f};
+                MatVec(now[w.camera], v, mt);
+                const float nearer = std::min(ma[3], mb[3]);
+                if (nearer > 0.0f && mt[3] < 0.5f * nearer) near = true;
+                // (in front of the camera at one step, behind it at the other: half behind it between)
+                if ((ma[3] > 0.0f) != (mb[3] > 0.0f)) near = true;
+            }
+            for (size_t q = i; q < end; ++q) {
+                const ListBlendPlan::WorldRow& w = rows[q];
+                const size_t at = offset + w.at;
+                if (w.camera >= cams || at + 4 > words.size()) continue;
+                float m[4];
+                if (near) {
+                    MatVec(plan.cameras[w.camera].b, w.b, m);
+                } else {
+                    const float v[4] = {w.a[0] + t * (w.b[0] - w.a[0]), w.a[1] + t * (w.b[1] - w.a[1]),
+                                        w.a[2] + t * (w.b[2] - w.a[2]), w.a[3] + t * (w.b[3] - w.a[3])};
+                    MatVec(now[w.camera], v, m);
+                }
+                if (!std::isfinite(m[0]) || !std::isfinite(m[1]) || !std::isfinite(m[2]) || !std::isfinite(m[3])) continue;
+                std::memcpy(&words[at], m, sizeof m);
+            }
+            i = end;
+        }
     }
     for (const ListBlendPlan::Color& c : plan.colors) {
         const size_t at = offset + c.at;
