@@ -158,7 +158,7 @@ const std::vector<Choice>& Choices() {
         // NATIVE RENDERER (docs/NATIVE_RENDERER.md): the game's own meshes drawn by the GPU, not through the
         // emulated VU1 and GS - the same picture, less of the CPU (on where the renderer can: Vulkan).
         {"Native renderer", {"on", "off"}, {"On", "Off"},
-         [] { return OnOff(SettingOn("native_renderer", true)); },
+         [] { return OnOff(SettingOn("native_renderer", kNativeRendererDefault)); },
          [](const std::string& v) {
              SetSettingOn("native_renderer", v == "on");
              ApplyNativeRendererSetting();

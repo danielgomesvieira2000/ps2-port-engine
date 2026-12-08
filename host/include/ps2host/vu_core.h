@@ -287,11 +287,20 @@ struct VuCore {
     static PS2HOST_VU_INLINE __m128i Blend(__m128i mask, __m128i taken, __m128i kept) {
         return _mm_or_si128(_mm_and_si128(mask, taken), _mm_andnot_si128(mask, kept));
     }
+    /* Whether every bit is set. On Arm one lane-minimum: sse2neon's byte
+       mask is a chain of shifts and two moves to the general registers. */
+    static PS2HOST_VU_INLINE bool AllOnes(__m128i x) {
+#if defined(__aarch64__)
+        return vminvq_u32(vreinterpretq_u32_m128i(x)) == ~0u;
+#else
+        return _mm_movemask_epi8(x) == 0xFFFF;
+#endif
+    }
     static PS2HOST_VU_INLINE void HoldVf(Vu& v, Vu::Pending& out, int it, u32 dest, __m128i value) {
         if (it == 0) return;
         const __m128i before = _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[it]));
         const __m128i after = Blend(LaneMask(dest), value, before);
-        if (_mm_movemask_epi8(_mm_cmpeq_epi32(after, before)) == 0xFFFF) return;
+        if (AllOnes(_mm_cmpeq_epi32(after, before))) return;
         out.vf = it;
         out.lanes = dest;
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.value), after);

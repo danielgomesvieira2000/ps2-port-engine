@@ -191,7 +191,12 @@ void Vif1RunFrame(std::function<void()> command) {
     // before, in the same place: TakeVblank, FrameDone): the sound with it -
     // a GPU behind its pictures held the EE here for 90 ms at a time, and the
     // sound ran dry (a crackle).
-    constexpr int kFramesBehind = 2;
+    // PS2HOST_VIF1_BEHIND=1: one frame, less lag from the pad to the picture,
+    // and a frame that takes the worker long holds the EE sooner.
+    static const int kFramesBehind = [] {
+        const char* v = std::getenv("PS2HOST_VIF1_BEHIND");
+        return v && v[0] == '1' ? 1 : 2;
+    }();
     if (w.frames.load() >= kFramesBehind) {
         Timed timed(Section::GsWait);
         Waited waited{g_frame_wait_us};
