@@ -102,11 +102,11 @@ std::string OnOff(bool on) { return on ? "on" : "off"; }
 
 const std::vector<Choice>& Choices() {
     static const std::vector<Choice> choices = {
-        {"Resolution", {"original", "2x", "3x", "4x", "display"},
-         {"Original (640x448)", "2x", "3x", "4x", "The screen's"},
+        {"Resolution", {"original", "2x", "3x", "4x", "5x", "6x", "display"},
+         {"Original (640x448)", "2x", "3x", "4x", "5x", "6x (4K)", "The screen's"},
          [] { return Setting("resolution", "original"); },
          [](const std::string& v) { SetSetting("resolution", v); },
-         "RESOLUTION", {"1X", "2X", "3X", "4X", "AUTO"}, "The resolution the game is drawn at."},
+         "RESOLUTION", {"1X", "2X", "3X", "4X", "5X", "6X", "AUTO"}, "The resolution the game is drawn at (6X: 4K)."},
         {"Aspect ratio", {"4:3", "16:9", "auto"}, {"4:3", "16:9", "Fill the window"},
          [] { return Setting("aspect", "4:3"); },
          [](const std::string& v) { SetWindowAspect(v); },

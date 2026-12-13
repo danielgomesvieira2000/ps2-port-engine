@@ -682,8 +682,9 @@ void ApplyPatch(Bridge& b) {
 }
 
 /* A target or depth buffer about to be drawn into or sampled: up to date with
-   memory and whatever else the GPU drew over its blocks. */
-Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 height, u32 rows) {
+   memory and whatever else the GPU drew over its blocks - for a `draw` into
+   its first `rows` rows, only if it is stale there. */
+Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 height, u32 rows, bool draw = false) {
     // Tens of thousands of draws a frame go to the same target as the one
     // before: that one, without the map (its elements stay put).
     static Owned* last = nullptr;
@@ -713,6 +714,13 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
             if (o.stale_beyond) MarkStale(o, 1);     // rows drawn over before it reached them (stale or not)
         }
     }
+    // A draw above the rows it is stale in: those wait for a draw or a sample
+    // that reaches them (its write-backs carry only rows it drew, above them).
+    // AC2 clears 896 rows from its frame once, so the frame's image takes in
+    // its depth buffer's first 64 rows: each primitive drawing Z there made it
+    // stale, and the next wrote both back and reloaded those rows (~300 times
+    // a picture, each a scaled upload).
+    if (draw && o.stale && rows <= o.stale_row0) return o;
     if (!o.stale && o.checked == b.newer_epoch) return o;
     ++g_mutations;
     // Another image's drawing over these blocks reaches this one through memory.
@@ -2147,7 +2155,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             draw_rows = std::max(1u, y1);
         }
     }
-    if (s.primary) target = &Use(s, state.fbp, state.fbw, state.psm, false, state.width, state.height, draw_rows);
+    if (s.primary) target = &Use(s, state.fbp, state.fbw, state.psm, false, state.width, state.height, draw_rows, true);
     if (state.textured) {
         const u32 tex_psm = Bits(c.tex0, 20, 6), tbp_blocks = Bits(c.tex0, 0, 14);
         // A target read as PSMT8H (Burnout 3's glow and blur passes, ~900 a
@@ -2446,6 +2454,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             fast.t_offset = t_offset;
             fast.th = th;
         }
+        // Its Z goes where the Z's memory lies in the target, past the rows
+        // Use was given: none of them left stale (Use's draw) under it.
+        if (z_as_colour && z_shift == 0 && target->stale)
+            target = &Use(s, state.fbp, state.fbw, state.psm, false, state.width, state.height, draw_rows);
         if (z_as_colour && z_shift == 0 &&
             ZIntoColour(s, *target, state, zpsm, v, n, int(x_offset), int(y_offset))) {
             // (drawn into the target where the Z's memory is)
@@ -2918,16 +2930,18 @@ void WriteBmp(const std::string& path, const std::vector<u32>& rgba, u32 stride,
 /* The displayed buffer to the window from the GPU's target (the software
    picture where the GPU has none), on the thread the GS runs on. */
 /* The internal resolution the "resolution" setting asks for (PC SETTINGS):
-   original 1, 2x 2, display as many times the PS2's 448 lines as the window
-   has (at most 4) - times supersampling's factor (ANTI-ALIASING), at most 8
-   in all. */
+   original 1, 2x-6x that many times the PS2's 640x448 (6x 3840 wide, 4K's
+   width; a game in field mode shows half the lines), display the window's
+   lines over 448 rounded to the nearest (2160 5x, 1440 3x, 1080 2x) - times
+   supersampling's factor (ANTI-ALIASING), at most 8 in all. */
+constexpr u32 kMaxResolutionScale = 6;
 u32 ResolutionScale(const ps2gpu::Display* display) {
     const std::string wanted = Setting("resolution", "original");
-    // "2x" (the menu's), or 3x and 4x written into the file by hand.
-    if (wanted.size() == 2 && wanted[1] == 'x' && wanted[0] >= '2' && wanted[0] <= '4') return u32(wanted[0] - '0');
+    if (wanted.size() == 2 && wanted[1] == 'x' && wanted[0] >= '2' && u32(wanted[0] - '0') <= kMaxResolutionScale)
+        return u32(wanted[0] - '0');
     if (wanted == "display") {
         const u32 lines = display ? display->PixelHeight() : 0;
-        return std::min(4u, std::max(1u, lines / 448u));
+        return std::min(kMaxResolutionScale, std::max(1u, (lines + 224u) / 448u));
     }
     return 1;
 }
@@ -3108,6 +3122,9 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     return gs::TheGs().Picture(pixels, width, height);
 }
 
+/* An image whose shown lines are up to date (a draw may leave rows below them stale: Use). */
+bool ShownFresh(const Owned& o) { return !o.stale || o.stale_row0 >= std::min(gs::TheGs().ShownLines(), 448u); }
+
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     std::vector<u32> cover;
     if (LoadingScreen(&cover)) {                // a port's loading screen in its place
@@ -3120,7 +3137,7 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
         std::uint64_t image = 0;
         int layout = 0;
         u32 w = 0, h = 0;
-        if (found != g_bridge->owned.end() && !found->second.stale &&
+        if (found != g_bridge->owned.end() && ShownFresh(found->second) &&
             g_bridge->renderer->DisplayTarget(fbp, fbw, psm, &image, &layout, &w, &h)) {
             // The target's own pixels, as many as the picture's 640x448 at the
             // internal resolution.
@@ -3166,7 +3183,7 @@ int HoldGpuPicture(ps2gpu::Display& display) {
     std::uint64_t image = 0;
     int layout = 0;
     u32 w = 0, h = 0;
-    if (found == g_bridge->owned.end() || found->second.stale ||
+    if (found == g_bridge->owned.end() || !ShownFresh(found->second) ||
         !g_bridge->renderer->DisplayTarget(fbp, fbw, psm, &image, &layout, &w, &h))
         return -1;
     const u32 k = g_bridge->renderer->Scale();
@@ -3334,7 +3351,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             if (!g_bridge || !gs::TheGs().Displayed(&fbp, &fbw, &psm)) return false;
             if (g_bridge->primary) {
                 auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
-                if (found == g_bridge->owned.end() || found->second.stale) return false;
+                if (found == g_bridge->owned.end() || !ShownFresh(found->second)) return false;
             }
             std::vector<u32> rgba;
             u32 w = 0, h = 0;

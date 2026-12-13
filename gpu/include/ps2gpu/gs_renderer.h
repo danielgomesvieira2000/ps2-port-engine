@@ -254,8 +254,8 @@ class GsRenderer {
 public:
     virtual ~GsRenderer() = default;
     /* The internal resolution: targets and depth buffers drawn `scale` times
-       as large each way (1-4); textures, memory and everything read back
-       stay in GS pixels. Changing it drops every target and depth buffer:
+       as large each way (1-8: up to 6 the resolution's, more supersampled);
+       textures, memory and everything read back stay in GS pixels. Changing it drops every target and depth buffer:
        what the GPU drew must be in local memory first; they come back from
        it. */
     virtual std::uint32_t Scale() const { return 1; }
