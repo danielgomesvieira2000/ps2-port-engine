@@ -351,7 +351,7 @@ void SdlWindowDisplay::SetFullscreen(bool on) {
                              double(desktop->refresh_rate));
     }
     SDL_SetWindowFullscreen(window_, on);
-    fullscreen_cursor_stale_ = true;        // the system's pointer: hidden in fullscreen (UpdateCursor)
+    fullscreen_cursor_stale_.store(true);        // the system's pointer: hidden in fullscreen (UpdateCursor)
     cursor_showing_ = -1;
     UpdateCursor();
     stale_ = true;
@@ -615,10 +615,10 @@ void SdlWindowDisplay::UpdateCursor() {
             }
         }
     }
-    const int showing = pointer_hidden_.load() ? 2 : want && cursor_ ? 1 : 0;
-    if (showing == cursor_showing_ && !(showing == 0 && fullscreen_cursor_stale_)) return;
+    const int showing = pointer_hidden_.load() && !overlay_centred_.load() ? 2 : want && cursor_ && !overlay_centred_.load() ? 1 : 0;
+    if (showing == cursor_showing_ && !(showing == 0 && fullscreen_cursor_stale_.load())) return;
     cursor_showing_ = showing;
-    fullscreen_cursor_stale_ = false;
+    fullscreen_cursor_stale_.store(false);
     if (showing == 2) {
         SDL_HideCursor();
     } else if (showing) {
@@ -626,7 +626,7 @@ void SdlWindowDisplay::UpdateCursor() {
         SDL_ShowCursor();
     } else {
         SDL_SetCursor(SDL_GetDefaultCursor());
-        if (Fullscreen()) SDL_HideCursor();
+        if (Fullscreen() && !overlay_centred_.load()) SDL_HideCursor();
         else SDL_ShowCursor();
     }
 }

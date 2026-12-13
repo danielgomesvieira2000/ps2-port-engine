@@ -25,6 +25,10 @@ bool SettingOn(const std::string& key, bool fallback = false);
 /* Sets one and writes the file. */
 void SetSetting(const std::string& key, const std::string& value);
 void SetSettingOn(const std::string& key, bool on);
+/* Removes a setting (reverting it to its default) and writes the file. */
+void RemoveSetting(const std::string& key);
+/* Whether a key has an explicit value set in the file or for this run. */
+bool HasSetting(const std::string& key);
 /* Sets one for this run only (--setting): the file is not written. */
 void RunSetting(const std::string& key, const std::string& value);
 /* Sets one for a session (a LAN game's host's, say): read before the file's

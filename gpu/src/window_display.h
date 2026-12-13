@@ -65,7 +65,9 @@ public:
         ++overlay_generation_;
     }
     void SetOverlayRight(bool right) override { overlay_right_.store(right); }
-    void SetOverlayCentred(bool centred) override { overlay_centred_.store(centred); }
+    void SetOverlayCentred(bool centred) override {
+        if (overlay_centred_.exchange(centred) != centred) fullscreen_cursor_stale_.store(true);
+    }
     void SetReticle(std::vector<std::uint32_t> pixels, std::uint32_t width, std::uint32_t height) override {
         std::lock_guard<std::mutex> hold(overlay_lock_);
         if (width > 64 || height > 64 || pixels.size() < std::size_t(width) * height) pixels.clear();
@@ -262,7 +264,7 @@ private:
     std::atomic<bool> cursor_wanted_{false};
     std::atomic<bool> pointer_hidden_{false};
     int cursor_showing_ = -1;               // what the window shows: -1 not yet set, 0 the system's, 1 the game's, 2 none
-    bool fullscreen_cursor_stale_ = false;
+    std::atomic<bool> fullscreen_cursor_stale_{false};
     void UpdateCursor();
 };
 

@@ -537,6 +537,15 @@ std::vector<PcSetting> PcSettings();
 void StepPcSetting(int index, int step);
 /* The panel opened from a game's own menu (a port's PC SETTINGS entry). */
 void OpenPcMenu();
+/* A port's own in-game settings panel in place of the engine's default
+   pc_menu.cpp panel: receives each PumpWindow tick, reports whether it is
+   holding game input, and opens on demand. */
+struct CustomPcMenu {
+    void (*update)() = nullptr;
+    bool (*open)() = nullptr;
+    void (*show)() = nullptr;
+};
+void SetCustomPcMenu(const CustomPcMenu& menu);
 /* A port's own settings, in the panel too: a page for each `page` named,
    after the engine's rows, opened to its options - the same table a port's
    own PC SETTINGS pages show (Burnout 3's GRAPHICS, MODS...), so either

@@ -37,16 +37,10 @@
 
 #include "ps2host/bindings.h"
 #include "ps2host/high_fps.h"
+#include "ps2host/platform.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
 #include "ps2host/texture_pack.h"
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace ps2host {
 
@@ -62,6 +56,7 @@ bool g_binding_armed = false;            // ...every key let go since it began
 u64 g_binding_until = 0;                 // ...the panel's tick it gives up at
 u64 g_tick = 0;
 bool g_sliding = false;                  // a slider's bar dragged (the mouse's button held since it was pressed on it)
+CustomPcMenu g_custom_menu{};
 
 /* The KEYBOARD tab's rows, in the order a player thinks of them. */
 constexpr int kKeyRows[] = {bindings::kUp,     bindings::kDown, bindings::kLeft,   bindings::kRight,
@@ -660,7 +655,6 @@ enum Input { kToggle, kUp, kDown, kLeft, kRight, kAccept, kBack, kTabBefore, kTa
 std::array<bool, kInputs> Held() {
     std::array<bool, kInputs> held{};
     const bool focused = WindowFocused() || KeysScripted();     // a scripted run's keys (--key) in the background too
-#ifdef _WIN32
     auto key = [&](int vk) { return focused && HostKeyDown(vk); };
     held[kToggle] = key(VK_F9);
     held[kUp] = key(VK_UP);
@@ -671,7 +665,6 @@ std::array<bool, kInputs> Held() {
     held[kBack] = key(VK_ESCAPE);
     held[kTabBefore] = key(VK_PRIOR) || key('Q');
     held[kTabAfter] = key(VK_NEXT) || key('E');
-#endif
     HostPadState pad;
     if (focused && HostPad(&pad)) {
         // DualShock 2 order: 1 L3, 2 R3, 4 up, 5 right, 6 down, 7 left, 10 L1, 11 R1, 13 circle, 14 cross.
@@ -711,13 +704,11 @@ void AwaitBinding(bool cancel) {
             g_binding_armed = !bindings::AnyKeyDown();
             return;
         }
-#ifdef _WIN32
         if (HostKeyDown(VK_ESCAPE)) {
             std::fprintf(stderr, "[pc menu] %s: left as it was\n", TextOf(row).label.c_str());
             g_binding = -1;
             return;
         }
-#endif
         for (int vk : bindings::BindableKeys())
             if (HostKeyDown(vk)) {
                 if (row.kind == Row::kKey) {
@@ -903,9 +894,18 @@ void StepPcSetting(int index, int step) {
     }
 }
 
-bool PcMenuOpen() { return g_open || g_releasing; }
+void SetCustomPcMenu(const CustomPcMenu& menu) { g_custom_menu = menu; }
+
+bool PcMenuOpen() {
+    if (g_custom_menu.open) return g_custom_menu.open();
+    return g_open || g_releasing;
+}
 
 void OpenPcMenu() {
+    if (g_custom_menu.show) {
+        g_custom_menu.show();
+        return;
+    }
     if (g_open) return;
     g_open = true;
     g_tab = g_row = g_scroll = 0;
@@ -932,6 +932,10 @@ void OpenPcMenu() {
 }
 
 void UpdatePcMenu() {
+    if (g_custom_menu.update) {
+        g_custom_menu.update();
+        return;
+    }
     ++g_tick;
     static std::array<bool, kInputs> before{};
     const std::array<bool, kInputs> now = Held();

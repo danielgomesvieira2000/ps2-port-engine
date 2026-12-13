@@ -87,6 +87,17 @@ void SetSetting(const std::string& key, const std::string& value) {
 
 void SetSettingOn(const std::string& key, bool on) { SetSetting(key, on ? "on" : "off"); }
 
+void RemoveSetting(const std::string& key) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    g_values.erase(key);
+    if (g_file.erase(key)) Write();
+}
+
+bool HasSetting(const std::string& key) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    return g_session.count(key) || g_values.count(key);
+}
+
 void RunSetting(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_values[key] = value;          // (not the file's: --setting was written with the next change of any)
