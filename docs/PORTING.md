@@ -111,6 +111,7 @@ Options for finding out why boot stops, passed after `run --`:
 | `--vu-exact` | VU1's exact flags even where the game's port defaults to fast mode |
 | `--audio-wav FILE` | the same output recorded to a WAV file, for checking sound without listening |
 | `PS2HOST_AUDIO_LOG=1`, `PS2HOST_AUDIO_MUTE=1`, `PS2HOST_SPU_LOG=1`, `PS2HOST_SPU_NO_REVERB=1` | sound, looked into: every two seconds how the SPU2's samples came (the longest wait between batches) and what the device made of them (ran out, dropped, fewest buffers queued); the device played unheard; once a second the voices sounding, their volumes fixed or sweeping, the main volumes; the reverb left out |
+| `PS2HOST_SD_LOG=FILE`, `PS2HOST_SD_LOG_ALL=1` | every libsd call that changes the SPU2, a line each (time, call, entry, value), from IOP modules and host drivers alike - `engine/tools/sdlogdiff.py` compares two runs' window by window; with `_ALL` the reads too |
 | `--watch-write ADDR` | every store to a guest address, with the function making it and four of its callers |
 | `--iop-trace` | every IOP library call the game's own modules make |
 | `--timeout S` | the time limit (30 s); `--budget N` makes a run deterministic |
@@ -480,7 +481,10 @@ so a new game gets them as soon as its routines are named.
    modules to run: `ps2host::iop::RunModule("RWA.IRX")`. Prefer this to
    rewriting a module's protocol; sound drivers are the usual case. The iopheap
    server (`iopheap.cpp`) shares the interpreter's heap. `--iop-trace` logs
-   every library call a module makes.
+   every library call a module makes. A sound driver may instead be the
+   port's own host code (`ps2host/iop_sound.h`): libsd on the same SPU2, a
+   tick in the IOP's time and the block transfers' halves, run on by
+   `iop::Run` with no module (`EnableNativeSound`).
 5. **Graphics** (begun): a software GS (`gs.cpp`, `gs_draw.cpp`,
    `gs_memory.cpp`) takes GIF packets from all three paths. It keeps local
    memory in the GS's own swizzled layouts and rasterises sprites, triangles

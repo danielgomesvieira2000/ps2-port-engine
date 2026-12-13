@@ -390,8 +390,11 @@ bool g_iop_held = false;
 
 void Run(u64 slice) {
     Vm& vm = TheVm();
-    if (vm.threads.empty() && vm.alarms.empty() && vm.completions.empty() &&
-        vm.hard_timers.empty()) return;
+    if (vm.threads.empty() && vm.alarms.empty() && vm.completions.empty() && vm.hard_timers.empty()) {
+        // A host sound driver (iop_sound.h) has no thread here: its sound goes on all the same.
+        if (NativeSound()) AdvanceNative(vm.NowUs());
+        return;
+    }
     const u64 start = vm.instructions;
     bool idle = !g_iop_held;        // nothing to run since the last Run: the sound may catch up
     for (;;) {

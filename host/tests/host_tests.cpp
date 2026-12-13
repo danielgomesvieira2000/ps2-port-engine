@@ -24,6 +24,8 @@
 #include "ps2host/custom_songs.h"
 #include "ps2host/host.h"
 #include "ps2host/hud.h"
+#include "ps2host/iop_sound.h"
+#include "ps2host/iop_vm.h"
 #include "ps2host/libnet.h"
 #include "ps2host/settings.h"
 #include "ps2host/run.h"
@@ -1981,6 +1983,155 @@ void SpuInputInterruptsAtEachHalf() {
     Check(played == 1440 && halves.size() == 2 && halves[1] == 0, "SPU2: the rest played, a half at a time");
 }
 
+// The emulated clock held (virtual) from where it is, for a host sound
+// driver's test to move by hand; real time again after.
+struct HeldClock {
+    HeldClock() {
+        const u64 now = ps2host::ClockNs();
+        ps2host::SetVirtualClock(true);
+        ps2host::AdvanceClock(now - 1'000'000'000);
+    }
+    ~HeldClock() { ps2host::LeaveVirtualClock(); }
+};
+
+// A host sound driver's tick (iop_sound.h) runs at its own time, the SPU2
+// played up to it first: a key-on in the third of FSIOPSND's 4.19 ms ticks
+// sounds from that tick's sample, though seven came due at once.
+void SoundTicksLandOnTheirSample() {
+    using namespace ps2host::iop;
+    HeldClock held;
+    Spu2& spu = TheSpu2();
+    std::vector<Spu2::s16> heard;
+    spu.SetOutput([&](const Spu2::s16* frames, Spu2::u32 count) { heard.insert(heard.end(), frames, frames + 2 * count); });
+    const u32 iop = TheVm().Allocate(16);
+    u8 loop[16] = {0x00, 0x07};                     // a block of 4096s, looping
+    for (int i = 2; i < 16; ++i) loop[i] = 0x11;
+    std::memcpy(TheVm().ram + iop, loop, 16);
+    Check(SdVoiceTrans(0, 0, iop, 0x5000, 16) == 16, "native sound: a voice transfer gives its size");
+    SdInit();
+    SdSetAddr(0x2000, 0x5000);                      // SSA, voice 0 of core 0
+    SdSetParam(0x0000, 0x3FFF);
+    SdSetParam(0x0100, 0x3FFF);
+    SdSetParam(0x0200, 0x1000);
+    SdSetParam(0x0300, 0x000F);
+    SdSetParam(0x0400, 0x1FC0);
+    SoundCatchUp();
+    const std::size_t start = heard.size() / 2;
+    const u64 period = 4194659, from = NowUs();      // 66 lines of 15,734.25 Hz, in ns
+    std::vector<std::size_t> at;                     // samples heard as each tick ran
+    std::vector<u64> when;
+    SetSoundTicker(period, [&](u64 now) {
+        at.push_back(heard.size() / 2 - start);
+        when.push_back(now);
+        if (at.size() == 3) SdSetSwitch(0x1500, 1);  // KON
+    });
+    ps2host::AdvanceClock(30'000'000);
+    SoundCatchUp();
+    bool on_time = at.size() == 7;
+    for (std::size_t k = 0; on_time && k < at.size(); ++k)
+        on_time = when[k] == from + (k + 1) * period / 1000 &&
+                  std::abs(double(at[k]) - double((k + 1) * period) * 48000 / 1e9) <= 1.5;
+    Check(on_time, "native sound: each tick at its time, the SPU2 played to it");
+    std::size_t first = 0;
+    while (start + first < heard.size() / 2 && heard[2 * (start + first)] == 0) ++first;
+    Check(at.size() >= 3 && first >= at[2] && first < at[2] + 4, "native sound: a tick's key-on sounds from its sample");
+    // Far behind (the host stalled): the missed ticks dropped, one at the present.
+    ps2host::AdvanceClock(500'000'000);
+    SoundCatchUp();
+    Check(when.size() == 8 && when.back() == NowUs(), "native sound: more than 100 ms behind, one tick, now");
+    SetSoundTicker(0, nullptr);
+    ps2host::AdvanceClock(30'000'000);
+    SoundCatchUp();
+    Check(when.size() == 8, "native sound: a stopped ticker ticks no more");
+    SdSetParam(0x0000, 0);
+    SdSetParam(0x0100, 0);
+    SdSetSwitch(0x1600, 1);                         // KOFF
+    spu.SetOutput(nullptr);
+    TheVm().Free(iop);
+}
+
+// A block transfer's halves refilled by a host driver's handler: each half
+// it fills plays next, whole - runs of 256 samples, each the value written.
+void BlockHalvesRefillFromTheHost() {
+    using namespace ps2host::iop;
+    HeldClock held;
+    Spu2& spu = TheSpu2();
+    std::vector<Spu2::s16> heard;
+    spu.SetOutput([&](const Spu2::s16* frames, Spu2::u32 count) { heard.insert(heard.end(), frames, frames + 2 * count); });
+    const u32 buffer = TheVm().Allocate(0x800);              // two halves: 256 left samples, then 256 right, each
+    auto fill = [&](u32 half, Spu2::s16 value) {
+        for (u32 i = 0; i < 256; ++i) {
+            const Spu2::s16 right = Spu2::s16(-value);
+            std::memcpy(TheVm().ram + buffer + half * 0x400 + i * 2, &value, 2);
+            std::memcpy(TheVm().ram + buffer + half * 0x400 + 0x200 + i * 2, &right, 2);
+        }
+    };
+    fill(0, 1000);
+    fill(1, 2000);
+    Spu2::s16 next = 3000;
+    int halves = 0;
+    SdSetBlockHalfHandler(1, [&](u32 core) {
+        fill((SdBlockTransStatus(core) >> 24) ^ 1, next);   // the half just played
+        next = Spu2::s16(next + 1000);
+        ++halves;
+    });
+    SoundCatchUp();
+    const std::size_t start = heard.size() / 2;
+    SdBlockTrans(1, 0x10, buffer, 0x800);            // SD_TRANS_WRITE | SD_TRANS_LOOP
+    ps2host::AdvanceClock(32'000'000);               // 1,536 samples: six halves
+    SoundCatchUp();
+    std::vector<std::pair<int, std::size_t>> runs;   // (left, samples)
+    for (std::size_t i = start; i < heard.size() / 2; ++i)
+        if (runs.empty() || runs.back().first != heard[2 * i]) runs.push_back({heard[2 * i], 1});
+        else ++runs.back().second;
+    if (!runs.empty() && runs.front().first == 0) runs.erase(runs.begin());
+    bool whole = runs.size() >= 5 && runs[0].first > 0;
+    for (std::size_t n = 0; whole && n < 5; ++n)
+        whole = std::abs(double(runs[n].first) / runs[0].first - double(n + 1)) < 0.02 && (n == 0 || runs[n].second == 256);
+    Check(halves >= 5 && whole, "native sound: a refilled half plays next, whole");
+    SdBlockTrans(1, 2, 0, 0);                        // SD_TRANS_STOP
+    SdSetBlockHalfHandler(1, nullptr);
+    spu.SetOutput(nullptr);
+    TheVm().Free(buffer);
+}
+
+// A host RPC server catches the sound up to the request (SoundCatchUp), as
+// the IOP would have run before its server saw it: the stream's position
+// (sceSdBlockTransStatus) is the present's. iop::Run takes it on too, with
+// no IOP thread, once the sound is native.
+void RpcServersCatchTheSoundUp() {
+    using namespace ps2host::iop;
+    HeldClock held;
+    const u32 buffer = TheVm().Allocate(0x4000);             // halves of 2,048 samples: 42.7 ms
+    ps2host::RegisterRpcServer(0x7E570001u, [](u32, const std::vector<u8>&) {
+        SoundCatchUp();
+        const u32 status = SdBlockTransStatus(1);
+        std::vector<u8> reply(4);
+        std::memcpy(reply.data(), &status, 4);
+        return reply;
+    });
+    auto ask = [] {
+        const std::vector<u8> reply = ps2host::HostRpcServer(0x7E570001u)(0, {});
+        u32 status = 0;
+        std::memcpy(&status, reply.data(), 4);
+        return status;
+    };
+    SoundCatchUp();
+    SdBlockTrans(1, 0x10, buffer, 0x4000);
+    Check(ask() == buffer, "native sound: a stream starts in its first half");
+    ps2host::AdvanceClock(50'000'000);
+    Check(SdBlockTransStatus(1) == buffer, "native sound: nothing moves the stream but the IOP's time");
+    Check(ask() == ((1u << 24) | (buffer + 0x2000)), "native sound: a server's catch-up moves it to the present");
+    ps2host::AdvanceClock(50'000'000);
+    EnableNativeSound(true);
+    Run();
+    EnableNativeSound(false);
+    Check(SdBlockTransStatus(1) == buffer, "native sound: iop::Run moves it on");
+    SdBlockTrans(1, 2, 0, 0);
+    ps2host::RegisterRpcServer(0x7E570001u, nullptr);
+    TheVm().Free(buffer);
+}
+
 void SpuDecodesAdpcmAndPlaysAVoice() {
     using ps2host::iop::Spu2;
     // Shift 0, filter 0: a nibble is the sample's top four bits.
@@ -2600,6 +2751,9 @@ int main() {
     SpuReverbHasNoImage();
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
+    SoundTicksLandOnTheirSample();
+    BlockHalvesRefillFromTheHost();
+    RpcServersCatchTheSoundUp();
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

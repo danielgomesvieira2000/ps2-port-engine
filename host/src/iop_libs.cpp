@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 #include "iop_vm_internal.h"
 #include "spu2.h"
 #include "ps2host/disc.h"
+#include "ps2host/iop_sound.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
@@ -1306,6 +1308,14 @@ struct Sound {
     // The IOP's instructions at the last SoundInterrupts: while the IOP
     // catches up, the sound goes no faster than they.
     u64 sound_instructions = 0;
+    // A host driver's (iop_sound.h): its block halves' handlers, ahead of the
+    // IOP's; its tick, due at next_tick_ns of IOP time - in nanoseconds, as
+    // FSIOPSND's 66 horizontal blanks are no whole number of microseconds.
+    std::function<void(u32)> host_half[2];
+    std::function<void(u64)> ticker;
+    u64 tick_period_ns = 0, next_tick_ns = 0;
+    bool native = false;            // EnableNativeSound
+    bool guest_half = false;        // the IOP's half handler ran: its threads go before the SPU2 reads on
 };
 
 Sound& S() {
@@ -1313,23 +1323,44 @@ Sound& S() {
     return sound;
 }
 
-Outcome SdQuit(Vm&, Context& c) { return Ret(c, KE_OK); }
-
-// sceSdInit: libsd leaves every voice of both cores mixed, dry and into the
-// effect (VMIXL, VMIXR, VMIXEL, VMIXER all 24 bits; PCSX2's SPU2 resets so).
-// A driver that only clears the effect mix and never sets the dry one -
-// Mister Mosquito's SNDN2DRV - relies on it: at 0 its narration and music
-// voice went nowhere.
-Outcome SdInit(Vm&, Context& c) {
-    for (u32 core = 0; core < 2; ++core)
-        for (u32 which : {0x18u, 0x19u, 0x1Au, 0x1Bu}) S().spu.SetSwitch((which << 8) | core, 0xFFFFFF);
-    return Ret(c, KE_OK);
+// PS2HOST_SD_LOG=<file>: a line per libsd call that changes the SPU2 - the
+// time (us), the call, its entry and value - from the interpreter's modules
+// and host drivers alike, so two runs' compare (sdlogdiff.py). The time is
+// the emulated clock's (ClockNs), not NowUs: the IOP's clock starts at its
+// first use, which differs as the modules do, the emulated clock's does not
+// (--virtual-time). IOP addresses are marked iop= (they differ as the heap
+// does) and a transfer's data is hashed. PS2HOST_SD_LOG_ALL=1 adds the reads,
+// which drivers poll.
+std::FILE* SdLogFile() {
+    static std::FILE* const file = [] {
+        const char* path = std::getenv("PS2HOST_SD_LOG");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    return file;
 }
 
-Outcome SdSetParam(Vm&, Context& c) { S().spu.SetParam(c.r[4] & 0xFFFF, c.r[5] & 0xFFFF); return Ret(c, 0); }
-Outcome SdGetParam(Vm&, Context& c) { return Ret(c, S().spu.GetParam(c.r[4] & 0xFFFF)); }
-Outcome SdSetSwitch(Vm&, Context& c) { S().spu.SetSwitch(c.r[4] & 0xFFFF, c.r[5]); return Ret(c, 0); }
-Outcome SdGetSwitch(Vm&, Context& c) { return Ret(c, S().spu.GetSwitch(c.r[4] & 0xFFFF)); }
+bool SdLogAll() {
+    static const bool all = SdLogFile() && std::getenv("PS2HOST_SD_LOG_ALL");
+    return all;
+}
+
+void SdLog(const char* format, ...) {
+    std::FILE* file = SdLogFile();
+    if (!file) return;
+    std::fprintf(file, "%llu ", static_cast<unsigned long long>(ClockNs() / 1000));
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(file, format, args);
+    va_end(args);
+    std::fputc('\n', file);
+}
+
+u32 Fnv(const u8* data, u32 size) {
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < size; ++i) hash = (hash ^ data[i]) * 16777619u;
+    return hash;
+}
+
 // The SPU2's interrupt traffic (SoundIrqTrace): the last 1,024 events, the
 // same one again counted rather than kept.
 struct IrqEvent {
@@ -1358,15 +1389,146 @@ void NoteSet(u64 us, bool addr, u32 entry, u32 value, u32 by) {
     if (!addr && (entry & ~1u) == 0x4) NoteIrq(us, 'E', entry & 1, value, by);
 }
 
-Outcome SdSetAddr(Vm& vm, Context& c) {
-    NoteSet(vm.NowUs(), true, c.r[4] & 0xFFFF, u32(c.r[5]), u32(c.r[31]));
-    S().spu.SetAddr(c.r[4] & 0xFFFF, c.r[5]);
+// The IOP code calling libsd now (its return address), for NoteSet; 0 the host.
+u32 g_by = 0;
+
+}  // namespace
+
+// libsd itself: for the interpreter's modules (the stubs after it unpack
+// their registers) and for host drivers (iop_sound.h), the one SPU2.
+
+// sceSdInit: libsd leaves every voice of both cores mixed, dry and into the
+// effect (VMIXL, VMIXR, VMIXEL, VMIXER all 24 bits; PCSX2's SPU2 resets so).
+// A driver that only clears the effect mix and never sets the dry one -
+// Mister Mosquito's SNDN2DRV - relies on it: at 0 its narration and music
+// voice went nowhere.
+void SdInit() {
+    SdLog("Init");
+    for (u32 core = 0; core < 2; ++core)
+        for (u32 which : {0x18u, 0x19u, 0x1Au, 0x1Bu}) S().spu.SetSwitch((which << 8) | core, 0xFFFFFF);
+}
+
+void SdSetParam(u32 entry, u32 value) {
+    SdLog("SetParam 0x%04X 0x%04X", entry & 0xFFFF, value & 0xFFFF);
+    S().spu.SetParam(entry & 0xFFFF, value & 0xFFFF);
+}
+
+u32 SdGetParam(u32 entry) {
+    const u32 value = S().spu.GetParam(entry & 0xFFFF);
+    if (SdLogAll()) SdLog("GetParam 0x%04X 0x%04X", entry & 0xFFFF, value);
+    return value;
+}
+
+void SdSetSwitch(u32 entry, u32 value) {
+    SdLog("SetSwitch 0x%04X 0x%06X", entry & 0xFFFF, value);
+    S().spu.SetSwitch(entry & 0xFFFF, value);
+}
+
+u32 SdGetSwitch(u32 entry) {
+    const u32 value = S().spu.GetSwitch(entry & 0xFFFF);
+    if (SdLogAll()) SdLog("GetSwitch 0x%04X 0x%06X", entry & 0xFFFF, value);
+    return value;
+}
+
+void SdSetAddr(u32 entry, u32 value) {
+    NoteSet(TheVm().NowUs(), true, entry & 0xFFFF, value, g_by);
+    SdLog("SetAddr 0x%04X 0x%06X", entry & 0xFFFF, value);
+    S().spu.SetAddr(entry & 0xFFFF, value);
+}
+
+void SdSetCoreAttr(u32 entry, u32 value) {
+    NoteSet(TheVm().NowUs(), false, entry & 0xFFFF, value & 0xFFFF, g_by);
+    SdLog("SetCoreAttr 0x%04X 0x%04X", entry & 0xFFFF, value & 0xFFFF);
+    S().spu.SetCoreAttr(entry & 0xFFFF, value & 0xFFFF);
+}
+
+int SdSetEffectAttr(u32 core, u32 mode, s32 depth_l, s32 depth_r, u32 delay, u32 feedback) {
+    const int result = S().spu.SetEffectAttr(core & 1, mode, depth_l, depth_r, delay, feedback);
+    SdLog("SetEffectAttr %u 0x%X %d %d %u %u = %d", core & 1, mode, depth_l, depth_r, delay, feedback, result);
+    return result;
+}
+
+void SdGetEffectAttr(u32 core, u32 out[6]) {
+    s32 depth_left = 0, depth_right = 0;
+    out[0] = core & 1;
+    S().spu.GetEffectAttr(core & 1, &out[1], &depth_left, &depth_right, &out[4], &out[5]);
+    out[2] = u32(depth_left);
+    out[3] = u32(depth_right);
+}
+
+// sceSdVoiceTrans(channel, mode, iop_address, spu_address, size): into (or
+// out of) SPU RAM at once. The DMA's completion interrupt is the stub's.
+u32 SdVoiceTrans(u32 ch, u32 mode, u32 iop_address, u32 spu_address, u32 size) {
+    mode &= 0xFFFF;
+    u8* data = size ? TheVm().At(iop_address, size) : nullptr;
+    if ((mode & 3) == 0) {
+        if (data) S().spu.Write(spu_address, data, size);   // a range outside IOP RAM moves nothing
+    } else if ((mode & 3) == 1) {
+        if (data) S().spu.Read(spu_address, data, size);
+    }
+    if (SdLogFile())
+        SdLog("VoiceTrans %u 0x%X spu=0x%X size=0x%X data=%08X iop=0x%X", ch & 1, mode, spu_address, size,
+              data ? Fnv(data, size) : 0, iop_address);
+    // As libsd answers (ps2sdk voice.c): DMA the size, IO-mode writes 0.
+    return (mode & 8) ? 0 : size;
+}
+
+// sceSdBlockTrans(channel, mode, iop_address, size, ...): with SD_TRANS_LOOP,
+// the hardware streams the buffer's two halves in turn and interrupts after
+// each, at the output rate (48 kHz, 16-bit stereo: 192,000 bytes a second).
+u32 SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size) {
+    const u32 channel = ch & 1;
+    mode &= 0xFFFF;
+    SdLog("BlockTrans %u 0x%X size=0x%X iop=0x%X", channel, mode, size, iop_address);
+    Sound::Block& b = S().block[channel];
+    if ((mode & 3) == 2) {                   // SD_TRANS_STOP
+        b.active = false;
+        S().spu.SetInput(channel, nullptr, 0);
+        return 0;
+    }
+    b.active = true;
+    // Written to the core (SD_TRANS_WRITE): its sound-data input plays the
+    // buffer, from IOP memory, as the half-buffer interrupts below pace it.
+    if ((mode & 3) == 0 && iop_address < kRamSize && size <= kRamSize - iop_address)
+        S().spu.SetInput(channel, TheVm().ram + iop_address, size);
+    b.address = iop_address;
+    b.size = size;
+    b.half = 0;
+    const u32 bytes = (mode & 0x10) ? size / 2 : size;
+    b.period_us = u64(bytes) * 1000000 / 192000;
+    b.due_us = TheVm().NowUs() + b.period_us;
+    return 0;
+}
+
+u32 SdBlockTransStatus(u32 ch) {
+    const u32 channel = ch & 1;
+    const Sound::Block& b = S().block[channel];
+    // A buffer the SPU2 plays: the half it is playing.
+    const u32 half = S().spu.InputActive(channel) ? S().spu.InputHalf(channel) : b.half;
+    const u32 address = (b.address + half * (b.size / 2)) & 0xFFFFFF;
+    if (SdLogAll()) SdLog("BlockTransStatus %u half=%u iop=0x%X", channel, half, address);
+    return (half << 24) | address;
+}
+
+namespace {
+
+Outcome SdQuit(Vm&, Context& c) { return Ret(c, KE_OK); }
+Outcome SdInitStub(Vm&, Context& c) { SdInit(); return Ret(c, KE_OK); }
+Outcome SdSetParamStub(Vm&, Context& c) { SdSetParam(c.r[4], c.r[5]); return Ret(c, 0); }
+Outcome SdGetParamStub(Vm&, Context& c) { return Ret(c, SdGetParam(c.r[4])); }
+Outcome SdSetSwitchStub(Vm&, Context& c) { SdSetSwitch(c.r[4], c.r[5]); return Ret(c, 0); }
+Outcome SdGetSwitchStub(Vm&, Context& c) { return Ret(c, SdGetSwitch(c.r[4])); }
+Outcome SdSetAddrStub(Vm&, Context& c) {
+    g_by = u32(c.r[31]);
+    SdSetAddr(c.r[4], c.r[5]);
+    g_by = 0;
     return Ret(c, 0);
 }
 Outcome SdGetAddr(Vm&, Context& c) { return Ret(c, S().spu.GetAddr(c.r[4] & 0xFFFF)); }
-Outcome SdSetCoreAttr(Vm& vm, Context& c) {
-    NoteSet(vm.NowUs(), false, c.r[4] & 0xFFFF, u32(c.r[5] & 0xFFFF), u32(c.r[31]));
-    S().spu.SetCoreAttr(c.r[4] & 0xFFFF, c.r[5] & 0xFFFF);
+Outcome SdSetCoreAttrStub(Vm&, Context& c) {
+    g_by = u32(c.r[31]);
+    SdSetCoreAttr(c.r[4], c.r[5]);
+    g_by = 0;
     return Ret(c, 0);
 }
 Outcome SdGetCoreAttr(Vm&, Context& c) { return Ret(c, S().spu.GetCoreAttr(c.r[4] & 0xFFFF)); }
@@ -1388,41 +1550,35 @@ Outcome SdPitch2Note(Vm&, Context& c) {
     return Ret(c, u32((note << 8) | (fine & 0xFF)));
 }
 
-u64 g_batch_us = 0;
-u32 g_batch_by = 0;
-
 u32 Batch(u32 func, u32 entry, u32 value) {
-    Spu2& s = S().spu;
-    if (func == 0x03 || func == 0x04) NoteSet(g_batch_us, func == 0x03, entry, func == 0x04 ? value & 0xFFFF : value, g_batch_by);
     switch (func) {
-        case 0x01: s.SetParam(entry, value & 0xFFFF); return 0;
-        case 0x02: s.SetSwitch(entry, value); return 0;
-        case 0x03: s.SetAddr(entry, value); return 0;
-        case 0x04: s.SetCoreAttr(entry, value & 0xFFFF); return 0;
-        case 0x11: return s.GetParam(entry);
-        case 0x12: return s.GetSwitch(entry);
-        case 0x13: return s.GetAddr(entry);
-        case 0x14: return s.GetCoreAttr(entry);
+        case 0x01: SdSetParam(entry, value); return 0;
+        case 0x02: SdSetSwitch(entry, value); return 0;
+        case 0x03: SdSetAddr(entry, value); return 0;
+        case 0x04: SdSetCoreAttr(entry, value); return 0;
+        case 0x11: return SdGetParam(entry);
+        case 0x12: return SdGetSwitch(entry);
+        case 0x13: return S().spu.GetAddr(entry);
+        case 0x14: return S().spu.GetCoreAttr(entry);
         default: throw Unimplemented{"IOP: sceSdProcBatch function " + std::to_string(func)};
     }
 }
 
 Outcome SdProcBatch(Vm& vm, Context& c) {
     const u32 batch = A(vm, c, 0), rets = A(vm, c, 1), count = A(vm, c, 2);
-    g_batch_us = vm.NowUs();
-    g_batch_by = u32(c.r[31]);
+    g_by = u32(c.r[31]);
     for (u32 i = 0; i < count; ++i) {
         const u32 head = vm.Read(batch + 8 * i, 4), value = vm.Read(batch + 8 * i + 4, 4);
         const u32 result = Batch(head & 0xFFFF, head >> 16, value);
         if (rets) vm.Write(rets + 4 * i, result, 4);
     }
+    g_by = 0;
     return Ret(c, count);
 }
 
 Outcome SdProcBatchEx(Vm& vm, Context& c) {
     const u32 batch = A(vm, c, 0), rets = A(vm, c, 1), count = A(vm, c, 2), voices = A(vm, c, 3);
-    g_batch_us = vm.NowUs();
-    g_batch_by = u32(c.r[31]);
+    g_by = u32(c.r[31]);
     u32 done = 0;
     for (u32 i = 0; i < count; ++i) {
         const u32 head = vm.Read(batch + 8 * i, 4), value = vm.Read(batch + 8 * i + 4, 4);
@@ -1434,61 +1590,23 @@ Outcome SdProcBatchEx(Vm& vm, Context& c) {
             ++done;
         }
     }
+    g_by = 0;
     return Ret(c, done);
 }
 
-// sceSdVoiceTrans(channel, mode, iop_address, spu_address, size): into SPU RAM
-// at once; the channel's transfer interrupt follows, as the DMA's would.
-Outcome SdVoiceTrans(Vm& vm, Context& c) {
-    const u32 channel = c.r[4] & 1, mode = c.r[5] & 0xFFFF, iop = A(vm, c, 2), spu = A(vm, c, 3);
-    const u32 size = A(vm, c, 4);
-    Sound& s = S();
-    if ((mode & 3) == 0) {
-        if (size) s.spu.Write(spu, vm.At(iop, size), size);
-    } else if ((mode & 3) == 1) {
-        if (size) s.spu.Read(spu, vm.At(iop, size), size);
-    }
-    // Only a DMA transfer interrupts when done; SD_TRANS_MODE_IO (8) is the CPU
-    // writing through the SPU2's registers, finished when the call returns.
-    if (!(mode & 8)) s.pending.push_back(channel);
-    // As libsd answers (ps2sdk voice.c): DMA the size, IO-mode writes 0.
-    return Ret(c, (mode & 8) ? 0 : size);
+// The channel's transfer interrupt follows a voice transfer, as the DMA's
+// would - only a DMA's: SD_TRANS_MODE_IO (8) is the CPU writing through the
+// SPU2's registers, finished when the call returns.
+Outcome SdVoiceTransStub(Vm& vm, Context& c) {
+    const u32 size = SdVoiceTrans(c.r[4], c.r[5], A(vm, c, 2), A(vm, c, 3), A(vm, c, 4));
+    if (!(c.r[5] & 8)) S().pending.push_back(c.r[4] & 1);
+    return Ret(c, size);
 }
 
 Outcome SdVoiceTransStatus(Vm&, Context& c) { return Ret(c, 1); }     // complete
 
-// sceSdBlockTrans(channel, mode, iop_address, size, ...): with SD_TRANS_LOOP,
-// the hardware streams the buffer's two halves in turn and interrupts after
-// each, at the output rate (48 kHz, 16-bit stereo: 192,000 bytes a second).
-Outcome SdBlockTrans(Vm& vm, Context& c) {
-    const u32 channel = c.r[4] & 1, mode = c.r[5] & 0xFFFF, address = A(vm, c, 2), size = A(vm, c, 3);
-    Sound::Block& b = S().block[channel];
-    if ((mode & 3) == 2) {                   // SD_TRANS_STOP
-        b.active = false;
-        S().spu.SetInput(channel, nullptr, 0);
-        return Ret(c, 0);
-    }
-    b.active = true;
-    // Written to the core (SD_TRANS_WRITE): its sound-data input plays the
-    // buffer, from IOP memory, as the half-buffer interrupts below pace it.
-    if ((mode & 3) == 0 && address < kRamSize && size <= kRamSize - address)
-        S().spu.SetInput(channel, vm.ram + address, size);
-    b.address = address;
-    b.size = size;
-    b.half = 0;
-    const u32 bytes = (mode & 0x10) ? size / 2 : size;
-    b.period_us = u64(bytes) * 1000000 / 192000;
-    b.due_us = vm.NowUs() + b.period_us;
-    return Ret(c, 0);
-}
-
-Outcome SdBlockTransStatus(Vm&, Context& c) {
-    const u32 channel = c.r[4] & 1;
-    const Sound::Block& b = S().block[channel];
-    // A buffer the SPU2 plays: the half it is playing.
-    const u32 half = S().spu.InputActive(channel) ? S().spu.InputHalf(channel) : b.half;
-    return Ret(c, (half << 24) | ((b.address + half * (b.size / 2)) & 0xFFFFFF));
-}
+Outcome SdBlockTransStub(Vm& vm, Context& c) { return Ret(c, SdBlockTrans(c.r[4], c.r[5], A(vm, c, 2), A(vm, c, 3))); }
+Outcome SdBlockTransStatusStub(Vm&, Context& c) { return Ret(c, SdBlockTransStatus(c.r[4])); }
 
 Outcome SdStopTrans(Vm&, Context& c) {
     S().block[c.r[4] & 1].active = false;
@@ -1530,24 +1648,23 @@ Outcome SdGetSpu2IntrHandlerArgument(Vm&, Context& c) { return Ret(c, S().spu2.a
 Outcome SdReturnsPrevious(Vm&, Context& c) { return Ret(c, 0); }
 
 // sceSdEffectAttr: int core, int mode, short depth_L, short depth_R, int delay, int feedback.
-Outcome SdSetEffectAttr(Vm& vm, Context& c) {
+Outcome SdSetEffectAttrStub(Vm& vm, Context& c) {
     const u32 p = A(vm, c, 1);
     const s32 depth_left = s32(std::int16_t(vm.Read(p + 8, 2))), depth_right = s32(std::int16_t(vm.Read(p + 10, 2)));
-    return Ret(c, u32(S().spu.SetEffectAttr(c.r[4] & 1, vm.Read(p + 4, 4), depth_left, depth_right,
-                                            vm.Read(p + 12, 4), vm.Read(p + 16, 4))));
+    return Ret(c, u32(SdSetEffectAttr(c.r[4], vm.Read(p + 4, 4), depth_left, depth_right, vm.Read(p + 12, 4),
+                                      vm.Read(p + 16, 4))));
 }
 
-Outcome SdGetEffectAttr(Vm& vm, Context& c) {
+Outcome SdGetEffectAttrStub(Vm& vm, Context& c) {
     const u32 p = A(vm, c, 1);
-    u32 mode = 0, delay = 0, feedback = 0;
-    s32 depth_left = 0, depth_right = 0;
-    S().spu.GetEffectAttr(c.r[4] & 1, &mode, &depth_left, &depth_right, &delay, &feedback);
-    vm.Write(p, c.r[4] & 1, 4);
-    vm.Write(p + 4, mode, 4);
-    vm.Write(p + 8, u32(depth_left) & 0xFFFF, 2);
-    vm.Write(p + 10, u32(depth_right) & 0xFFFF, 2);
-    vm.Write(p + 12, delay, 4);
-    vm.Write(p + 16, feedback, 4);
+    u32 attr[6];
+    SdGetEffectAttr(c.r[4], attr);
+    vm.Write(p, attr[0], 4);
+    vm.Write(p + 4, attr[1], 4);
+    vm.Write(p + 8, attr[2] & 0xFFFF, 2);
+    vm.Write(p + 10, attr[3] & 0xFFFF, 2);
+    vm.Write(p + 12, attr[4], 4);
+    vm.Write(p + 16, attr[5], 4);
     return Ret(c, 0);
 }
 
@@ -1618,17 +1735,17 @@ const Map& Table() {
         {{"sifcmd", 23}, SifGetOtherData},
         {{"sysclib", 8}, LookCtypeTable},
         {{"vblank", 4}, WaitVblank}, {{"vblank", 5}, WaitVblank},
-        {{"libsd", 2}, SdQuit}, {{"libsd", 4}, SdInit},
-        {{"libsd", 5}, SdSetParam}, {{"libsd", 6}, SdGetParam},
-        {{"libsd", 7}, SdSetSwitch}, {{"libsd", 8}, SdGetSwitch},
-        {{"libsd", 9}, SdSetAddr}, {{"libsd", 10}, SdGetAddr},
-        {{"libsd", 11}, SdSetCoreAttr}, {{"libsd", 12}, SdGetCoreAttr},
+        {{"libsd", 2}, SdQuit}, {{"libsd", 4}, SdInitStub},
+        {{"libsd", 5}, SdSetParamStub}, {{"libsd", 6}, SdGetParamStub},
+        {{"libsd", 7}, SdSetSwitchStub}, {{"libsd", 8}, SdGetSwitchStub},
+        {{"libsd", 9}, SdSetAddrStub}, {{"libsd", 10}, SdGetAddr},
+        {{"libsd", 11}, SdSetCoreAttrStub}, {{"libsd", 12}, SdGetCoreAttr},
         {{"libsd", 13}, SdNote2Pitch}, {{"libsd", 14}, SdPitch2Note},
         {{"libsd", 15}, SdProcBatch}, {{"libsd", 16}, SdProcBatchEx},
-        {{"libsd", 17}, SdVoiceTrans}, {{"libsd", 18}, SdBlockTrans},
-        {{"libsd", 19}, SdVoiceTransStatus}, {{"libsd", 20}, SdBlockTransStatus},
+        {{"libsd", 17}, SdVoiceTransStub}, {{"libsd", 18}, SdBlockTransStub},
+        {{"libsd", 19}, SdVoiceTransStatus}, {{"libsd", 20}, SdBlockTransStatusStub},
         {{"libsd", 21}, SdSetTransCallback}, {{"libsd", 22}, SdSetIrqCallback},
-        {{"libsd", 23}, SdSetEffectAttr}, {{"libsd", 24}, SdGetEffectAttr},
+        {{"libsd", 23}, SdSetEffectAttrStub}, {{"libsd", 24}, SdGetEffectAttrStub},
         {{"libsd", 25}, Succeed}, {{"libsd", 26}, SdSetTransIntrHandler},
         {{"libsd", 27}, SdSetSpu2IntrHandler}, {{"libsd", 28}, SdGetTransIntrHandlerArgument},
         {{"libsd", 29}, SdGetSpu2IntrHandlerArgument}, {{"libsd", 30}, SdStopTrans},
@@ -1678,28 +1795,75 @@ void EnableSound() {
     S().spu.SetOutput([](const Spu2::s16* frames, u32 count) { AudioFrames(frames, count); });
 }
 
-// Due sound interrupts: a voice transfer's completion, a block transfer's
-// half-buffer. Called by the interpreter's scheduler (iop_vm.cpp).
-bool SoundInterrupts(Vm& vm, bool idle) {
+Spu2& TheSpu2() { return S().spu; }
+
+namespace {
+
+// The SPU2's own interrupt: playback (or a transfer) reached IRQA.
+void SpuIrq(Vm& vm, u32 core) {
     Sound& s = S();
-    std::vector<u32> due;
-    due.swap(s.pending);
-    const u64 now = vm.NowUs();
+    NoteIrq(vm.NowUs(), 'F', core, s.spu.GetAddr((0x1Fu << 8) | core), s.spu2.function ? s.spu2.function : s.irq_callback);
+    if (s.spu2.function) vm.Call(s.spu2.function, {1u << core, s.spu2.arg});
+    else if (s.irq_callback) vm.Call(s.irq_callback, {0});
+}
+
+// A block transfer's half begun: the host driver's handler, else the IOP's
+// (true: the IOP's ran).
+bool BlockHalf(Vm& vm, u32 core) {
+    Sound& s = S();
+    if (s.host_half[core]) {
+        const std::function<void(u32)> handler = s.host_half[core];    // it may replace itself
+        handler(core);
+        return false;
+    }
+    if (s.transfer[core].function) vm.Call(s.transfer[core].function, {core, s.transfer[core].arg});
+    else if (s.transfer_callback[core]) vm.Call(s.transfer_callback[core], {0});
+    else return false;
+    return true;
+}
+
+void InputHalfBegun(Vm& vm, u32 core) {
+    S().block[core].half = S().spu.InputHalf(core);
+    if (BlockHalf(vm, core)) S().guest_half = true;
+}
+
+// Due transfer interrupts besides the SPU2's input: a voice transfer's
+// completion (the IOP's handler only: a host driver's VoiceTrans has none),
+// a block transfer's half where no input plays it (timed).
+void TransferInterrupts(Vm& vm, u64 now) {
+    Sound& s = S();
+    std::vector<u32> done, halves;
+    done.swap(s.pending);
     for (u32 ch = 0; ch < 2; ++ch) {
         Sound::Block& b = s.block[ch];
-        // A buffer the SPU2 plays interrupts as it plays it (below).
+        // A buffer the SPU2 plays interrupts as it plays it (Advance).
         if (s.spu.InputActive(ch)) continue;
         if (b.active && b.period_us && now >= b.due_us) {
             b.half ^= 1;
             b.due_us += b.period_us;
             if (b.due_us < now) b.due_us = now + b.period_us;   // fell behind: don't burst
-            due.push_back(ch);
+            halves.push_back(ch);
         }
     }
-    for (u32 ch : due) {
+    for (u32 ch : done) {
         if (s.transfer[ch].function) vm.Call(s.transfer[ch].function, {ch, s.transfer[ch].arg});
         else if (s.transfer_callback[ch]) vm.Call(s.transfer_callback[ch], {0});
     }
+    for (u32 ch : halves) BlockHalf(vm, ch);
+}
+
+}  // namespace
+
+// Due sound interrupts: a voice transfer's completion, a block transfer's
+// half-buffer. Called by the interpreter's scheduler (iop_vm.cpp).
+bool SoundInterrupts(Vm& vm, bool idle) {
+    Sound& s = S();
+    const u64 now = vm.NowUs();
+    if (s.native) {
+        AdvanceNative(now);
+        return s.spu.PlayedUs() + 21 < now;
+    }
+    TransferInterrupts(vm, now);
     // The SPU2 runs beside the IOP, and a stream's decoder (CRI's ADX) on the
     // IOP keeps a half of the buffer ahead of it. The IOP here runs in bursts
     // (between the EE's frames, or as it idles): through a burst the sound
@@ -1716,20 +1880,70 @@ bool SoundInterrupts(Vm& vm, bool idle) {
     const bool streaming = s.spu.InputActive(0) || s.spu.InputActive(1);
     u64 to = idle || !played || !streaming ? now : std::min(now, played + executed * 1000 / 36864);
     if (to + 50'000 < now) to = now - 50'000;
-    // The SPU2's own interrupt: playback (or a transfer) reached IRQA.
     Timed timed(Section::Spu2);
-    s.spu.Advance(to, [&](u32 core) {
-        NoteIrq(vm.NowUs(), 'F', core, s.spu.GetAddr((0x1Fu << 8) | core), s.spu2.function ? s.spu2.function : s.irq_callback);
-        if (s.spu2.function) vm.Call(s.spu2.function, {1u << core, s.spu2.arg});
-        else if (s.irq_callback) vm.Call(s.irq_callback, {0});
-    }, [&](u32 core) {
-        Sound::Block& b = s.block[core];
-        b.half = s.spu.InputHalf(core);
-        if (s.transfer[core].function) vm.Call(s.transfer[core].function, {core, s.transfer[core].arg});
-        else if (s.transfer_callback[core]) vm.Call(s.transfer_callback[core], {0});
-    });
+    s.spu.Advance(to, [&](u32 core) { SpuIrq(vm, core); }, [&](u32 core) { InputHalfBegun(vm, core); });
+    s.guest_half = false;
     return s.spu.PlayedUs() + 21 < now;     // a sample (20.8 us) or more to play
 }
+
+// A host driver's sound (iop_sound.h) to `now`: the SPU2 played up to each
+// tick due, the tick run at its own time, and on - a half the input begins
+// stops the SPU2 and its handler runs there, as on the console. Not paced by
+// the IOP's instructions: a host driver has none, its work done as it is
+// called. Only an IOP module's half handler (a module still in the
+// interpreter) ends it early, for its threads to run before the SPU2 reads on
+// (iop::Run comes back: SoundInterrupts).
+void AdvanceNative(u64 now) {
+    Sound& s = S();
+    Vm& vm = TheVm();
+    // A tick or a half handler catching up (SoundCatchUp) is already inside.
+    static bool advancing = false;
+    if (advancing) return;
+    struct Inside {
+        Inside() { advancing = true; }
+        ~Inside() { advancing = false; }
+    } inside;
+    for (;;) {
+        // More than 100 ms behind (the host stalled): the missed ticks dropped,
+        // as the IOP's timers drop theirs (TimerInterrupts).
+        if (s.ticker && s.next_tick_ns + 100'000'000 < now * 1000) s.next_tick_ns = now * 1000;
+        const bool tick = s.ticker && s.next_tick_ns <= now * 1000;
+        const u64 target = tick ? s.next_tick_ns / 1000 : now;
+        TransferInterrupts(vm, target);
+        for (u64 played = ~0ull; s.spu.PlayedUs() + 21 < target && s.spu.PlayedUs() != played && !s.guest_half;) {
+            played = s.spu.PlayedUs();
+            Timed timed(Section::Spu2);
+            s.spu.Advance(target, [&](u32 core) { SpuIrq(vm, core); }, [&](u32 core) { InputHalfBegun(vm, core); });
+        }
+        if (s.guest_half) {
+            s.guest_half = false;
+            return;
+        }
+        if (!tick) return;
+        s.next_tick_ns += s.tick_period_ns;
+        const std::function<void(u64)> ticker = s.ticker;   // it may stop itself
+        ticker(target);
+    }
+}
+
+bool NativeSound() { return S().native; }
+
+void SdSetBlockHalfHandler(u32 core, std::function<void(u32 core)> fn) { S().host_half[core & 1] = std::move(fn); }
+
+void SetSoundTicker(u64 period_ns, std::function<void(u64 now_us)> fn) {
+    Sound& s = S();
+    if (!period_ns || !fn) {
+        s.ticker = nullptr;
+        return;
+    }
+    s.ticker = std::move(fn);
+    s.tick_period_ns = period_ns;
+    s.next_tick_ns = NowUs() * 1000 + period_ns;
+}
+
+u64 NowUs() { return TheVm().NowUs(); }
+void SoundCatchUp() { AdvanceNative(NowUs()); }
+void EnableNativeSound(bool on) { S().native = on; }
 
 std::string Format(Vm& vm, u32 format, const std::function<u32()>& next) {
     const std::string f = vm.String(format, 4096);

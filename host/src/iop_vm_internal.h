@@ -183,7 +183,7 @@ struct Vm {
         const u32 physical = address & 0x1FFFFFFFu;
         if (physical < 0x00800000u) {                       // RAM and its mirrors
             const u32 offset = physical & (kRamSize - 1);
-            if (offset + size <= kRamSize) return ram + offset;
+            if (size <= kRamSize - offset) return ram + offset;   // no u32 wrap on a huge size
         }
         return nullptr;
     }
@@ -255,6 +255,13 @@ void ServeNext(Vm& vm, Thread& t);
 // Due sound interrupts, the SPU2 run on; `idle`: the IOP has nothing to run,
 // the sound may go on to the present. True while the sound is behind it.
 bool SoundInterrupts(Vm& vm, bool idle = false);
+/* A host sound driver's (iop_sound.h, EnableNativeSound): the SPU2, its
+   tick and its block halves on to `now_us`, the tick at its own time. */
+bool NativeSound();
+void AdvanceNative(u64 now_us);
+/* The SPU2 libsd drives (tests: where its output goes). */
+class Spu2;
+Spu2& TheSpu2();
 
 /* printf-style formatting from IOP memory: `next` yields each argument word. */
 std::string Format(Vm& vm, u32 format, const std::function<u32()>& next);
