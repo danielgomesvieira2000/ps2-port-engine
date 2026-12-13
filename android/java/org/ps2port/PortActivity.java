@@ -230,7 +230,7 @@ public class PortActivity extends SDLActivity {
                 if (rejected == null || rejected.isEmpty()) {
                     new AlertDialog.Builder(this)
                         .setTitle(gameName)
-                        .setMessage("Choose your own " + gameName + " disc image (.iso) - it stays on your device; "
+                        .setMessage("Choose your own " + gameName + " disc image (.iso or .chd) - it stays on your device; "
                                     + "the game reads it from there.")
                         .setCancelable(false)
                         .setPositiveButton("Choose", (d, w) -> launchPicker())

@@ -87,6 +87,11 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS2_ENGINE_DIR}
 target_include_directories(ps2host PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)
 target_link_libraries(ps2host PUBLIC ps2rt)
 
+# CHD disc images (disc.cpp): libchdr, static, its archive pinned.
+set(BUILD_SHARED_LIBS OFF)
+include(${PS2_ENGINE_DIR}/cmake/libchdr.cmake)
+target_link_libraries(ps2host PRIVATE chdr-static)
+
 # Texture packs (texture_pack.cpp): single headers, pinned by hash - xxHash
 # (BSD-2-Clause; PCSX2's names are XXH3 hashes), bcdec (MIT or Unlicense; DDS
 # BC1-BC7) and stb_image (MIT or public domain; PNG). And for the host's music

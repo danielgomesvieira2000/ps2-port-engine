@@ -5,18 +5,23 @@
  *
  * An image is an .iso (2048-byte sectors, a DVD's usual form) or a raw CD image
  * (.bin of 2352-byte sectors: sync, header, Mode 1 data at 16 or Mode 2 data at
- * 24), opened directly or through the .cue sheet naming it.
+ * 24), opened directly or through the .cue sheet naming it, or either kept in a
+ * CHD (MAME's compressed image: a DVD's, or a CD's first track, 2048 or 2352
+ * bytes a sector), read through libchdr a hunk at a time.
  */
 
 #ifndef PS2HOST_DISC_H
 #define PS2HOST_DISC_H
 
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "ps2rt/types.h"
+
+struct _chd_file;      // libchdr's
 
 namespace ps2host {
 
@@ -32,12 +37,14 @@ public:
 
     ~Disc();
 
-    /* Open an image file: an .iso, a raw .bin, or a .cue naming one. */
+    /* Open an image file: an .iso, a raw .bin, a .cue naming one, or a .chd. */
     bool Open(const std::string& path);
     /* Use an image held in memory instead (the host's own tests): 2048-byte
        sectors, or raw 2352-byte ones when it starts with a sector's sync. */
     void Use(std::vector<u8> image);
     bool IsOpen() const { return file_ != nullptr || !memory_.empty(); }
+    /* Close the image (the destructor's, and Open's before it opens another). */
+    void Close();
     /* A CD rather than a DVD: a raw image, or an .iso small enough for a CD. */
     bool IsCd() const;
 
@@ -78,7 +85,9 @@ public:
 
 private:
     void DetectFormat();
+    bool OpenChd();
     bool ReadBytes(u64 offset, u64 length, u8* out);
+    bool ChdBytes(u64 offset, u64 length, u8* out);
     bool BaseRead(u32 lsn, u32 count, u8* out);
     // The overlay (AddFile): sectors changed or made, and the files' data.
     struct Overlaid {
@@ -97,6 +106,14 @@ private:
 
     std::FILE* file_ = nullptr;
     std::vector<u8> memory_;
+    std::mutex read_;           // the image's reads (the sound's streams read from their own thread)
+    // A CHD: its hunks read whole, the last one kept. A CD's are frames of
+    // 2352 + 96 (subcode), the track's sectors (chd_sector_ bytes) from
+    // chd_first_; a DVD's (chd_frame_ 0) are the image's bytes in order.
+    _chd_file* chd_ = nullptr;
+    std::vector<u8> hunk_;
+    u32 hunk_index_ = 0xFFFFFFFF;
+    u32 chd_frame_ = 0, chd_sector_ = 0, chd_first_ = 0;
     u64 size_ = 0;
     u32 data_offset_ = 0;       // within a raw sector: 16 (Mode 1), 24 (Mode 2); 0 for an .iso
     u32 sectors_ = 0;

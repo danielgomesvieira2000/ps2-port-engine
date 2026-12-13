@@ -1,4 +1,4 @@
-"""Disc images in the forms players keep them: a plain .iso, or a raw CD.
+"""Disc images in the forms players keep them: a plain .iso, a raw CD, or a CHD.
 
 DVD games come as .iso files of 2048-byte sectors. CD games are often kept raw,
 a .bin of 2352-byte sectors with a .cue sheet naming it. A raw sector starts
@@ -8,7 +8,8 @@ with a 12-byte sync pattern and a 4-byte header whose last byte is the mode:
   Mode 2 Form 1:  sync, header, 8-byte subheader, 2048 bytes at offset 24, ...
 
 PS2 CDs are Mode 2 (XA). `open_image` hands back a stream of the 2048-byte data
-of every sector, so ISO 9660 code reads either form the same way.
+of every sector, so ISO 9660 code reads either form the same way. A CHD (MAME's
+compressed image, see chd.py) holds one of the two and is read as that.
 
 Reference: ECMA-130 (CD-ROM), the CD-ROM XA specification.
 """
@@ -123,12 +124,14 @@ class RawSectorStream(io.RawIOBase):
 
 
 def open_image(path) -> BinaryIO:
-    """Open a disc image (.iso, raw .bin, or the .cue naming one) as a stream of
-    2048-byte sectors."""
+    """Open a disc image (.iso, raw .bin, the .cue naming one, or a .chd) as a
+    stream of 2048-byte sectors."""
+    from . import chd
+
     path = os.fspath(path)
     if path.lower().endswith(".cue"):
         path = cue_data_file(path)
-    raw = open(path, "rb")
+    raw = chd.ChdStream(path) if chd.is_chd(path) else open(path, "rb")
     try:
         offset = raw_data_offset(raw)
     except Exception:

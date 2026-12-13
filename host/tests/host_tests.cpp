@@ -233,6 +233,35 @@ void Record(std::vector<u8>& image, u32 at, u32 lsn, u32 size, u8 flags, const s
     std::memcpy(&image[at + 33], name.data(), name.size());
 }
 
+// An uncompressed CHD (v5, as libchdr reads any) holding `data`, with one
+// metadata entry of `tag` when `meta` is given.
+void WriteChd(const std::string& path, const std::vector<u8>& data, u32 hunk, u32 unit, u32 tag, const char* meta) {
+    auto big = [](std::vector<u8>& v, std::size_t at, u64 value, int bytes) {
+        for (int i = 0; i < bytes; ++i) v[at + i] = u8(value >> (8 * (bytes - 1 - i)));
+    };
+    const u32 hunks = u32((data.size() + hunk - 1) / hunk);
+    const std::string text = meta ? std::string(meta) + '\0' : std::string();
+    const std::size_t map = 124, metadata = map + 4u * hunks;
+    const std::size_t first = (metadata + 16 + text.size() + hunk - 1) / hunk * hunk;
+    std::vector<u8> file(first + std::size_t(hunks) * hunk, 0);
+    std::memcpy(&file[0], "MComprHD", 8);
+    big(file, 8, 124, 4);
+    big(file, 12, 5, 4);
+    big(file, 32, data.size(), 8);
+    big(file, 40, map, 8);
+    big(file, 48, meta ? metadata : 0, 8);
+    big(file, 56, hunk, 4);
+    big(file, 60, unit, 4);
+    for (u32 i = 0; i < hunks; ++i) big(file, map + 4 * i, first / hunk + i, 4);   // each hunk's place, in hunks
+    if (meta) {
+        big(file, metadata, tag, 4);
+        big(file, metadata + 4, text.size(), 4);    // (flags 0, then the length)
+        std::memcpy(&file[metadata + 16], text.data(), text.size());
+    }
+    std::memcpy(&file[first], data.data(), data.size());
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), std::streamsize(file.size()));
+}
+
 void DiscFindsFilesByPath() {
     using ps2host::kSectorSize;
     std::vector<u8> image(24 * kSectorSize, 0);
@@ -282,6 +311,54 @@ void DiscFindsFilesByPath() {
     Check(disc.ReadPattern(21, 1, 2, big.data()) && big[3] == 2 && std::memcmp(&big[12], "hello", 5) == 0,
           "an .iso's 2340-byte read has a made header");
     Check(!cd.Read(24, 1, sector), "reading past a raw image's end");
+
+    // The same disc kept in CHDs: a DVD's, and a CD's of 2048-byte sectors,
+    // of raw ones, and with a stored pregap - each sector in a 2448-byte frame.
+    {
+        constexpr u32 kFrame = 2448, kCht2 = 0x43485432, kChtr = 0x43485452;
+        auto frames = [](const std::vector<u8>& from, u32 sector, u32 lead) {
+            std::vector<u8> out(std::size_t(lead + from.size() / sector) * kFrame, 0);
+            for (std::size_t i = 0; i < from.size() / sector; ++i)
+                std::memcpy(&out[(lead + i) * kFrame], &from[i * sector], sector);
+            return out;
+        };
+        struct Chd {
+            std::vector<u8> data;
+            u32 hunk, unit, tag;
+            const char* meta;
+            const char* what;
+        } chds[] = {
+            {image, 4 * kSectorSize, kSectorSize, 0, nullptr, "a DVD's CHD"},
+            {frames(image, kSectorSize, 0), 8 * kFrame, kFrame, kChtr, "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:24",
+             "a CD's CHD of 2048-byte sectors"},
+            {frames(raw, ps2host::kRawSectorSize, 0), 8 * kFrame, kFrame, kCht2,
+             "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:24 PREGAP:0 PGTYPE:MODE2_RAW PGSUB:NONE POSTGAP:0",
+             "a CD's CHD of raw sectors"},
+            {frames(image, kSectorSize, 3), 8 * kFrame, kFrame, kCht2,
+             "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:27 PREGAP:3 PGTYPE:VMODE1 PGSUB:NONE POSTGAP:0",
+             "a CD's CHD with its pregap stored"},
+        };
+        const std::string path = (std::filesystem::temp_directory_path() / "ps2host_tests_disc.chd").string();
+        std::vector<u8> two(2 * kSectorSize);
+        for (const Chd& c : chds) {
+            WriteChd(path, c.data, c.hunk, c.unit, c.tag, c.meta);
+            ps2host::Disc chd;
+            Check(chd.Open(path) && chd.Find("/dir/inner.dat", &file) && file.lsn == 23 && file.size == 3 &&
+                      chd.Read(20, 2, two.data()) && std::memcmp(&two[kSectorSize], "hello", 5) == 0 &&
+                      !chd.Read(24, 1, sector),
+                  c.what);
+        }
+        WriteChd(path, chds[2].data, chds[2].hunk, chds[2].unit, chds[2].tag, chds[2].meta);
+        ps2host::Disc chd;
+        Check(chd.Open(path) && chd.ReadPattern(21, 1, 2, big.data()) && big[4] == 0xAB &&
+                  std::memcmp(&big[12], "hello", 5) == 0,
+              "a raw CHD's 2340-byte read has its own subheader");
+        WriteChd(path, chds[1].data, chds[1].hunk, chds[1].unit, kChtr, "TRACK:1 TYPE:AUDIO SUBTYPE:NONE FRAMES:24");
+        Check(!chd.Open(path) && !chd.IsOpen(), "a CHD of an audio CD is refused");
+        std::ofstream(path, std::ios::binary) << "MComprHD and nothing more";
+        Check(!chd.Open(path), "a damaged CHD is refused");
+        std::filesystem::remove(path);
+    }
 
     // Files laid over the disc: one replaced, one added to a directory, one
     // in a directory of its own - the image untouched.

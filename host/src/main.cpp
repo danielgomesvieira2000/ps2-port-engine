@@ -134,7 +134,7 @@ std::string PickDisc() {
     char file[MAX_PATH] = {};
     OPENFILENAMEA dialog = {};
     dialog.lStructSize = sizeof dialog;
-    dialog.lpstrFilter = "Disc images (*.iso; *.cue; *.bin)\0*.iso;*.cue;*.bin\0All files (*.*)\0*.*\0";
+    dialog.lpstrFilter = "Disc images (*.iso; *.chd; *.cue; *.bin)\0*.iso;*.chd;*.cue;*.bin\0All files (*.*)\0*.*\0";
     dialog.lpstrFile = file;
     dialog.nMaxFile = MAX_PATH;
     dialog.lpstrTitle = "Choose your " PS2HOST_GAME_NAME " disc image";
@@ -147,8 +147,8 @@ std::string PickDisc() {
 std::string PickDisc() {
     const std::string title = "Choose your " PS2HOST_GAME_NAME " disc image";
     const std::string commands[] = {
-        "zenity --file-selection --title=\"" + title + "\" --file-filter=\"Disc images | *.iso *.ISO *.cue *.CUE *.bin *.BIN\" 2>/dev/null",
-        "kdialog --getopenfilename \"$HOME\" \"*.iso *.cue *.bin|Disc images\" --title \"" + title + "\" 2>/dev/null",
+        "zenity --file-selection --title=\"" + title + "\" --file-filter=\"Disc images | *.iso *.ISO *.chd *.CHD *.cue *.CUE *.bin *.BIN\" 2>/dev/null",
+        "kdialog --getopenfilename \"$HOME\" \"*.iso *.chd *.cue *.bin|Disc images\" --title \"" + title + "\" 2>/dev/null",
     };
     for (const std::string& command : commands) {
         const std::string tool = command.substr(0, command.find(' '));
@@ -163,7 +163,7 @@ std::string PickDisc() {
         return path;
     }
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, PS2HOST_GAME_NAME,
-                             "Put an image of your " PS2HOST_GAME_NAME " disc (.iso, or .cue with its .bin) in the "
+                             "Put an image of your " PS2HOST_GAME_NAME " disc (.iso, .chd, or .cue with its .bin) in the "
                              "folder beside this program, or start it with --disc <image>.",
                              nullptr);
     return {};
@@ -281,7 +281,7 @@ std::vector<std::string> PlayArguments(const char* self) {
         for (const auto& entry : std::filesystem::directory_iterator(here, missing)) {
             std::string ext = entry.path().extension().string();
             for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
-            if ((ext == ".iso" || ext == ".bin" || ext == ".cue") && IsGameDisc(entry.path().string())) {
+            if ((ext == ".iso" || ext == ".chd" || ext == ".bin" || ext == ".cue") && IsGameDisc(entry.path().string())) {
                 disc = entry.path().string();
                 break;
             }

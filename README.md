@@ -60,8 +60,9 @@ Code finds the skills in `engine/.claude/skills`.
   from the game's scripted runs (Burnout 3: 10-12% less CPU in a race)
 * For a port: a GPU with Vulkan 1.1 or later (1.3 preferred) or, on Windows, Direct3D 11
   (feature level 11_0); a processor with AVX2
-* A disc image you own, for each game: an .iso, or a CD's raw .bin with its
-  .cue (Mode 1 or Mode 2 sectors)
+* A disc image you own, for each game: an .iso, a CD's raw .bin with its
+  .cue (Mode 1 or Mode 2 sectors), or a .chd of either (read through libchdr,
+  which the port links and the Python tools build once with CMake)
 
 ## Platforms
 

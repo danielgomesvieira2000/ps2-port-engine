@@ -55,6 +55,18 @@ LICENCES = [
     ("volk", "volk-src", ["LICENSE.md"], False),
     ("glslang", "glslang-src", ["LICENSE.txt"], True),
     ("Vulkan-Headers", "vulkan_headers-src", ["LICENSE.md", "LICENSE.txt"], False),
+    ("libchdr", "libchdr-src", ["LICENSE.txt"], False),
+    ("LZMA SDK (in libchdr)", os.path.join("libchdr-src", "deps", "lzma-25.01"), ["LICENSE"], False),
+]
+# Sources built into libchdr whose licence is in the source itself: (name,
+# path in the build's _deps, where the licence starts).
+DEP_HEADER_LICENCES = [
+    ("libchdr's MAME code (chd, cdrom, huffman, bitstream, flac)",
+     os.path.join("libchdr-src", "src", "libchdr_chd.c"), "Copyright Aaron Giles"),
+    ("miniz (in libchdr)", os.path.join("libchdr-src", "deps", "miniz-3.1.1", "miniz.c"),
+     "Copyright 2013-2014 RAD Game Tools"),
+    ("dr_flac (in libchdr)", os.path.join("libchdr-src", "include", "dr_libs", "dr_flac.h"),
+     "This software is available as a choice of the following licenses"),
 ]
 # Single headers built in for texture packs and custom songs
 # (engine/host/CMakeLists.txt): the licence in each, from where it starts to
@@ -68,6 +80,7 @@ HEADER_LICENCES = [
 # Files of the engine's own third-party code: (name, path in the engine).
 FILE_LICENCES = [
     ("SMAA", os.path.join("gpu", "third_party", "smaa", "LICENSE.txt")),
+    ("Zstandard (in libchdr)", os.path.join("host", "licences", "zstd-LICENSE.txt")),
 ]
 
 
@@ -252,6 +265,8 @@ def notices(title, deps, headers):
             lines += ["-" * 72, name, "-" * 72, f.read().strip(), ""]
     for name, header, start in HEADER_LICENCES:
         lines += ["-" * 72, name, "-" * 72, header_licence(headers, header, start), ""]
+    for name, source, start in DEP_HEADER_LICENCES:
+        lines += ["-" * 72, name, "-" * 72, header_licence(deps, source, start), ""]
     for name, relative in FILE_LICENCES:
         path = os.path.join(ENGINE, relative)
         if not os.path.exists(path):

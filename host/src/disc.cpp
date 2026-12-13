@@ -11,6 +11,9 @@
 #include <cstring>
 #include <string>
 
+#include <libchdr/chd.h>
+#include <libchdr/cdrom.h>
+
 namespace ps2host {
 
 namespace {
@@ -32,8 +35,17 @@ std::string Bare(std::string name) {
 
 }  // namespace
 
-Disc::~Disc() {
+Disc::~Disc() { Close(); }
+
+void Disc::Close() {
+    if (chd_) chd_close(chd_);
+    chd_ = nullptr;
     if (file_) std::fclose(file_);
+    file_ = nullptr;
+    memory_.clear();
+    hunk_.clear();
+    hunk_index_ = 0xFFFFFFFF;
+    chd_frame_ = chd_sector_ = chd_first_ = 0;
 }
 
 namespace {
@@ -78,9 +90,7 @@ void (*g_on_open)() = nullptr;
 void Disc::OnOpen(void (*hook)()) { g_on_open = hook; }
 
 bool Disc::Open(const std::string& path) {
-    if (file_) std::fclose(file_);
-    file_ = nullptr;
-    memory_.clear();
+    Close();
     std::string image = path;
     if (image.size() > 4 && Upper(image.substr(image.size() - 4)) == ".CUE") {
         image = CueImage(path);
@@ -99,6 +109,10 @@ bool Disc::Open(const std::string& path) {
     if (!file_) return false;
     _fseeki64(file_, 0, SEEK_END);
     size_ = u64(_ftelli64(file_));
+    if (!OpenChd()) {
+        Close();
+        return false;
+    }
     DetectFormat();
     files_.clear();
     patched_.clear();
@@ -115,6 +129,54 @@ void Disc::Use(std::vector<u8> image) {
     DetectFormat();
     files_.clear();
     patched_.clear();
+}
+
+// A CHD (by its magic, whatever the file is called): opened through libchdr,
+// size_ then the bytes of the image it holds. True when it is not one.
+bool Disc::OpenChd() {
+    char magic[8] = {};
+    if (_fseeki64(file_, 0, SEEK_SET) != 0 || std::fread(magic, 1, 8, file_) != 8 ||
+        std::memcmp(magic, "MComprHD", 8) != 0)
+        return true;
+    // (libchdr reads through file_, which stays ours to close)
+    if (chd_open_file(file_, CHD_OPEN_READ, nullptr, &chd_) != CHDERR_NONE) {
+        chd_ = nullptr;     // (one needing a parent CHD, or damaged)
+        return false;
+    }
+    const chd_header* header = chd_get_header(chd_);
+    if (!header || header->hunkbytes == 0) return false;
+    hunk_.resize(header->hunkbytes);
+    // A CD's tracks are in its metadata: the first, the data track, is the disc.
+    char meta[256] = {};
+    u32 length = 0;
+    if (chd_get_metadata(chd_, CDROM_TRACK_METADATA2_TAG, 0, meta, sizeof meta - 1, &length, nullptr, nullptr) !=
+            CHDERR_NONE &&
+        chd_get_metadata(chd_, CDROM_TRACK_METADATA_TAG, 0, meta, sizeof meta - 1, &length, nullptr, nullptr) !=
+            CHDERR_NONE) {
+        // (a CD of the oldest CHDs, its tracks in binary: not read)
+        if (chd_get_metadata(chd_, CDROM_OLD_METADATA_TAG, 0, meta, sizeof meta - 1, &length, nullptr, nullptr) == CHDERR_NONE)
+            return false;
+        size_ = header->logicalbytes;   // a DVD's: the .iso's bytes
+        return true;
+    }
+    int track = 0, frames = 0, pregap = 0;
+    char type[32] = {}, subtype[32] = {}, pregap_type[32] = {};
+    if (std::sscanf(meta, "TRACK:%d TYPE:%31s SUBTYPE:%31s FRAMES:%d PREGAP:%d PGTYPE:%31s", &track, type, subtype,
+                    &frames, &pregap, pregap_type) < 4 || frames <= 0)
+        return false;
+    const std::string kind = type;
+    if (kind == "MODE1" || kind == "MODE2_FORM1")
+        chd_sector_ = kSectorSize;
+    else if (kind == "MODE1_RAW" || kind == "MODE2_RAW")
+        chd_sector_ = kRawSectorSize;
+    else
+        return false;       // audio first, or a form the disc's reads have no use for (2336 bytes)
+    // A pregap of type V is stored, in the track's frames before its first sector.
+    chd_first_ = pregap_type[0] == 'V' && pregap > 0 ? u32(pregap) : 0;
+    if (chd_first_ >= u32(frames)) return false;
+    chd_frame_ = CD_FRAME_SIZE;
+    size_ = u64(u32(frames) - chd_first_) * chd_sector_;
+    return true;
 }
 
 // A raw image: every sector starts with the sync pattern, and sector 16 - the
@@ -139,8 +201,35 @@ bool Disc::ReadBytes(u64 offset, u64 length, u8* out) {
         std::memcpy(out, memory_.data() + offset, size_t(length));
         return true;
     }
+    std::lock_guard<std::mutex> lock(read_);
+    if (chd_) return ChdBytes(offset, length, out);
     if (!file_ || _fseeki64(file_, s64(offset), SEEK_SET) != 0) return false;
     return std::fread(out, 1, size_t(length), file_) == length;
+}
+
+bool Disc::ChdBytes(u64 offset, u64 length, u8* out) {
+    const u32 hunk_bytes = u32(hunk_.size());
+    while (length) {
+        // Where the byte is in the CHD's own: a CD's sector within its frame.
+        u64 at = offset, take = length;
+        if (chd_frame_) {
+            const u64 within = offset % chd_sector_;
+            at = (offset / chd_sector_ + chd_first_) * chd_frame_ + within;
+            take = std::min<u64>(take, chd_sector_ - within);
+        }
+        const u32 hunk = u32(at / hunk_bytes), within = u32(at % hunk_bytes);
+        take = std::min<u64>(take, hunk_bytes - within);
+        if (hunk != hunk_index_) {
+            hunk_index_ = 0xFFFFFFFF;
+            if (chd_read(chd_, hunk, hunk_.data()) != CHDERR_NONE) return false;
+            hunk_index_ = hunk;
+        }
+        std::memcpy(out, &hunk_[within], size_t(take));
+        out += take;
+        offset += take;
+        length -= take;
+    }
+    return true;
 }
 
 bool Disc::Read(u32 lsn, u32 count, u8* out) {
