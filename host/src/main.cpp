@@ -254,6 +254,74 @@ std::vector<std::string> AndroidPlayArguments(const char* self, const std::strin
 }
 #endif
 
+#if defined(PS2HOST_GAME_EXECUTABLE) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
+std::string FindDiscBeside(const std::filesystem::path& primary, const std::filesystem::path& secondary) {
+    auto scan = [](const std::filesystem::path& dir) -> std::string {
+        std::error_code missing;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, missing)) {
+            std::string ext = entry.path().extension().string();
+            for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
+            if ((ext == ".iso" || ext == ".chd" || ext == ".bin" || ext == ".cue") &&
+                IsGameDisc(entry.path().string())) {
+                return entry.path().string();
+            }
+        }
+        return {};
+    };
+    std::string found = scan(primary);
+    if (found.empty() && !secondary.empty() && secondary != primary) found = scan(secondary);
+    return found;
+}
+
+void ResolvePlayerPaths(std::filesystem::path* out_exe, std::filesystem::path* out_program,
+                        std::filesystem::path* out_here) {
+#ifdef _WIN32
+    wchar_t exe_buf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    *out_exe = std::filesystem::path(exe_buf);
+    *out_program = out_exe->parent_path();
+    *out_here = *out_program;
+#else
+    std::error_code error;
+    *out_exe = std::filesystem::read_symlink("/proc/self/exe", error);
+    *out_program = error ? std::filesystem::current_path() : out_exe->parent_path();
+    *out_here = PlayerFolder(*out_program);
+#endif
+}
+#endif
+
+/* Started without arguments when the port provides a native in-window launcher:
+   loads settings, discovers any existing disc image without blocking on an OS
+   dialog, and boots straight into the launcher inside the game window. */
+std::vector<std::string> LauncherPlayArguments(const char* self) {
+#if defined(PS2HOST_GAME_EXECUTABLE) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
+    std::filesystem::path exe, program, here;
+    ResolvePlayerPaths(&exe, &program, &here);
+    ps2host::LoadSettings((here / "pc_settings.ini").string());
+    ps2host::SetGameIdentity(PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION, PS2HOST_GAME_EXECUTABLE,
+                             PS2HOST_GAME_EXECUTABLE_SHA256, here.string(), program.string());
+    std::string disc = ps2host::Setting("disc");
+    if (!disc.empty()) {
+        std::filesystem::path dp(disc);
+        if (dp.is_relative()) disc = (program / dp).lexically_normal().string();
+    }
+    if (disc.empty()) disc = FindDiscBeside(here, program);
+    g_log = exe.stem().string() + ".log";
+    g_here = here;
+    LogTo((here / g_log).string());
+    if (!disc.empty()) std::fprintf(stderr, "[port] disc candidate %s\n", disc.c_str());
+    std::vector<std::string> args = {self, "--launcher", "--memcard", (here / "memcard").string(), "--window",
+                                     "--gpu", "--audio", "--timeout", "315360000"};
+    if (!disc.empty()) {
+        args.push_back("--disc");
+        args.push_back(disc);
+    }
+    return args;
+#else
+    return {self};
+#endif
+}
+
 /* Started without arguments - from Explorer, a shortcut - the port plays its
    game from the player's own disc image: the one chosen before (kept in the
    PC settings, beside the executable), or asked for and checked to be the
@@ -262,30 +330,19 @@ std::vector<std::string> AndroidPlayArguments(const char* self, const std::strin
    An empty list: the player gave none. */
 std::vector<std::string> PlayArguments(const char* self) {
 #if defined(PS2HOST_GAME_EXECUTABLE) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
-#ifdef _WIN32
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const std::filesystem::path here = std::filesystem::path(exe).parent_path();
-#else
-    std::error_code error;
-    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", error);
-    const std::filesystem::path program = error ? std::filesystem::current_path() : exe.parent_path();
-    const std::filesystem::path here = PlayerFolder(program);
-#endif
+    std::filesystem::path exe, program, here;
+    ResolvePlayerPaths(&exe, &program, &here);
     ps2host::LoadSettings((here / "pc_settings.ini").string());     // where --memcard puts them
     std::string disc = ps2host::Setting("disc");
+    if (!disc.empty()) {
+        std::filesystem::path dp(disc);
+        if (dp.is_relative()) disc = (program / dp).lexically_normal().string();
+    }
     // None chosen yet, or gone: an image of the game's disc beside the
     // executable is taken without asking.
     if (!IsGameDisc(disc)) {
-        std::error_code missing;
-        for (const auto& entry : std::filesystem::directory_iterator(here, missing)) {
-            std::string ext = entry.path().extension().string();
-            for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
-            if ((ext == ".iso" || ext == ".chd" || ext == ".bin" || ext == ".cue") && IsGameDisc(entry.path().string())) {
-                disc = entry.path().string();
-                break;
-            }
-        }
+        const std::string beside = FindDiscBeside(here, program);
+        if (!beside.empty()) disc = beside;
     }
     std::string problem;
     while (!IsGameDisc(disc, &problem)) {
@@ -403,8 +460,37 @@ int main(int argc, char** argv) {
         argv = play_argv.data();
     }
 #endif
-    if (argc == 1) {
-        play = PlayArguments(argv[0]);
+    if (!HasAvx2()) {
+        std::fprintf(stderr, "This build needs a processor with AVX2 (Intel Haswell, AMD Excavator or later).\n");
+        return 70;
+    }
+#ifdef PS2HOST_GAME_TITLE
+    ps2host::SetGameTitle(PS2HOST_GAME_TITLE);      // the window's (game.json's "title")
+#endif
+#ifdef PS2HOST_GAME_EXECUTABLE
+    ps2host::SetGameIdentity(
+#ifdef PS2HOST_GAME_TITLE
+        PS2HOST_GAME_TITLE,
+#else
+        "",
+#endif
+#ifdef PS2HOST_GAME_VERSION
+        PS2HOST_GAME_VERSION,
+#else
+        "",
+#endif
+        PS2HOST_GAME_EXECUTABLE, PS2HOST_GAME_EXECUTABLE_SHA256);
+#endif
+    ps2host::RegisterFunctions(kGuestFunctions, kGuestFunctionCount);
+    ps2host::RegisterOverlays(kGuestOverlays, kGuestOverlayCount);
+    RegisterGameOverrides();
+    const bool direct_play = (argc == 2 && std::string(argv[1]) == "--no-launcher");
+    const bool explicit_launcher = (argc == 2 && std::string(argv[1]) == "--launcher");
+    if (argc == 1 || direct_play || explicit_launcher) {
+        const char* no_launcher_env = std::getenv("PS2HOST_NO_LAUNCHER");
+        const bool skip_launcher = direct_play || (no_launcher_env && no_launcher_env[0] != '\0' && no_launcher_env[0] != '0');
+        const bool use_launcher = explicit_launcher || (!skip_launcher && ps2host::HasCustomLauncher());
+        play = use_launcher ? LauncherPlayArguments(argv[0]) : PlayArguments(argv[0]);
         if (play.empty()) return 0;
 #if defined(_WIN32) && defined(PS2HOST_GAME_GITHUB)
         // A player's run: its crashes reported, and a newer release offered
@@ -420,19 +506,9 @@ int main(int argc, char** argv) {
         argc = int(play.size());
         argv = play_argv.data();
     }
-    if (!HasAvx2()) {
-        std::fprintf(stderr, "This build needs a processor with AVX2 (Intel Haswell, AMD Excavator or later).\n");
-        return 70;
-    }
-#ifdef PS2HOST_GAME_TITLE
-    ps2host::SetGameTitle(PS2HOST_GAME_TITLE);      // the window's (game.json's "title")
-#endif
 #ifdef PS2HOST_GAME_VERSION
     std::fprintf(stderr, "[port] %s, version %s\n", PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION);
 #endif
-    ps2host::RegisterFunctions(kGuestFunctions, kGuestFunctionCount);
-    ps2host::RegisterOverlays(kGuestOverlays, kGuestOverlayCount);
-    RegisterGameOverrides();
     const int code = ps2host::Main(argc, argv);
     if (!play.empty() && code != 0) {         // closing the window ends a run with 0
         std::fflush(nullptr);

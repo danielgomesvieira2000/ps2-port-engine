@@ -2968,6 +2968,28 @@ int main() {
         Check(ps2host::WindowHdrPaperWhite() == 1000, "SetWindowHdrPaperWhite clamps high values");
         ps2host::SetWindowHdr(false);
     }
+    // CustomLauncher registration and handoff context.
+    {
+        Check(!ps2host::HasCustomLauncher(), "no custom launcher registered by default");
+        static bool called = false;
+        ps2host::CustomLauncher hook;
+        hook.run = [](ps2host::LauncherContext* ctx) -> bool {
+            called = true;
+            if (ctx->disc_path == "cancel") return false;
+            ctx->disc_path = "/verified/game.iso";
+            return true;
+        };
+        ps2host::SetCustomLauncher(hook);
+        Check(ps2host::HasCustomLauncher(), "SetCustomLauncher registers launcher");
+        ps2host::LauncherContext ctx;
+        ctx.disc_path = "initial.iso";
+        Check(ps2host::RunCustomLauncher(&ctx) && called && ctx.disc_path == "/verified/game.iso",
+              "RunCustomLauncher returns verified disc path on sortie");
+        ctx.disc_path = "cancel";
+        Check(!ps2host::RunCustomLauncher(&ctx), "RunCustomLauncher returns false on exit");
+        ps2host::SetCustomLauncher({});
+        Check(!ps2host::HasCustomLauncher(), "SetCustomLauncher({}) clears launcher");
+    }
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -69,6 +69,8 @@ HWND g_window = nullptr;        // GDI's window, without a Vulkan display
 void* g_window = nullptr;       // (none: Vulkan's display or nothing)
 #endif
 bool g_closed = false;
+bool g_launcher_active = false;
+float g_launcher_aspect = 16.0f / 9.0f;
 
 #ifdef PS2HOST_VULKAN
 std::unique_ptr<ps2gpu::Display> g_display;
@@ -1063,21 +1065,21 @@ void SetWindowStatus(const std::string& status) {
 void SetWindowAspect(const std::string& aspect) {
     SetSetting("aspect", aspect);
 #ifdef PS2HOST_VULKAN
-    if (g_display) g_display->SetAspect(SettingAspect());
+    if (g_display && !g_launcher_active) g_display->SetAspect(SettingAspect());
 #endif
 }
 
 void RunWindowAspect(const std::string& aspect) {
     RunSetting("aspect", aspect);
 #ifdef PS2HOST_VULKAN
-    if (g_display) g_display->SetAspect(SettingAspect());
+    if (g_display && !g_launcher_active) g_display->SetAspect(SettingAspect());
 #endif
 }
 
 void SetWindowAntiAliasing(const std::string& mode) {
     SetSetting("antialiasing", mode);
 #ifdef PS2HOST_VULKAN
-    if (g_display) g_display->SetAntiAliasing(DisplayAntiAliasing(mode));
+    if (g_display && !g_launcher_active) g_display->SetAntiAliasing(DisplayAntiAliasing(mode));
 #endif
 }
 
@@ -1435,6 +1437,82 @@ void PresentFrame() {
     }
 #endif
     if (g_window) PresentGdi();
+}
+
+void BeginLauncherWindow(const std::string& title, float aspect) {
+    g_launcher_active = true;
+    g_launcher_aspect = aspect;
+#ifdef PS2HOST_VULKAN
+    if (g_display) {
+        if (!title.empty()) g_display->SetTitle(title);
+        g_display->SetOverlay({}, 0, 0);
+        g_display->SetOverlayCentred(true);            // keeps the system cursor visible in fullscreen
+        g_display->SetAspect(aspect);
+        g_display->SetAntiAliasing(ps2gpu::Display::AntiAliasing::kOff);
+    }
+#else
+    (void)title;
+#endif
+}
+
+bool PumpLauncherWindow() {
+#ifdef PS2HOST_VULKAN
+    if (g_display) {
+        g_answered_ns.store(NowNs(), std::memory_order_relaxed);
+        if (!PumpDisplay()) g_closed = true;
+        KeepFullscreenSetting();
+        return !g_closed;
+    }
+#endif
+    return !g_closed;
+}
+
+bool PresentLauncherFrame(const u32* pixels, u32 width, u32 height) {
+#ifdef PS2HOST_VULKAN
+    if (g_display) {
+        if (g_closed) return false;
+        if (g_display->Minimized()) return true;
+        g_display->SetAspect(g_launcher_aspect);
+        if (!g_display->Present(pixels, width, height) && !ps2gpu::DeviceLost()) {
+            g_closed = true;
+            return false;
+        }
+        return !g_closed;
+    }
+#else
+    (void)pixels, (void)width, (void)height;
+#endif
+    return !g_closed;
+}
+
+void EndLauncherWindow(bool recreate_display) {
+    g_launcher_active = false;
+#ifdef PS2HOST_VULKAN
+    if (!g_display) return;
+    if (recreate_display) {
+        g_display.reset();
+        g_closed = false;
+        OpenWindow(L"PS2 port", 1280, 720);
+        return;
+    }
+    g_display->SetOverlayCentred(false);
+    g_display->SetOverlay({}, 0, 0);
+    g_display->SetTitle(g_title);
+    g_display->SetAspect(SettingAspect());
+    g_display->SetAntiAliasing(DisplayAntiAliasing(Setting("antialiasing", "off")));
+    g_display->SetKeepRefresh(KeepRefresh(FrameRateKeepsRefresh()));
+    g_display->SetVrr(SettingOn("vrr"));
+    g_display->SetGpuBoost(SettingOn("gpu_boost", true));
+    g_display->SetVsync(SettingOn("vsync"));
+    g_display->SetHdr({SettingOn("hdr", false), float(WindowHdrPeakNits()), float(WindowHdrPaperWhite())});
+    // Clear the last launcher frame to black before GPU renderer / disc boot begins.
+    if (!g_closed && !g_display->Minimized()) {
+        std::vector<u32> black(16u * 9u, 0xFF000000u);
+        g_display->Present(black.data(), 16, 9);
+    }
+#else
+    (void)recreate_display;
+#endif
 }
 
 }  // namespace ps2host

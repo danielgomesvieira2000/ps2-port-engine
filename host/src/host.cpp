@@ -856,6 +856,27 @@ private:
 
 }  // namespace
 
+namespace {
+CustomLauncher g_custom_launcher{};
+LauncherContext g_game_identity{};
+}  // namespace
+
+void SetCustomLauncher(const CustomLauncher& launcher) { g_custom_launcher = launcher; }
+bool HasCustomLauncher() { return g_custom_launcher.run != nullptr; }
+bool RunCustomLauncher(LauncherContext* ctx) {
+    return g_custom_launcher.run && ctx ? g_custom_launcher.run(ctx) : true;
+}
+void SetGameIdentity(const std::string& title, const std::string& version,
+                     const std::string& executable, const std::string& sha256,
+                     const std::string& player_dir, const std::string& exe_dir) {
+    g_game_identity.game_title = title;
+    g_game_identity.game_version = version;
+    g_game_identity.game_executable = executable;
+    g_game_identity.game_sha256 = sha256;
+    if (!player_dir.empty()) g_game_identity.player_dir = player_dir;
+    if (!exe_dir.empty()) g_game_identity.exe_dir = exe_dir;
+}
+
 int Run(const Options& options) {
     SetVirtualClock(options.virtual_time);  // before anything reads the clock
     g_trace = options.trace_calls;
@@ -887,14 +908,34 @@ int Run(const Options& options) {
         }
         LoadSettings((where / "pc_settings.ini").string());
     }
-    g_fast_disc = options.fast_disc || (!options.virtual_time && SettingOn("fast_loading", g_fast_loading_default));
-    if (g_fast_disc) std::fprintf(stderr, "[host] disc reads fast (no drive time)\n");
     // --setting KEY=VALUE: a scripted run's own (a wider picture), for this run.
     for (const std::string& setting : options.settings) {
         const auto equals = setting.find('=');
         if (equals != std::string::npos) RunSetting(setting.substr(0, equals), setting.substr(equals + 1));
     }
-    if (options.window) OpenWindow(L"PS2 port", 1280, 896);      // or the game's title (SetGameTitle)
+    if (options.window) OpenWindow(L"PS2 port", 1280, options.launcher ? 720 : 896);      // or the game's title (SetGameTitle)
+    std::string disc_path = options.disc_path;
+    if (options.launcher && !options.no_launcher && options.window && HasCustomLauncher()) {
+        const std::string renderer_before = Setting("renderer", "auto");
+        LauncherContext ctx = g_game_identity;
+        if (ctx.player_dir.empty()) {
+            if (!options.memcard.empty())
+                ctx.player_dir = std::filesystem::absolute(options.memcard).parent_path().string();
+            else if (!SettingsPath().empty())
+                ctx.player_dir = std::filesystem::path(SettingsPath()).parent_path().string();
+            else
+                ctx.player_dir = std::filesystem::current_path().string();
+        }
+        if (ctx.exe_dir.empty()) ctx.exe_dir = ctx.player_dir;
+        ctx.disc_path = disc_path;
+        const bool start_game = RunCustomLauncher(&ctx);
+        if (!start_game || WindowClosed()) return 0;
+        disc_path = ctx.disc_path;
+        EndLauncherWindow(renderer_before != Setting("renderer", "auto"));
+        if (WindowClosed()) return 0;
+    }
+    g_fast_disc = options.fast_disc || (!options.virtual_time && SettingOn("fast_loading", g_fast_loading_default));
+    if (g_fast_disc) std::fprintf(stderr, "[host] disc reads fast (no drive time)\n");
     iop::SetTrace(options.iop_trace);
     gs::TheGs().trace = options.gs_trace;
     SetGsTraceFrame(options.gs_trace_frame);
@@ -951,8 +992,8 @@ int Run(const Options& options) {
     std::string outcome;
     int code = 2;
     try {
-        if (!options.disc_path.empty() && !GuestDisc().Open(options.disc_path))
-            throw Unimplemented{"cannot open the disc image " + options.disc_path};
+        if (!disc_path.empty() && !GuestDisc().Open(disc_path))
+            throw Unimplemented{"cannot open the disc image " + disc_path};
         const u32 entry = options.elf_path.empty() ? LoadBootElf() : LoadElf(options.elf_path);
         // The kernel enters a program with a stack at the top of RAM; the program's
         // own start-up code then asks for its real one (SetupThread).
@@ -1019,6 +1060,8 @@ int Main(int argc, char** argv) {
         else if (arg == "--notes") options.all_notes = true;
         else if (arg == "--iop-trace") options.iop_trace = true;
         else if (arg == "--window") options.window = true;
+        else if (arg == "--launcher") options.launcher = true;
+        else if (arg == "--no-launcher") options.no_launcher = true;
         else if (arg == "--gs-trace") options.gs_trace = true;
         else if (arg == "--gpu") options.gpu = true;
         else if (arg == "--gpu-shadow") options.gpu_shadow = true;
@@ -1149,7 +1192,8 @@ int Main(int argc, char** argv) {
         if (options.sample) std::printf("%s", SampleReport().c_str());
         return status;
     }
-    if (options.elf_path.empty() && options.disc_path.empty()) {
+    if (options.elf_path.empty() && options.disc_path.empty() &&
+        !(options.launcher && !options.no_launcher && HasCustomLauncher())) {
         std::fprintf(stderr, "usage: %s <executable from the game disc> | --disc <image> [--trace] [--notes] [--watch addr] [--peek addr] "
                              "[--budget N] [--limit N] [--timeout seconds]\n", argv[0]);
         return 64;

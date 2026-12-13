@@ -7,6 +7,23 @@
 
 #include "ps2host/run.h"
 
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include "ps2host/platform.h"
+#include <commdlg.h>
+#include <shellapi.h>
+#elif !defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #ifdef __ANDROID__
 #include <jni.h>
 #include <SDL3/SDL.h>
@@ -20,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -242,6 +260,113 @@ bool TouchControlsShown() { return false; }
 void SetTouchControls(bool) {}
 bool Tilt(float*) { return false; }
 #endif
+
+std::string BrowseForDisc(const std::string& title) {
+#if defined(__ANDROID__)
+    (void)title;
+    return {};
+#elif defined(_WIN32)
+    char file[MAX_PATH] = {};
+    OPENFILENAMEA dialog = {};
+    dialog.lStructSize = sizeof dialog;
+    dialog.lpstrFilter = "Disc images (*.iso; *.chd; *.cue; *.bin)\0*.iso;*.chd;*.cue;*.bin\0All files (*.*)\0*.*\0";
+    dialog.lpstrFile = file;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrTitle = title.empty() ? "Choose your disc image" : title.c_str();
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    return GetOpenFileNameA(&dialog) ? std::string(file) : std::string();
+#else
+    const std::string prompt = title.empty() ? "Choose your disc image" : title;
+    const char* home = std::getenv("HOME");
+    auto run_picker = [](const std::vector<std::string>& argv, std::string* out) -> bool {
+        int fds[2];
+        if (pipe(fds) != 0) return false;
+        const pid_t pid = fork();
+        if (pid < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return false;
+        }
+        if (pid == 0) {
+            close(fds[0]);
+            dup2(fds[1], STDOUT_FILENO);
+            close(fds[1]);
+            const int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) close(devnull);
+            }
+            std::vector<char*> args;
+            args.reserve(argv.size() + 1);
+            for (const std::string& s : argv) args.push_back(const_cast<char*>(s.c_str()));
+            args.push_back(nullptr);
+            execvp(args[0], args.data());
+            _exit(127);
+        }
+        close(fds[1]);
+        std::string captured;
+        char chunk[512];
+        ssize_t n = 0;
+        while ((n = read(fds[0], chunk, sizeof chunk)) > 0) captured.append(chunk, std::size_t(n));
+        close(fds[0]);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) return false;    // tool missing
+        while (!captured.empty() && (captured.back() == '\n' || captured.back() == '\r')) captured.pop_back();
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) *out = captured;
+        else out->clear();
+        return true;                                                           // picker ran (selected or cancelled)
+    };
+    std::string chosen;
+    if (run_picker({"zenity", "--file-selection", "--title=" + prompt,
+                    "--file-filter=Disc images | *.iso *.ISO *.chd *.CHD *.cue *.CUE *.bin *.BIN"},
+                   &chosen)) {
+        return chosen;
+    }
+    if (run_picker({"kdialog", "--getopenfilename", home && *home ? std::string(home) : std::string("."),
+                    "*.iso *.chd *.cue *.bin|Disc images", "--title", prompt},
+                   &chosen)) {
+        return chosen;
+    }
+    return {};
+#endif
+}
+
+bool OpenFolderWithOs(const std::string& path) {
+    if (path.empty()) return false;
+#if defined(__ANDROID__)
+    return false;
+#elif defined(_WIN32)
+    std::error_code ec;
+    const std::filesystem::path folder = std::filesystem::u8path(path);
+    std::filesystem::create_directories(folder, ec);
+    const HINSTANCE res = ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<std::intptr_t>(res) > 32;
+#else
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setsid();
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+#ifdef __APPLE__
+        execlp("open", "open", path.c_str(), static_cast<char*>(nullptr));
+#else
+        execlp("xdg-open", "xdg-open", path.c_str(), static_cast<char*>(nullptr));
+#endif
+        _exit(127);
+    }
+    return true;
+#endif
+}
 
 }  // namespace ps2host
 

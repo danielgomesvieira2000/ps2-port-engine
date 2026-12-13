@@ -569,6 +569,42 @@ struct CustomPcMenu {
     void (*show)() = nullptr;
 };
 void SetCustomPcMenu(const CustomPcMenu& menu);
+/* A port's own native launcher shown inside the game window before booting the
+   PS2 executable (after the window opens and settings are loaded, before the
+   GPU GS renderer, audio, disc, and guest threads start). Returns true with
+   `disc_path` populated to boot the game in the same window, or false to exit
+   cleanly. */
+struct LauncherContext {
+    std::string player_dir;        // where pc_settings.ini, memcard, and logs live
+    std::string exe_dir;           // directory containing the port executable
+    std::string disc_path;         // initial candidate disc path (in) -> verified disc to boot (out)
+    std::string game_title;        // PS2HOST_GAME_TITLE
+    std::string game_version;      // PS2HOST_GAME_VERSION
+    std::string game_executable;   // PS2HOST_GAME_EXECUTABLE (e.g. "SLUS_200.14")
+    std::string game_sha256;       // PS2HOST_GAME_EXECUTABLE_SHA256 (optional)
+};
+struct CustomLauncher {
+    bool (*run)(LauncherContext* ctx) = nullptr;
+};
+void SetCustomLauncher(const CustomLauncher& launcher);
+bool HasCustomLauncher();
+bool RunCustomLauncher(LauncherContext* ctx);
+/* Game build identity supplied by main.cpp (from game.json) for the launcher. */
+void SetGameIdentity(const std::string& title, const std::string& version,
+                     const std::string& executable, const std::string& sha256,
+                     const std::string& player_dir = "", const std::string& exe_dir = "");
+/* Full-window presentation helpers for a native boot launcher (before the game
+   loop starts): keeps the cursor visible even in fullscreen and holds `aspect`
+   with post-process AA disabled until EndLauncherWindow restores game settings. */
+void BeginLauncherWindow(const std::string& title, float aspect = 16.0f / 9.0f);
+bool PumpLauncherWindow();
+bool PresentLauncherFrame(const u32* pixels, u32 width, u32 height);
+void EndLauncherWindow(bool recreate_display = false);
+/* Cross-platform desktop helpers for the launcher: native file dialog for a
+   PS2 disc image (empty string if cancelled/unavailable) and opening a folder
+   in the OS file manager (creating it if needed). */
+std::string BrowseForDisc(const std::string& title);
+bool OpenFolderWithOs(const std::string& path);
 /* A port's own settings, in the panel too: a page for each `page` named,
    after the engine's rows, opened to its options - the same table a port's
    own PC SETTINGS pages show (Burnout 3's GRAPHICS, MODS...), so either

@@ -123,6 +123,8 @@ struct Options {
     long long frames_from = 0;     /* ...from this frame on (--frames-from) */
     int frames_limit = 200;        /* ...at most this many (--frames-limit) */
     bool window = false;           /* show the picture in a window as it runs */
+    bool launcher = false;         /* show the port's native boot launcher in the window first */
+    bool no_launcher = false;      /* skip the native boot launcher and boot straight into the game */
     bool gs_trace = false;         /* log GS image transfers and textured primitives */
     long long gs_trace_frame = -1; /* ... during this frame only */
     long long gs_dump_frame = -1;  /* write GS local memory when this frame is done */

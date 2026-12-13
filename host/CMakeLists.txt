@@ -200,6 +200,7 @@ if(WIN32)
     target_link_libraries(ps2host PRIVATE ws2_32)         # the IOP's inet (iop_inet.cpp)
     target_link_libraries(ps2host PRIVATE iphlpapi)       # this PC's networks (networks.cpp)
     target_link_libraries(ps2host PRIVATE winhttp bcrypt) # the update check (updater.cpp)
+    target_link_libraries(ps2host PRIVATE comdlg32 shell32) # BrowseForDisc, OpenFolderWithOs (platform.cpp)
 endif()
 if(NOT MSVC)
     # clang or GCC (Android's NDK): translated code throws lifted::Abort; no
