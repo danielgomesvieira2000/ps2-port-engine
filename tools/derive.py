@@ -79,6 +79,17 @@ from ps2decomp.testplan import (ARG_SETS, VERIFY_BUDGET, _effects_digest,  # noq
                                 prepare_test_memory, recovered_graph, run_cases,
                                 test_plan)
 
+# The full derivation pipeline in Rust (engine/native/derive_core, built by
+# tools/build_native.py): same algorithm and outputs as Python, many times
+# faster. Used when built, unless PS2_DERIVE=python; PS2_DERIVE=rust requires it.
+_derive_core = None
+if os.environ.get("PS2_DERIVE", "") != "python":
+    try:
+        from ps2decomp import derive_core as _derive_core
+    except ImportError:
+        if os.environ.get("PS2_DERIVE", "") == "rust":
+            raise
+
 # Longer functions are not attempted. The limit was 96 while a full run took half
 # an hour; with the pipeline fast, 256 added 114 functions and 1.6% of the code,
 # and 512 six more large ones (0.2%). Beyond that the limit is not what stops
@@ -1822,6 +1833,165 @@ def check_compiled(verified, machine, out_dir: str, database: dict, work: str,
     return kept
 
 
+def _write_status_csv(csv_path: str, verified_rows) -> None:
+    import csv
+
+    rows_list = list(verified_rows)
+    existing = {}
+    derived = {addr for addr, _t, _s in rows_list}
+    weak = {addr for addr, _t, strong in rows_list if not strong}
+    if os.path.exists(csv_path):
+        with open(csv_path, newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                # Generated rows are rebuilt from this run, so a function that
+                # is no longer derived - or no longer emitted - does not keep a
+                # status it can no longer show evidence for.
+                # Lifted rows yield to derivation too: readable source that
+                # is verified supersedes the mechanical translation.
+                if row["source"] == "src/generated/accessors.cpp":
+                    continue
+                # A near-vacuous derivation does not displace a verified
+                # lifted copy, which was tested on its whole state.
+                address = int(row["address"], 16)
+                if (row["source"] == "src/lifted/" and address in derived
+                        and not (row["status"] == "lifted" and address in weak)):
+                    continue
+                existing[address] = row
+    for addr, tested, strong in rows_list:
+        if addr in existing:
+            continue
+        existing[addr] = {
+            "address": "0x%08X" % addr,
+            "name": "generated::func_%08X" % addr,
+            "status": "verified" if strong else "reconstructed",
+            "source": "src/generated/accessors.cpp",
+            "notes": (
+                "symbolically derived; differential-tested over %d argument sets"
+                % tested
+            ) if strong else (
+                "symbolically derived; result ignores its arguments, so the "
+                "differential test is near-vacuous - derived, not verified"
+            ),
+        }
+    rows = [existing[key] for key in sorted(existing)]
+    os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
+    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=["address", "name", "status", "source", "notes"]
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+    print("updated %s (%d rows)" % (csv_path, len(rows)))
+
+
+def _check_compiled_native(session, out_dir: str, work: str, untyped: bool) -> None:
+    """Compile the emitted C++ and run it via derive_core's native FFI runner."""
+    from ps2decomp import cppcheck
+
+    runtime = cppcheck.RUNTIME_SOURCES
+    source = os.path.join(out_dir, "accessors.cpp")
+    for _attempt_number in range(24):
+        try:
+            stage = time.time()
+            dll, _functions = cppcheck.build(source, runtime,
+                                             os.path.join(cppcheck.RUNTIME, "include"), work)
+            print("  compiling took %.0fs" % (time.time() - stage))
+            break
+        except cppcheck.CompilerUnavailable as exc:
+            print("compiled check SKIPPED: %s" % exc)
+            print("  the emitted source has NOT been run; only its trees were verified")
+            return
+        except cppcheck.CompileError as exc:
+            broken = _functions_at_errors(source, str(exc))
+            if not broken:
+                raise
+            print("  dropping %d function(s) that do not compile: %s"
+                  % (len(broken), ", ".join("0x%08X" % a for a in sorted(broken)[:8])))
+            session.drop_functions(sorted(broken), "emitted C++ does not compile")
+            session.emit(out_dir, untyped=untyped)
+    else:
+        raise SystemExit("emitted source still does not compile after dropping functions")
+
+    kept, disagreed, untestable = session.run_compiled_check(dll)
+    print("compiled C++ run against the original: %d agree, %d disagree, %d could not run"
+          % (len(kept), len(disagreed), len(untestable)))
+    if disagreed:
+        session.drop_functions(disagreed, "compiled C++ disagrees")
+    if untestable:
+        session.drop_functions(untestable, "compiled C++ could not run")
+    for address in disagreed[:20]:
+        print("  disagrees: func_%08X" % address)
+    for address in untestable[:20]:
+        print("  could not run: func_%08X" % address)
+    if disagreed or untestable:
+        session.emit(out_dir, untyped=untyped)
+
+
+def _main_native(args, game, database, elf, section, image) -> int:
+    memsz = max(
+        (p.memsz for p in elf.segments if p.vaddr == section.addr), default=len(image)
+    )
+    total_mem = max(
+        len(image), memsz,
+        layout.CURRENT.stack_top + layout.CURRENT.stack_size - section.addr,
+    )
+    started = time.time()
+    session = _derive_core.DeriveSession.run(
+        database, image, section.addr, total_mem, layout.CURRENT, CALLERS_KNOWN, args.jobs
+    )
+    stats = session.stats()
+    print("symbolically derived and verified : %d functions" % stats["verified"])
+    print("  rejected, not derivable         : %d" % stats["unsupported"])
+    print("  rejected, could not be tested   : %d" % stats["untestable"])
+    reasons = collections.Counter(stats["untestable_reasons"])
+    for reason, count in reasons.most_common(12):
+        print("    %5d  %s" % (count, reason))
+    mismatched = stats["mismatched"]
+    print("  rejected, derivation disagreed  : %d%s" % (
+        stats["mismatch"],
+        "  (%s)" % ", ".join("0x%08X" % a for a in mismatched[:8])
+        if mismatched else ""))
+    print("  elapsed                         : %.1fs" % (time.time() - started))
+
+    print("  of which argument-dependent      : %d  -> tier `verified`" % stats["strong"])
+    print("  argument-independent             : %d  -> tier `reconstructed`" % stats["weak"])
+    print("    (a constant or fixed-global read; eight argument sets exercise one")
+    print("     input eight times, so the test is near-vacuous for these)")
+    print("  covering %s bytes and %s call sites"
+          % (format(stats["total_bytes"], ","), format(stats["total_callers"], ",")))
+
+    print("\ntop derivations by caller count:")
+    for addr, callers_count, straight, npaths, summary in session.top_summaries(args.limit):
+        shape = "" if straight else " [%d paths]" % npaths
+        print("  0x%08X (%3d callers)%s  %s" % (addr, callers_count, shape, summary[:96]))
+
+    if args.emit == "":
+        args.emit = game.path(game.generated)
+    if args.csv == "":
+        args.csv = game.path(game.status)
+    if args.emit:
+        if not args.untyped:
+            count, evidence, elapsed = session.build_catalog()
+            print("recovered %d struct types in %.1fs (%d fields added from derivations)"
+                  % (count, elapsed, evidence))
+        stage = time.time()
+        session.emit(args.emit, untyped=args.untyped)
+        print("  emission took %.0fs" % (time.time() - stage))
+        if not args.no_compile:
+            stage = time.time()
+            _check_compiled_native(session, args.emit,
+                                   game.path(os.path.join(game.build, "cppcheck")),
+                                   args.untyped)
+            print("  compiled check took %.0fs" % (time.time() - stage))
+    refusal_path = game.path(os.path.join(game.build, "derive_refusals.json"))
+    os.makedirs(os.path.dirname(os.path.abspath(refusal_path)), exist_ok=True)
+    with open(refusal_path, "w", encoding="utf-8") as handle:
+        json.dump(session.refusals(), handle, indent=0)
+    if args.csv:
+        _write_status_csv(args.csv, session.verified_rows())
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     game_config.add_argument(parser)
@@ -1846,6 +2016,10 @@ def main(argv=None) -> int:
     elf = game.load_elf()
     section = elf.exec_sections[0]
     image = elf.section_data(section)
+
+    if _derive_core is not None:
+        return _main_native(args, game, database, elf, section, image)
+
     machine = Machine.from_elf(elf)
 
     started = time.time()
@@ -1925,53 +2099,8 @@ def main(argv=None) -> int:
             print("  compiled check took %.0fs" % (time.time() - stage))
     save_refusals()
     if args.csv:
-        import csv
-
-        existing = {}
-        derived = {func["addr"] for func, _d, _t, _s in verified}
-        weak = {func["addr"] for func, _d, _t, strong in verified if not strong}
-        if os.path.exists(args.csv):
-            with open(args.csv, newline="", encoding="utf-8") as handle:
-                for row in csv.DictReader(handle):
-                    # Generated rows are rebuilt from this run, so a function that
-                    # is no longer derived - or no longer emitted - does not keep a
-                    # status it can no longer show evidence for.
-                    # Lifted rows yield to derivation too: readable source that
-                    # is verified supersedes the mechanical translation.
-                    if row["source"] == "src/generated/accessors.cpp":
-                        continue
-                    # A near-vacuous derivation does not displace a verified
-                    # lifted copy, which was tested on its whole state.
-                    address = int(row["address"], 16)
-                    if (row["source"] == "src/lifted/" and address in derived
-                            and not (row["status"] == "lifted" and address in weak)):
-                        continue
-                    existing[int(row["address"], 16)] = row
-        for func, _derivation, tested, strong in verified:
-            if func["addr"] in existing:
-                continue
-            existing[func["addr"]] = {
-                "address": "0x%08X" % func["addr"],
-                "name": "generated::func_%08X" % func["addr"],
-                "status": "verified" if strong else "reconstructed",
-                "source": "src/generated/accessors.cpp",
-                "notes": (
-                    "symbolically derived; differential-tested over %d argument sets"
-                    % tested
-                ) if strong else (
-                    "symbolically derived; result ignores its arguments, so the "
-                    "differential test is near-vacuous - derived, not verified"
-                ),
-            }
-        rows = [existing[key] for key in sorted(existing)]
-        os.makedirs(os.path.dirname(os.path.abspath(args.csv)), exist_ok=True)
-        with open(args.csv, "w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(
-                handle, fieldnames=["address", "name", "status", "source", "notes"]
-            )
-            writer.writeheader()
-            writer.writerows(rows)
-        print("updated %s (%d rows)" % (args.csv, len(rows)))
+        _write_status_csv(args.csv, ((func["addr"], tested, strong)
+                                     for func, _d, tested, strong in verified))
     return 0
 
 
