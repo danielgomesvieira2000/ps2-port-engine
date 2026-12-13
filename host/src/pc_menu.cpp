@@ -173,6 +173,31 @@ const std::vector<Choice>& Choices() {
              ApplyNativeRendererSetting();
          },
          "NATIVE RENDERER", {"ON", "OFF"}, "The GPU draws rooms and characters itself: lit per pixel, less CPU."},
+        {"HDR", {"off", "on"}, {"Off", "On"},
+         [] { return OnOff(WindowHdr()); },
+         [](const std::string& v) { SetWindowHdr(v == "on"); },
+         "HDR", {"OFF", "ON"},
+         "High dynamic range (HDR10 / scRGB) where the display supports it; falls back to SDR otherwise."},
+        {"HDR peak brightness",
+         {"400", "500", "600", "700", "800", "900", "1000", "1100", "1200", "1300", "1400", "1500", "1600", "1700",
+          "1800", "1900", "2000"},
+         {"400 nits", "500 nits", "600 nits", "700 nits", "800 nits", "900 nits", "1000 nits", "1100 nits", "1200 nits",
+          "1300 nits", "1400 nits", "1500 nits", "1600 nits", "1700 nits", "1800 nits", "1900 nits", "2000 nits"},
+         [] { return std::to_string(WindowHdrPeakNits()); },
+         [](const std::string& v) { SetWindowHdrPeakNits(std::atoi(v.c_str())); },
+         "HDR PEAK",
+         {"400", "500", "600", "700", "800", "900", "1000", "1100", "1200", "1300", "1400", "1500", "1600", "1700",
+          "1800", "1900", "2000"},
+         "Peak display luminance in nits for HDR highlights and HDR10 metadata."},
+        {"HDR paper white",
+         {"100", "125", "150", "175", "200", "225", "250", "275", "300", "325", "350", "375", "400"},
+         {"100 nits", "125 nits", "150 nits", "175 nits", "200 nits", "225 nits", "250 nits", "275 nits", "300 nits",
+          "325 nits", "350 nits", "375 nits", "400 nits"},
+         [] { return std::to_string(WindowHdrPaperWhite()); },
+         [](const std::string& v) { SetWindowHdrPaperWhite(std::atoi(v.c_str())); },
+         "HDR WHITE",
+         {"100", "125", "150", "175", "200", "225", "250", "275", "300", "325", "350", "375", "400"},
+         "Reference SDR diffuse white and UI brightness in nits when HDR is active."},
     };
     return choices;
 }
@@ -191,6 +216,7 @@ std::vector<int> Rows() {
         if (OnPhone() && (label == "Fullscreen" || label == "Fullscreen mode" || label == "V-sync" || label == "VRR" || label == "GPU boost"))
             continue;
         if ((label == "HD textures" || label == "HD texture scale") && !texture_pack::UpscaleAvailable()) continue;
+        if ((label == "HDR peak brightness" || label == "HDR paper white") && !WindowHdr()) continue;
         if (label != "Texture pack" || texture_pack::Count()) rows.push_back(i);
     }
     return rows;

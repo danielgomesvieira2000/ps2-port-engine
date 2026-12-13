@@ -20,6 +20,7 @@
 #ifdef _WIN32
 
 #include "window_display.h"
+#include "ps2gpu/hdr.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -65,10 +66,17 @@ void Release(T*& p) {
     p = nullptr;
 }
 
-// A triangle over the viewport, sampling its texture across it.
+// A triangle over the viewport, sampling its texture across it, with optional
+// HDR inverse tone mapping (modes 1-2) and paper-white UI encoding (modes 3-4).
 const char kBlitHlsl[] = R"(
 Texture2D picture : register(t0);
 SamplerState sampled : register(s0);
+cbuffer HdrParams : register(b0) {
+    float peak_nits;
+    float paper_white;
+    uint mode;
+    uint pad;
+};
 struct Out { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 Out vs_main(uint id : SV_VertexID) {
     Out o;
@@ -76,7 +84,59 @@ Out vs_main(uint id : SV_VertexID) {
     o.position = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 }
-float4 ps_main(Out i) : SV_Target { return picture.Sample(sampled, i.uv); }
+float3 SrgbToLinear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(hi, lo, step(c, float3(0.04045, 0.04045, 0.04045)));
+}
+float3 LinearToPQ(float3 l) {
+    l = saturate(l);
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 ym1 = pow(l, m1);
+    return saturate(pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2));
+}
+float3 Rec709ToRec2020(float3 c) {
+    return max(float3(
+        dot(c, float3(0.6274040, 0.3292820, 0.0433136)),
+        dot(c, float3(0.0690970, 0.9195400, 0.0113612)),
+        dot(c, float3(0.0163916, 0.0880132, 0.8955950))
+    ), 0.0);
+}
+float Ign(float2 p) {
+    return frac(52.9829189 * frac(0.06711056 * p.x + 0.00583715 * p.y));
+}
+float4 ps_main(Out i) : SV_Target {
+    float4 c = picture.Sample(sampled, i.uv);
+    if (mode == 0) return c;
+    float3 lin = SrgbToLinear(c.rgb);
+    float peak = clamp(peak_nits, 200.0, 10000.0);
+    float white = min(clamp(paper_white, 80.0, 1000.0), peak);
+    if (mode == 3 || mode == 4) {
+        float3 nits709 = lin * white;
+        if (mode == 4) return float4(nits709 / 80.0, c.a);
+        return float4(LinearToPQ(Rec709ToRec2020(nits709) / 10000.0), c.a);
+    }
+    float headroom = max(peak / max(white, 1.0), 1.0);
+    float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    float m = max(lin.r, max(lin.g, lin.b));
+    float energy = saturate(0.45 * y + 0.55 * m);
+    float t = energy > 0.0 ? pow(energy, 2.6) : 0.0;
+    float gain = 1.0 + (headroom - 1.0) * t;
+    float sat = 1.0 + (headroom > 1.0 ? 0.08 * t : 0.0);
+    float3 boosted = max(float3(y, y, y) + (lin - float3(y, y, y)) * sat, 0.0);
+    float3 nits709 = clamp(boosted * (gain * white), 0.0, peak);
+    if (mode == 2) return float4(nits709 / 80.0, 1.0);
+    float3 pq = LinearToPQ(Rec709ToRec2020(nits709) / 10000.0);
+    float dither = (Ign(i.position.xy) + Ign(i.position.xy + float2(17.0, 31.0)) - 1.0) / 1023.0;
+    float3 dithered = saturate(pq + dither);
+    pq = lerp(pq, dithered, step(float3(1e-6, 1e-6, 1e-6), pq));
+    return float4(pq, 1.0);
+}
 )";
 
 class D3D11Display final : public SdlWindowDisplay {
@@ -100,6 +160,13 @@ public:
     Pacing TakePacing() override;
     double PresentsPerSecond() const override { return fps_.load(); }
     void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
+    void SetHdr(const HdrConfig& config) override;
+    HdrConfig Hdr() const override {
+        return {hdr_wanted_.load(std::memory_order_relaxed), hdr_peak_nits_.load(std::memory_order_relaxed),
+                hdr_paper_white_.load(std::memory_order_relaxed)};
+    }
+    bool HdrActive() const override { return hdr_active_.load(std::memory_order_relaxed); }
+    bool HdrSupported() const override { return hdr_supported_.load(std::memory_order_relaxed); }
     std::string Describe() const override { return describe_; }
     Gpu* SharedGpu() override { return gpu_.device ? &gpu_ : nullptr; }
 
@@ -153,8 +220,14 @@ private:
     std::atomic<bool> vsync_{false}, vrr_{false};
     ID3D11VertexShader* vs_ = nullptr;
     ID3D11PixelShader* ps_ = nullptr;
+    ID3D11Buffer* hdr_params_ = nullptr;
     ID3D11SamplerState* linear_ = nullptr;
     ID3D11SamplerState* point_ = nullptr;
+    std::atomic<bool> hdr_wanted_{false}, hdr_active_{false}, hdr_supported_{false}, hdr_changed_{false};
+    std::atomic<float> hdr_peak_nits_{1000.0f}, hdr_paper_white_{200.0f};
+    bool hdr_scrgb_ = false;
+    void UpdateHdrParams(std::uint32_t mode);
+    void ApplyHdrMetadata();
     ID3D11Texture2D* picture_ = nullptr;
     ID3D11ShaderResourceView* picture_view_ = nullptr;
     std::uint32_t picture_width_ = 0, picture_height_ = 0;
@@ -248,6 +321,11 @@ bool D3D11Display::Init(const char* title, int width, int height) {
     hr = gpu_.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps_);
     Release(code);
     if (FAILED(hr)) return Fail(hr, "CreatePixelShader");
+    D3D11_BUFFER_DESC hbd{};
+    hbd.ByteWidth = 16;
+    hbd.Usage = D3D11_USAGE_DEFAULT;
+    hbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(hr = gpu_.device->CreateBuffer(&hbd, nullptr, &hdr_params_))) return Fail(hr, "CreateBuffer (HDR)");
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -265,26 +343,78 @@ bool D3D11Display::EnsureSwapchain() {
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     w = std::max(w, 1);
     h = std::max(h, 1);
-    if (swapchain_ && !stale_ && std::uint32_t(w) == back_width_ && std::uint32_t(h) == back_height_) return true;
+    const bool hdr_switched = hdr_changed_.exchange(false);
+    if (swapchain_ && !stale_ && !hdr_switched && std::uint32_t(w) == back_width_ && std::uint32_t(h) == back_height_)
+        return true;
     stale_ = false;
     Release(back_);
+    if (hdr_switched && swapchain_) {
+        gpu_.context->OMSetRenderTargets(0, nullptr, nullptr);
+        gpu_.context->Flush();
+        swapchain_->SetFullscreenState(FALSE, nullptr);
+        Release(swapchain_);
+        if (waitable_) CloseHandle(waitable_), waitable_ = nullptr;
+    }
     const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                        (tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
     HRESULT hr;
     if (!swapchain_) {
-        DXGI_SWAP_CHAIN_DESC1 desc{};
-        desc.Width = UINT(w);
-        desc.Height = UINT(h);
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = 3;
-        desc.Scaling = DXGI_SCALING_STRETCH;
-        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        desc.Flags = flags;
-        hr = gpu_.factory->CreateSwapChainForHwnd(gpu_.device, hwnd_, &desc, nullptr, nullptr, &swapchain_);
-        if (FAILED(hr)) return Fail(hr, "CreateSwapChainForHwnd");
+        auto make_sc = [&](DXGI_FORMAT fmt, IDXGISwapChain1** out) -> HRESULT {
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            desc.Width = UINT(w);
+            desc.Height = UINT(h);
+            desc.Format = fmt;
+            desc.SampleDesc.Count = 1;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.BufferCount = 3;
+            desc.Scaling = DXGI_SCALING_STRETCH;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            desc.Flags = flags;
+            return gpu_.factory->CreateSwapChainForHwnd(gpu_.device, hwnd_, &desc, nullptr, nullptr, out);
+        };
+        const bool want_hdr = hdr_wanted_.load(std::memory_order_relaxed);
+        bool hdr_active = false;
+        hdr_scrgb_ = false;
+        if (want_hdr) {
+            const struct {
+                DXGI_FORMAT format;
+                DXGI_COLOR_SPACE_TYPE space;
+                bool scrgb;
+            } tries[2] = {
+                {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, false},
+                {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, true},
+            };
+            for (const auto& t : tries) {
+                IDXGISwapChain1* sc = nullptr;
+                if (FAILED(make_sc(t.format, &sc))) continue;
+                IDXGISwapChain3* sc3 = nullptr;
+                UINT support = 0;
+                const bool ok =
+                    SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3))) &&
+                    SUCCEEDED(sc3->CheckColorSpaceSupport(t.space, &support)) &&
+                    (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0 &&
+                    SUCCEEDED(sc3->SetColorSpace1(t.space));
+                Release(sc3);
+                if (ok) {
+                    swapchain_ = sc;
+                    hdr_active = true;
+                    hdr_scrgb_ = t.scrgb;
+                    hdr_supported_.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                sc->Release();
+            }
+            if (!hdr_active) {
+                hdr_supported_.store(false, std::memory_order_relaxed);
+                std::fprintf(stderr, "[display] HDR requested, but Direct3D 11 / DXGI cannot present HDR; staying in SDR\n");
+            }
+        }
+        if (!swapchain_) {
+            hr = make_sc(DXGI_FORMAT_B8G8R8A8_UNORM, &swapchain_);
+            if (FAILED(hr)) return Fail(hr, "CreateSwapChainForHwnd");
+        }
+        hdr_active_.store(hdr_active, std::memory_order_relaxed);
         gpu_.factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);     // (SDL's Alt+Enter)
         IDXGISwapChain2* two = nullptr;
         if (SUCCEEDED(swapchain_->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&two)))) {
@@ -292,6 +422,7 @@ bool D3D11Display::EnsureSwapchain() {
             waitable_ = two->GetFrameLatencyWaitableObject();
             two->Release();
         }
+        if (hdr_active) ApplyHdrMetadata();
     } else {
         gpu_.context->OMSetRenderTargets(0, nullptr, nullptr);
         gpu_.context->Flush();
@@ -306,8 +437,60 @@ bool D3D11Display::EnsureSwapchain() {
     if (FAILED(hr)) return Fail(hr, "CreateRenderTargetView");
     back_width_ = std::uint32_t(w);
     back_height_ = std::uint32_t(h);
-    std::fprintf(stderr, "[display] swapchain %ux%u (Direct3D 11, flip model)\n", back_width_, back_height_);
+    std::fprintf(stderr, "[display] swapchain %ux%u (Direct3D 11, flip model%s)\n", back_width_, back_height_,
+                 hdr_active_.load(std::memory_order_relaxed) ? (hdr_scrgb_ ? ", HDR scRGB" : ", HDR10 PQ") : "");
     return true;
+}
+
+void D3D11Display::UpdateHdrParams(std::uint32_t mode) {
+    const struct {
+        float peak_nits;
+        float paper_white;
+        std::uint32_t mode;
+        std::uint32_t pad;
+    } params{hdr_peak_nits_.load(std::memory_order_relaxed), hdr_paper_white_.load(std::memory_order_relaxed), mode, 0};
+    gpu_.context->UpdateSubresource(hdr_params_, 0, nullptr, &params, 0, 0);
+}
+
+void D3D11Display::ApplyHdrMetadata() {
+    if (!swapchain_ || !hdr_active_.load(std::memory_order_relaxed)) return;
+    IDXGISwapChain4* sc4 = nullptr;
+    if (FAILED(swapchain_->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void**>(&sc4)))) return;
+    const float peak = hdr::ClampPeakNits(hdr_peak_nits_.load(std::memory_order_relaxed));
+    const float white = std::min(hdr::ClampPaperWhite(hdr_paper_white_.load(std::memory_order_relaxed)), peak);
+    DXGI_HDR_METADATA_HDR10 meta{};
+    // Rec.2020 primaries & D65 white point scaled by 50000 (SMPTE ST.2086).
+    meta.RedPrimary[0] = 35400;
+    meta.RedPrimary[1] = 14600;
+    meta.GreenPrimary[0] = 8500;
+    meta.GreenPrimary[1] = 39850;
+    meta.BluePrimary[0] = 6550;
+    meta.BluePrimary[1] = 2300;
+    meta.WhitePoint[0] = 15635;
+    meta.WhitePoint[1] = 16450;
+    meta.MaxMasteringLuminance = UINT(peak * 10000.0f);
+    meta.MinMasteringLuminance = 1;
+    meta.MaxContentLightLevel = UINT16(std::min(peak, 65535.0f));
+    meta.MaxFrameAverageLightLevel = UINT16(std::min(white, 65535.0f));
+    sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof meta, &meta);
+    sc4->Release();
+}
+
+void D3D11Display::SetHdr(const HdrConfig& config) {
+    const float peak = hdr::ClampPeakNits(config.peak_nits);
+    const float white = hdr::ClampPaperWhite(config.paper_white);
+    const bool meta_changed =
+        hdr_peak_nits_.exchange(peak, std::memory_order_relaxed) != peak ||
+        hdr_paper_white_.exchange(white, std::memory_order_relaxed) != white;
+    if (hdr_wanted_.exchange(config.enabled, std::memory_order_relaxed) != config.enabled) {
+        hdr_changed_ = true;
+        stale_ = true;
+        return;
+    }
+    if (meta_changed && hdr_active_.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> hold(present_lock_);
+        ApplyHdrMetadata();
+    }
 }
 
 bool D3D11Display::EnsurePicture(std::uint32_t width, std::uint32_t height) {
@@ -394,16 +577,22 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     c->VSSetShader(vs_, nullptr, 0);
     c->PSSetShader(ps_, nullptr, 0);
+    const bool hdr_on = hdr_active_.load(std::memory_order_relaxed);
+    UpdateHdrParams(hdr_on ? (hdr_scrgb_ ? 2u : 1u) : 0u);
+    c->PSSetConstantBuffers(0, 1, &hdr_params_);
     c->PSSetShaderResources(0, 1, &picture);
     c->PSSetSamplers(0, 1, &linear_);
     c->Draw(3, 0);
+    if (hdr_on) UpdateHdrParams(hdr_scrgb_ ? 4u : 3u);
     DrawReticle(back_width_, back_height_);
     DrawOverlay(back_width_, back_height_);
     // (What it bound unbound: the GS renderer draws on this context too.)
     ID3D11ShaderResourceView* none = nullptr;
     ID3D11SamplerState* no_sampler = nullptr;
+    ID3D11Buffer* no_cb = nullptr;
     c->PSSetShaderResources(0, 1, &none);
     c->PSSetSamplers(0, 1, &no_sampler);
+    c->PSSetConstantBuffers(0, 1, &no_cb);
     const bool sync = vsync_.load();
     const HRESULT hr = swapchain_->Present(sync ? 1 : 0, !sync && tearing_ && !Fullscreen() ? DXGI_PRESENT_ALLOW_TEARING
                                                                                               : 0);
@@ -877,9 +1066,11 @@ D3D11Display::~D3D11Display() {
     Release(picture_);
     Release(linear_);
     Release(point_);
+    Release(hdr_params_);
     Release(ps_);
     Release(vs_);
     Release(back_);
+    if (waitable_) CloseHandle(waitable_), waitable_ = nullptr;
     if (swapchain_) {
         swapchain_->SetFullscreenState(FALSE, nullptr);
         Release(swapchain_);

@@ -481,6 +481,17 @@ float PictureAspect();
    averaged down to the window's size. */
 void SetWindowAntiAliasing(const std::string& mode);
 u32 SupersamplingFactor();
+/* HDR output (the "hdr", "hdr_peak_nits" and "hdr_paper_white" settings):
+   HDR10 (ST.2084 PQ) or scRGB linear where the display offers it, falling
+   back to SDR otherwise. */
+void SetWindowHdr(bool on);
+bool WindowHdr();
+bool WindowHdrActive();
+bool WindowHdrSupported();
+void SetWindowHdrPeakNits(int nits);
+int WindowHdrPeakNits();
+void SetWindowHdrPaperWhite(int nits);
+int WindowHdrPaperWhite();
 /* A line after the window's title (a game's tool says what it is doing);
    empty for the title alone. */
 void SetWindowStatus(const std::string& status);

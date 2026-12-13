@@ -391,6 +391,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         if (SettingOn("vsync")) g_display->SetVsync(true);
         g_display->SetAspect(SettingAspect());
         g_display->SetAntiAliasing(DisplayAntiAliasing(Setting("antialiasing", "off")));
+        g_display->SetHdr({SettingOn("hdr", false), float(WindowHdrPeakNits()), float(WindowHdrPaperWhite())});
         return true;
     }
     Note("window", "window: no GPU display (" + error + ")" + why_not + "; drawing with GDI");
@@ -1079,6 +1080,58 @@ u32 SupersamplingFactor() {
     const std::string mode = Setting("antialiasing", "off");
     return mode == "ssaa2" ? 2 : mode == "ssaa4" ? 4 : 1;
 }
+
+namespace {
+int ParseClampedInt(const std::string& text, int fallback, int lo, int hi) {
+    if (text.empty()) return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(text.c_str(), &end, 10);
+    if (!end || end == text.c_str() || *end != '\0') return fallback;
+    return std::clamp(int(v), lo, hi);
+}
+
+void ApplyHdrToDisplay() {
+#ifdef PS2HOST_VULKAN
+    if (g_display)
+        g_display->SetHdr({SettingOn("hdr", false), float(WindowHdrPeakNits()), float(WindowHdrPaperWhite())});
+#endif
+}
+}  // namespace
+
+void SetWindowHdr(bool on) {
+    SetSettingOn("hdr", on);
+    ApplyHdrToDisplay();
+}
+
+bool WindowHdr() { return SettingOn("hdr", false); }
+
+bool WindowHdrActive() {
+#ifdef PS2HOST_VULKAN
+    if (g_display) return g_display->HdrActive();
+#endif
+    return false;
+}
+
+bool WindowHdrSupported() {
+#ifdef PS2HOST_VULKAN
+    if (g_display) return g_display->HdrSupported();
+#endif
+    return false;
+}
+
+void SetWindowHdrPeakNits(int nits) {
+    SetSetting("hdr_peak_nits", std::to_string(std::clamp(nits, 200, 10000)));
+    ApplyHdrToDisplay();
+}
+
+int WindowHdrPeakNits() { return ParseClampedInt(Setting("hdr_peak_nits", "1000"), 1000, 200, 10000); }
+
+void SetWindowHdrPaperWhite(int nits) {
+    SetSetting("hdr_paper_white", std::to_string(std::clamp(nits, 80, 1000)));
+    ApplyHdrToDisplay();
+}
+
+int WindowHdrPaperWhite() { return ParseClampedInt(Setting("hdr_paper_white", "200"), 200, 80, 1000); }
 
 float PictureAspect() {
     const float aspect = SettingAspect();

@@ -150,6 +150,19 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/upscale.comp ${GLSLANG}
     COMMENT "glslang upscale.comp (mipmap downsample)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# HDR output pass (VulkanDisplay): 10-bit PQ (rgb10_a2) and 16-bit float (rgba16f).
+foreach(variant "hdr_pq_comp -DHDR_FMT_RGB10A2" "hdr_16f_comp -DHDR_FMT_RGBA16F")
+    separate_arguments(parts UNIX_COMMAND "${variant}")
+    list(GET parts 0 name)
+    list(SUBLIST parts 1 -1 defines)
+    set(out ${PS2GPU_SHADER_DIR}/${name}.h)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${defines} --vn spirv_${name}
+                -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/hdr.comp
+        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/hdr.comp ${GLSLANG}
+        COMMENT "glslang hdr.comp (${defines})")
+    list(APPEND PS2GPU_SHADER_HEADERS ${out})
+endforeach()
 # ...and from a depth buffer, sampled.
 set(out ${PS2GPU_SHADER_DIR}/swizzle_depth_comp.h)
 add_custom_command(OUTPUT ${out}

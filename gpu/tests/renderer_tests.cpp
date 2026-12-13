@@ -7,6 +7,7 @@
 #include <cstdlib>
 
 #include "ps2gpu/gs_renderer.h"
+#include "ps2gpu/hdr.h"
 
 namespace {
 
@@ -689,7 +690,61 @@ void TextureUpscaling(ps2gpu::GsRenderer& renderer) {
     renderer.ReleaseTexture(950);
 }
 
+void HdrColorMath() {
+    using namespace ps2gpu::hdr;
+    auto near = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
+
+    // SMPTE ST.2084 (PQ) reference points: 0 -> 0, 100 nits -> ~0.5081, 1000 nits -> ~0.7518, 10000 nits -> 1.0.
+    Check(LinearToPq(0.0f) == 0.0f, "HDR PQ 0 nits is exact 0");
+    Check(near(LinearToPq(100.0f / 10000.0f), 0.508078f, 0.001f), "HDR PQ 100 nits matches ST.2084");
+    Check(near(LinearToPq(1000.0f / 10000.0f), 0.751827f, 0.001f), "HDR PQ 1000 nits matches ST.2084");
+    Check(near(LinearToPq(1.0f), 1.0f, 1e-5f), "HDR PQ 10000 nits is 1.0");
+
+    // Rec.709 -> Rec.2020 preserves D65 white/neutral grays.
+    float r2 = 0, g2 = 0, b2 = 0;
+    Rec709ToRec2020(200.0f, 200.0f, 200.0f, &r2, &g2, &b2);
+    Check(near(r2, 200.0f, 0.05f) && near(g2, 200.0f, 0.05f) && near(b2, 200.0f, 0.05f),
+          "HDR Rec.709->Rec.2020 preserves D65 neutral white");
+
+    // Inverse tone mapping: exact black = 0, full white = peak_nits, monotonic, neutrals stay neutral.
+    float hr = 0, hg = 0, hb = 0;
+    InverseToneMap(0.0f, 0.0f, 0.0f, 1000.0f, 200.0f, &hr, &hg, &hb);
+    Check(hr == 0.0f && hg == 0.0f && hb == 0.0f, "HDR inverse tone map keeps pure black at 0 nits");
+    InverseToneMap(1.0f, 1.0f, 1.0f, 1000.0f, 200.0f, &hr, &hg, &hb);
+    Check(near(hr, 1000.0f, 0.5f) && near(hg, 1000.0f, 0.5f) && near(hb, 1000.0f, 0.5f),
+          "HDR inverse tone map reaches peak nits at SDR white");
+    float prev = -1.0f;
+    bool mono = true;
+    for (int i = 0; i <= 100; ++i) {
+        const float v = SrgbToLinear(float(i) / 100.0f);
+        InverseToneMap(v, v, v, 1000.0f, 200.0f, &hr, &hg, &hb);
+        if (hr < prev || !near(hr, hg, 0.01f) || !near(hg, hb, 0.01f)) mono = false;
+        prev = hr;
+    }
+    Check(mono, "HDR inverse tone map is monotonic and preserves neutrals");
+
+    // Saturated emissives (e.g. blue laser blade) expand past paper white without exceeding peak.
+    InverseToneMap(0.05f, 0.25f, 1.0f, 1000.0f, 200.0f, &hr, &hg, &hb);
+    Check(hb > 300.0f && hb <= 1000.0f, "HDR inverse tone map expands saturated emissive highlights");
+
+    // Half-float packing & overlay encoders.
+    Check(FloatToHalf(0.0f) == 0x0000u && FloatToHalf(1.0f) == 0x3C00u && FloatToHalf(2.5f) == 0x4100u,
+          "HDR FloatToHalf matches IEEE 754 binary16");
+    const std::uint32_t pq_white = Bgra8ToHdrPq10(0xFFFFFFFFu, 200.0f);
+    const std::uint32_t pq_r = pq_white & 0x3FFu, pq_g = (pq_white >> 10) & 0x3FFu, pq_b = (pq_white >> 20) & 0x3FFu;
+    const std::uint32_t pq_a = (pq_white >> 30) & 0x3u;
+    const std::uint32_t expected_200 = std::uint32_t(std::lround(LinearToPq(200.0f / 10000.0f) * 1023.0f));
+    Check(pq_a == 3u && std::abs(int(pq_r) - int(expected_200)) <= 1 && pq_r == pq_g && pq_g == pq_b,
+          "HDR overlay PQ10 encodes white at paper_white nits with full alpha");
+    std::uint16_t scrgb_white[4] = {};
+    Bgra8ToHdr16f(0xFFFFFFFFu, 200.0f, true, scrgb_white);
+    Check(scrgb_white[0] == FloatToHalf(2.5f) && scrgb_white[1] == FloatToHalf(2.5f) &&
+              scrgb_white[2] == FloatToHalf(2.5f) && scrgb_white[3] == FloatToHalf(1.0f),
+          "HDR overlay scRGB encodes 200-nit white as 2.5 in RGBA16F");
+}
+
 int main() {
+    HdrColorMath();
     std::string error;
     // PS2HOST_RENDERER=d3d11: the same tests on Direct3D 11.
     const char* api = std::getenv("PS2HOST_RENDERER");

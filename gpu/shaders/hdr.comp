@@ -1,0 +1,100 @@
+#version 450
+// HDR output pass (VulkanDisplay): scales the SDR game picture into its
+// aspect-corrected rectangle in the swapchain-sized HDR image, expands bright
+// highlights smoothly into HDR luminance (inverse tone mapping), and encodes
+// either HDR10 (SMPTE ST.2084 PQ, Rec.2020) or scRGB (extended linear Rec.709,
+// where 1.0 = 80 nits).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D picture;
+#ifdef HDR_FMT_RGBA16F
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D hdr_out;
+#else
+layout(set = 0, binding = 1, rgb10_a2) uniform writeonly image2D hdr_out;
+#endif
+
+layout(push_constant) uniform Params {
+    ivec2 out_size;
+    ivec2 rect_origin;
+    ivec2 rect_size;
+    float peak_nits;
+    float paper_white;
+    uint flags;         // bit 0: 0 = HDR10 PQ Rec.2020, 1 = scRGB Linear; bit 1: 10-bit dither
+} pc;
+
+const mat3 kRec709ToRec2020 = mat3(
+    vec3(0.6274040, 0.0690970, 0.0163916),
+    vec3(0.3292820, 0.9195400, 0.0880132),
+    vec3(0.0433136, 0.0113612, 0.8955950)
+);
+
+vec3 SrgbToLinear(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    bvec3 lo = lessThanEqual(c, vec3(0.04045));
+    vec3 a = c / 12.92;
+    vec3 b = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(b, a, lo);
+}
+
+vec3 LinearToPQ(vec3 l) {
+    l = clamp(l, 0.0, 1.0);
+    const float m1 = 0.1593017578125;      // 2610 / 16384
+    const float m2 = 78.84375;             // 2523 / 32 * 128
+    const float c1 = 0.8359375;            // 3424 / 4096
+    const float c2 = 18.8515625;           // 2413 / 128
+    const float c3 = 18.6875;              // 2392 / 128
+    vec3 ym1 = pow(l, vec3(m1));
+    return clamp(pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), vec3(m2)), 0.0, 1.0);
+}
+
+float InterleavedGradientNoise(vec2 p) {
+    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.out_size.x || p.y >= pc.out_size.y) return;
+
+    // Letterbox / pillarbox bars: exact zero black (0 nits).
+    const ivec2 rel = p - pc.rect_origin;
+    if (rel.x < 0 || rel.y < 0 || rel.x >= pc.rect_size.x || rel.y >= pc.rect_size.y) {
+        imageStore(hdr_out, p, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    const vec2 uv = (vec2(rel) + 0.5) / vec2(pc.rect_size);
+    const vec3 sdr = textureLod(picture, uv, 0.0).rgb;
+    const vec3 lin = SrgbToLinear(sdr);
+
+    const float peak = clamp(pc.peak_nits, 200.0, 10000.0);
+    const float white = min(clamp(pc.paper_white, 80.0, 1000.0), peak);
+    const float headroom = max(peak / max(white, 1.0), 1.0);
+
+    const float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    const float m = max(lin.r, max(lin.g, lin.b));
+    const float energy = clamp(0.45 * y + 0.55 * m, 0.0, 1.0);
+    const float t = energy > 0.0 ? pow(energy, 2.6) : 0.0;
+    const float gain = 1.0 + (headroom - 1.0) * t;
+
+    const float sat = 1.0 + (headroom > 1.0 ? 0.08 * t : 0.0);
+    const vec3 boosted = max(vec3(y) + (lin - vec3(y)) * sat, vec3(0.0));
+    const vec3 nits_709 = clamp(boosted * (gain * white), vec3(0.0), vec3(peak));
+
+    if ((pc.flags & 1u) != 0u) {
+        // scRGB (extended linear Rec.709, 1.0 = 80 nits)
+        imageStore(hdr_out, p, vec4(nits_709 / 80.0, 1.0));
+    } else {
+        // HDR10 (SMPTE ST.2084 PQ, Rec.2020)
+        const vec3 nits_2020 = max(kRec709ToRec2020 * nits_709, vec3(0.0));
+        vec3 pq = LinearToPQ(nits_2020 / 10000.0);
+        if ((pc.flags & 2u) != 0u) {
+            // Triangular dither for 10-bit PQ quantization, keeping pure black at 0.0.
+            const float n1 = InterleavedGradientNoise(vec2(p));
+            const float n2 = InterleavedGradientNoise(vec2(p) + vec2(17.0, 31.0));
+            const float dither = (n1 + n2 - 1.0) / 1023.0;
+            const vec3 dithered = clamp(pq + vec3(dither), 0.0, 1.0);
+            pq = mix(pq, dithered, greaterThan(pq, vec3(0.0)));
+        }
+        imageStore(hdr_out, p, vec4(pq, 1.0));
+    }
+}

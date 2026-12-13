@@ -129,6 +129,18 @@ public:
        the shown size rather than scaled. */
     enum class AntiAliasing { kOff, kFxaa, kDownsample, kSmaa };
     virtual void SetAntiAliasing(AntiAliasing mode) { (void)mode; }
+    /* HDR output (HDR10 ST.2084 PQ or scRGB linear where the display offers
+       it; SDR otherwise): inverse tone mapping from the GS's SDR picture to
+       the display's luminance range, with overlays kept at paper white. */
+    struct HdrConfig {
+        bool enabled = false;
+        float peak_nits = 1000.0f;
+        float paper_white = 200.0f;
+    };
+    virtual void SetHdr(const HdrConfig& config) { (void)config; }
+    virtual HdrConfig Hdr() const { return {}; }
+    virtual bool HdrActive() const { return false; }
+    virtual bool HdrSupported() const { return false; }
     /* The window's shape in the screen's pixels, width over height (0 when
        not known). */
     virtual float WindowAspect() const { return 0.0f; }

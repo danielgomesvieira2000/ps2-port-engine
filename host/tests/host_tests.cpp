@@ -2799,6 +2799,32 @@ int main() {
     SoundTicksLandOnTheirSample();
     BlockHalvesRefillFromTheHost();
     RpcServersCatchTheSoundUp();
+    // HDR settings defaults, clamping, and PC menu row visibility.
+    {
+        ps2host::LoadSettings("");
+        Check(!ps2host::WindowHdr(), "HDR defaults to off");
+        Check(ps2host::WindowHdrPeakNits() == 1000, "HDR peak brightness defaults to 1000 nits");
+        Check(ps2host::WindowHdrPaperWhite() == 200, "HDR paper white defaults to 200 nits");
+        auto has_row = [](const char* name) {
+            for (const auto& s : ps2host::PcSettings())
+                if (s.label == name) return true;
+            return false;
+        };
+        Check(has_row("HDR"), "PC settings exposes HDR row");
+        Check(!has_row("HDR PEAK") && !has_row("HDR WHITE"), "HDR calibration rows hidden while HDR is off");
+        ps2host::SetWindowHdr(true);
+        Check(ps2host::WindowHdr(), "SetWindowHdr enables HDR");
+        Check(has_row("HDR PEAK") && has_row("HDR WHITE"), "HDR calibration rows appear when HDR is on");
+        ps2host::SetWindowHdrPeakNits(1500);
+        Check(ps2host::WindowHdrPeakNits() == 1500, "SetWindowHdrPeakNits updates peak nits");
+        ps2host::SetWindowHdrPeakNits(50);
+        Check(ps2host::WindowHdrPeakNits() == 200, "SetWindowHdrPeakNits clamps low values");
+        ps2host::SetWindowHdrPaperWhite(250);
+        Check(ps2host::WindowHdrPaperWhite() == 250, "SetWindowHdrPaperWhite updates paper white");
+        ps2host::SetWindowHdrPaperWhite(5000);
+        Check(ps2host::WindowHdrPaperWhite() == 1000, "SetWindowHdrPaperWhite clamps high values");
+        ps2host::SetWindowHdr(false);
+    }
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -11,6 +11,7 @@
  */
 
 #include "ps2gpu/display.h"
+#include "ps2gpu/hdr.h"
 #include "window_display.h"
 
 #include <SDL3/SDL.h>
@@ -22,6 +23,8 @@
 #include "SearchTex.h"
 #include "downsample_comp.h"
 #include "fxaa_comp.h"
+#include "hdr_16f_comp.h"
+#include "hdr_pq_comp.h"
 #include "smaa_blend_comp.h"
 #include "smaa_edges_comp.h"
 #include "smaa_weights_comp.h"
@@ -72,6 +75,13 @@ public:
     std::chrono::steady_clock::time_point fps_since_{};
     std::uint64_t fps_presents_ = 0;
     void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
+    void SetHdr(const HdrConfig& config) override;
+    HdrConfig Hdr() const override {
+        return {hdr_wanted_.load(std::memory_order_relaxed), hdr_peak_nits_.load(std::memory_order_relaxed),
+                hdr_paper_white_.load(std::memory_order_relaxed)};
+    }
+    bool HdrActive() const override { return hdr_active_.load(std::memory_order_relaxed); }
+    bool HdrSupported() const override { return hdr_supported_.load(std::memory_order_relaxed); }
     /* The overlay into the swapchain image (TRANSFER_DST) being made. */
     void DrawOverlay(VkImage target);
     /* The reticle into it, before the overlay (DrawReticle). */
@@ -80,7 +90,8 @@ public:
     VkDeviceMemory reticle_memory_ = VK_NULL_HANDLE;
     void* reticle_mapped_ = nullptr;
     std::uint64_t reticle_slot_generation_[4] = {};
-    static constexpr VkDeviceSize kOverlayBytes = VkDeviceSize(1280) * 720 * 4;
+    std::uint64_t reticle_slot_hdr_key_[4] = {};
+    static constexpr VkDeviceSize kOverlayBytes = VkDeviceSize(1280) * 720 * 8;
     VkBuffer overlay_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory overlay_memory_ = VK_NULL_HANDLE;
     void* overlay_mapped_ = nullptr;
@@ -142,6 +153,7 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat format_ = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR color_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
     std::vector<VkSemaphore> rendered_;     // one per swapchain image
@@ -165,6 +177,7 @@ private:
        while an earlier present still read it - a panel changing twice a
        second (the FPS counter) would tear. */
     std::uint64_t overlay_slot_generation_[kInFlight] = {};
+    std::uint64_t overlay_slot_hdr_key_[kInFlight] = {};
     int slot_ = 0;
     // The current present's (slot_'s).
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
@@ -183,6 +196,37 @@ private:
     void SetGpuBoost(bool on) override;
     bool GpuBoosted() const override { return boosted_.load(std::memory_order_relaxed); }
     std::atomic<bool> boosted_{false};      // ApplyBoost's: the driver took the boost
+    // HDR output (SetHdr): VK_EXT_swapchain_colorspace + optional VK_EXT_hdr_metadata,
+    // inverse tone mapping compute pass (hdr.comp) into a swapchain-format image.
+    bool swapchain_colorspace_ = false;
+    bool hdr_metadata_ext_ = false;
+    PFN_vkSetHdrMetadataEXT set_hdr_metadata_ = nullptr;
+    std::atomic<bool> hdr_wanted_{false};
+    std::atomic<bool> hdr_active_{false};
+    std::atomic<bool> hdr_supported_{false};
+    std::atomic<bool> hdr_changed_{false};
+    std::atomic<float> hdr_peak_nits_{1000.0f};
+    std::atomic<float> hdr_paper_white_{200.0f};
+    VkImage hdr_in_ = VK_NULL_HANDLE, hdr_out_ = VK_NULL_HANDLE;
+    VkDeviceMemory hdr_in_memory_ = VK_NULL_HANDLE, hdr_out_memory_ = VK_NULL_HANDLE;
+    VkImageView hdr_in_view_ = VK_NULL_HANDLE, hdr_out_view_ = VK_NULL_HANDLE;
+    VkSampler hdr_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout hdr_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool hdr_descriptors_ = VK_NULL_HANDLE;
+    VkDescriptorSet hdr_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout hdr_layout_ = VK_NULL_HANDLE;
+    VkPipeline hdr_pq_pipeline_ = VK_NULL_HANDLE, hdr_16f_pipeline_ = VK_NULL_HANDLE;
+    std::uint32_t hdr_in_width_ = 0, hdr_in_height_ = 0, hdr_out_width_ = 0, hdr_out_height_ = 0;
+    VkFormat hdr_out_format_ = VK_FORMAT_UNDEFINED;
+    bool hdr_failed_ = false;
+    void ApplyHdrMetadata();
+    std::uint64_t HdrOverlayKey() const;
+    bool EnsureHdr(std::uint32_t in_width, std::uint32_t in_height, std::uint32_t out_width, std::uint32_t out_height,
+                   VkFormat out_format);
+    void DestroyHdrImages();
+    void DestroyHdr();
+    void RecordHdr(VkImage source, std::uint32_t width, std::uint32_t height, std::int32_t x0, std::int32_t y0,
+                   std::int32_t dw, std::int32_t dh);
 
     VkBuffer staging_ = VK_NULL_HANDLE;
     VkDeviceMemory staging_memory_ = VK_NULL_HANDLE;
@@ -321,6 +365,22 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     std::vector<const char*> instance_extensions(extensions, extensions + count);
+    {
+        std::uint32_t ext_count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> available(ext_count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, available.data());
+        for (const VkExtensionProperties& e : available) {
+            if (std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
+                swapchain_colorspace_ = true;
+                bool listed = false;
+                for (const char* name : instance_extensions)
+                    if (std::strcmp(name, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) listed = true;
+                if (!listed) instance_extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+                break;
+            }
+        }
+    }
     VkDebugExtensions(&instance_extensions);
     ici.enabledExtensionCount = std::uint32_t(instance_extensions.size());
     ici.ppEnabledExtensionNames = instance_extensions.data();
@@ -410,15 +470,18 @@ bool VulkanDisplay::MakeDevice() {
         std::fprintf(stderr, "[display] %s: a pass's unread attachments not loaded\n", setup.load_none);
     }
     {
-        // NVIDIA's low latency (its boost: SetGpuBoost), where the driver has it.
+        // NVIDIA's low latency (its boost: SetGpuBoost), and HDR10 metadata (VK_EXT_hdr_metadata), where offered.
         std::uint32_t count = 0;
         vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &count, nullptr);
         std::vector<VkExtensionProperties> offered(count);
         vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &count, offered.data());
-        for (const VkExtensionProperties& e : offered)
+        for (const VkExtensionProperties& e : offered) {
             if (std::strcmp(e.extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) == 0) low_latency_ = true;
+            if (std::strcmp(e.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0) hdr_metadata_ext_ = true;
+        }
         if (const char* env = std::getenv("PS2HOST_GPU_BOOST"); env && env[0] == '0') low_latency_ = false;
         if (low_latency_) setup.extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+        if (hdr_metadata_ext_) setup.extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &setup.features;
@@ -432,6 +495,11 @@ bool VulkanDisplay::MakeDevice() {
         set_sleep_mode_ = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(
             vkGetDeviceProcAddr(device_, "vkSetLatencySleepModeNV"));
         low_latency_ = set_sleep_mode_ != nullptr;
+    }
+    if (hdr_metadata_ext_) {
+        set_hdr_metadata_ = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(
+            vkGetDeviceProcAddr(device_, "vkSetHdrMetadataEXT"));
+        hdr_metadata_ext_ = set_hdr_metadata_ != nullptr;
     }
     // Device functions stay the loader's: see gpu.cpp.
     vkGetDeviceQueue(device_, family_, 0, &queue_);
@@ -498,10 +566,77 @@ bool VulkanDisplay::CreateSwapchain() {
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(n);
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, formats.data());
+
+    // Check which HDR surface formats the display offers and our compute shader can write.
+    auto hdr_format_usable = [&](VkFormat fmt) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(gpu_, fmt, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+        return (fp.optimalTilingFeatures & need) == need;
+    };
+    const VkSurfaceFormatKHR hdr_candidates[] = {
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+    };
+    bool has_hdr = false;
+    VkSurfaceFormatKHR hdr_chosen{};
+    if (swapchain_colorspace_) {
+        for (const VkSurfaceFormatKHR& want : hdr_candidates) {
+            if (!hdr_format_usable(want.format)) continue;
+            for (const VkSurfaceFormatKHR& f : formats) {
+                if (f.format == want.format && f.colorSpace == want.colorSpace) {
+                    hdr_chosen = f;
+                    has_hdr = true;
+                    break;
+                }
+            }
+            if (has_hdr) break;
+        }
+    }
+    hdr_supported_.store(has_hdr, std::memory_order_relaxed);
+
+    const bool want_hdr = hdr_wanted_.load(std::memory_order_relaxed);
+    bool hdr_active = false;
     VkSurfaceFormatKHR chosen = formats.empty() ? VkSurfaceFormatKHR{} : formats[0];
-    for (const auto& f : formats)
-        if (f.format == VK_FORMAT_B8G8R8A8_UNORM) chosen = f;
+    if (want_hdr && has_hdr) {
+        chosen = hdr_chosen;
+        hdr_active = true;
+    } else {
+        // Explicit SDR choice: with VK_EXT_swapchain_colorspace enabled, drivers expose
+        // B8G8R8A8_UNORM under multiple color spaces; prefer SRGB_NONLINEAR explicitly.
+        bool found_srgb = false;
+        for (const auto& f : formats) {
+            if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = f;
+                found_srgb = true;
+                break;
+            }
+        }
+        if (!found_srgb) {
+            for (const auto& f : formats)
+                if (f.format == VK_FORMAT_B8G8R8A8_UNORM) chosen = f;
+        }
+    }
     format_ = chosen.format;
+    color_space_ = chosen.colorSpace;
+    hdr_active_.store(hdr_active, std::memory_order_relaxed);
+
+    static int logged_hdr = -1;
+    const int hdr_state = hdr_active ? (chosen.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 2 : 1)
+                                     : (want_hdr ? 3 : 0);
+    if (hdr_state != logged_hdr) {
+        logged_hdr = hdr_state;
+        if (hdr_active) {
+            std::fprintf(stderr, "[display] HDR active: %s (%s, peak %.0f nits, paper white %.0f nits)\n",
+                         chosen.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? "scRGB linear" : "HDR10 PQ",
+                         chosen.format == VK_FORMAT_R16G16B16A16_SFLOAT ? "RGBA16F" : "A2B10G10R10",
+                         hdr_peak_nits_.load(std::memory_order_relaxed),
+                         hdr_paper_white_.load(std::memory_order_relaxed));
+        } else if (want_hdr) {
+            std::fprintf(stderr, "[display] HDR requested, but the display offers no HDR surface format; staying in SDR\n");
+        }
+    }
 
     vkGetPhysicalDeviceSurfacePresentModesKHR(gpu_, surface_, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);
@@ -545,7 +680,8 @@ bool VulkanDisplay::CreateSwapchain() {
     // presented (NVIDIA, a 144 Hz screen of its own, 2026-11-13: FIFO's swapchain alive while MAILBOX's was
     // made on the same window). PS2HOST_SWAPCHAIN_HAND_ON=1: handed on as before.
     static const bool hand_on = std::getenv("PS2HOST_SWAPCHAIN_HAND_ON") != nullptr;
-    if (mode_changed_.exchange(false) && swapchain_ && !hand_on) DestroySwapchain();
+    const bool hdr_switched = hdr_changed_.exchange(false);
+    if ((mode_changed_.exchange(false) || hdr_switched) && swapchain_ && !hand_on) DestroySwapchain();
     sci.oldSwapchain = swapchain_;
     VkSwapchainLatencyCreateInfoNV latency{VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
     latency.latencyModeEnable = VK_TRUE;
@@ -555,6 +691,7 @@ bool VulkanDisplay::CreateSwapchain() {
     DestroySwapchain();
     swapchain_ = created;
     ApplyBoost();
+    if (hdr_active) ApplyHdrMetadata();
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, nullptr);
     images_.resize(n);
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, images_.data());
@@ -746,6 +883,12 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     return true;
 }
 
+std::uint64_t VulkanDisplay::HdrOverlayKey() const {
+    if (!hdr_active_.load(std::memory_order_relaxed)) return 1u;
+    const std::uint64_t white_d = std::uint64_t(std::lround(hdr_paper_white_.load(std::memory_order_relaxed) * 10.0f));
+    return (std::uint64_t(format_) << 40) ^ (std::uint64_t(color_space_) << 20) ^ (white_d + 2u);
+}
+
 void VulkanDisplay::DrawOverlay(VkImage target) {
     std::lock_guard<std::mutex> hold(overlay_lock_);
     if (overlay_.empty() || !overlay_width_ || !overlay_height_) return;
@@ -781,15 +924,33 @@ void VulkanDisplay::DrawOverlay(VkImage target) {
     if (y + 16 >= extent_.height) y = 16;
     const std::uint32_t w = std::min(overlay_width_, extent_.width > x ? extent_.width - x : 0u);
     const std::uint32_t h = std::min(overlay_height_, extent_.height > y ? extent_.height - y : 0u);
-    if (!w || !h || VkDeviceSize(overlay_width_) * overlay_height_ * 4 > kOverlayBytes) return;
+    const bool hdr_on = hdr_active_.load(std::memory_order_relaxed);
+    const bool fp16 = hdr_on && format_ == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const VkDeviceSize pixel_bytes = fp16 ? 8 : 4;
+    if (!w || !h || VkDeviceSize(overlay_width_) * overlay_height_ * pixel_bytes > kOverlayBytes) return;
     // This slot's copy (BeginPresent waited for its fence: no present reads it).
     const VkDeviceSize offset = kOverlayBytes * VkDeviceSize(slot_);
-    if (overlay_slot_generation_[slot_] != overlay_generation_) {
-        std::memcpy(static_cast<char*>(overlay_mapped_) + offset, overlay_.data(),
-                    std::size_t(overlay_width_) * overlay_height_ * 4);
+    const std::uint64_t hdr_key = HdrOverlayKey();
+    if (overlay_slot_generation_[slot_] != overlay_generation_ || overlay_slot_hdr_key_[slot_] != hdr_key) {
+        char* dst = static_cast<char*>(overlay_mapped_) + offset;
+        const std::size_t count = std::size_t(overlay_width_) * overlay_height_;
+        if (!hdr_on) {
+            std::memcpy(dst, overlay_.data(), count * 4);
+        } else {
+            const float white = hdr_paper_white_.load(std::memory_order_relaxed);
+            if (fp16) {
+                const bool scrgb = color_space_ == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+                auto* out = reinterpret_cast<std::uint16_t*>(dst);
+                for (std::size_t i = 0; i < count; ++i) hdr::Bgra8ToHdr16f(overlay_[i], white, scrgb, out + i * 4);
+            } else {
+                auto* out = reinterpret_cast<std::uint32_t*>(dst);
+                for (std::size_t i = 0; i < count; ++i) out[i] = hdr::Bgra8ToHdrPq10(overlay_[i], white);
+            }
+        }
         overlay_slot_generation_[slot_] = overlay_generation_;
+        overlay_slot_hdr_key_[slot_] = hdr_key;
     }
-    // After the picture's blit to the same image (its write first).
+    // After the picture's blit/copy to the same image (its write first).
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -803,7 +964,7 @@ void VulkanDisplay::DrawOverlay(VkImage target) {
 }
 
 void VulkanDisplay::DrawReticle(VkImage target) {
-    constexpr VkDeviceSize kReticleBytes = 64 * 64 * 4;
+    constexpr VkDeviceSize kReticleBytes = 64 * 64 * 8;
     static_assert(kInFlight <= 4, "reticle_slot_generation_");
     std::lock_guard<std::mutex> hold(overlay_lock_);
     if (reticle_.empty() || !reticle_width_ || !reticle_height_) return;
@@ -827,12 +988,31 @@ void VulkanDisplay::DrawReticle(VkImage target) {
         vkBindBufferMemory(device_, reticle_buffer_, reticle_memory_, 0);
         vkMapMemory(device_, reticle_memory_, 0, kReticleBytes * kInFlight, 0, &reticle_mapped_);
         for (std::uint64_t& g : reticle_slot_generation_) g = 0;
+        for (std::uint64_t& k : reticle_slot_hdr_key_) k = 0;
     }
+    const bool hdr_on = hdr_active_.load(std::memory_order_relaxed);
+    const bool fp16 = hdr_on && format_ == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const VkDeviceSize pixel_bytes = fp16 ? 8 : 4;
     const VkDeviceSize offset = kReticleBytes * VkDeviceSize(slot_);
-    if (reticle_slot_generation_[slot_] != reticle_generation_) {
-        std::memcpy(static_cast<char*>(reticle_mapped_) + offset, reticle_.data(),
-                    std::size_t(reticle_width_) * reticle_height_ * 4);
+    const std::uint64_t hdr_key = HdrOverlayKey();
+    if (reticle_slot_generation_[slot_] != reticle_generation_ || reticle_slot_hdr_key_[slot_] != hdr_key) {
+        char* dst = static_cast<char*>(reticle_mapped_) + offset;
+        const std::size_t count = std::size_t(reticle_width_) * reticle_height_;
+        if (!hdr_on) {
+            std::memcpy(dst, reticle_.data(), count * 4);
+        } else {
+            const float white = hdr_paper_white_.load(std::memory_order_relaxed);
+            if (fp16) {
+                const bool scrgb = color_space_ == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+                auto* out = reinterpret_cast<std::uint16_t*>(dst);
+                for (std::size_t i = 0; i < count; ++i) hdr::Bgra8ToHdr16f(reticle_[i], white, scrgb, out + i * 4);
+            } else {
+                auto* out = reinterpret_cast<std::uint32_t*>(dst);
+                for (std::size_t i = 0; i < count; ++i) out[i] = hdr::Bgra8ToHdrPq10(reticle_[i], white);
+            }
+        }
         reticle_slot_generation_[slot_] = reticle_generation_;
+        reticle_slot_hdr_key_[slot_] = hdr_key;
     }
     // Its pixels' runs, row by row (alpha 0 left as the picture has it).
     static thread_local std::vector<VkBufferImageCopy> copies(64 * 32);   // (each row's runs; reused, not on the stack)
@@ -850,7 +1030,7 @@ void VulkanDisplay::DrawReticle(VkImage target) {
             if (n < copies.size()) {
                 VkBufferImageCopy& c = copies[n++];
                 c = {};
-                c.bufferOffset = offset + VkDeviceSize(y * reticle_width_ + x) * 4;
+                c.bufferOffset = offset + VkDeviceSize(y * reticle_width_ + x) * pixel_bytes;
                 c.bufferRowLength = reticle_width_;
                 c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 c.imageOffset = {x0 + std::int32_t(x), y0 + std::int32_t(y), 0};
@@ -1280,20 +1460,217 @@ void VulkanDisplay::RecordSmaa(VkImage source, std::uint32_t width, std::uint32_
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 }
 
+void VulkanDisplay::DestroyHdrImages() {
+    if (!device_) return;
+    if (hdr_in_view_) vkDestroyImageView(device_, hdr_in_view_, nullptr);
+    if (hdr_out_view_) vkDestroyImageView(device_, hdr_out_view_, nullptr);
+    if (hdr_in_) vkDestroyImage(device_, hdr_in_, nullptr);
+    if (hdr_out_) vkDestroyImage(device_, hdr_out_, nullptr);
+    if (hdr_in_memory_) vkFreeMemory(device_, hdr_in_memory_, nullptr);
+    if (hdr_out_memory_) vkFreeMemory(device_, hdr_out_memory_, nullptr);
+    hdr_in_view_ = hdr_out_view_ = VK_NULL_HANDLE;
+    hdr_in_ = hdr_out_ = VK_NULL_HANDLE;
+    hdr_in_memory_ = hdr_out_memory_ = VK_NULL_HANDLE;
+    hdr_in_width_ = hdr_in_height_ = hdr_out_width_ = hdr_out_height_ = 0;
+    hdr_out_format_ = VK_FORMAT_UNDEFINED;
+}
+
+void VulkanDisplay::DestroyHdr() {
+    if (!device_) return;
+    DestroyHdrImages();
+    if (hdr_pq_pipeline_) vkDestroyPipeline(device_, hdr_pq_pipeline_, nullptr);
+    if (hdr_16f_pipeline_) vkDestroyPipeline(device_, hdr_16f_pipeline_, nullptr);
+    if (hdr_layout_) vkDestroyPipelineLayout(device_, hdr_layout_, nullptr);
+    if (hdr_descriptors_) vkDestroyDescriptorPool(device_, hdr_descriptors_, nullptr);
+    if (hdr_set_layout_) vkDestroyDescriptorSetLayout(device_, hdr_set_layout_, nullptr);
+    if (hdr_sampler_) vkDestroySampler(device_, hdr_sampler_, nullptr);
+    hdr_pq_pipeline_ = hdr_16f_pipeline_ = VK_NULL_HANDLE;
+    hdr_layout_ = VK_NULL_HANDLE;
+    hdr_descriptors_ = VK_NULL_HANDLE;
+    hdr_set_layout_ = VK_NULL_HANDLE;
+    hdr_sampler_ = VK_NULL_HANDLE;
+    hdr_set_ = VK_NULL_HANDLE;
+}
+
+bool VulkanDisplay::EnsureHdr(std::uint32_t in_width, std::uint32_t in_height, std::uint32_t out_width,
+                              std::uint32_t out_height, VkFormat out_format) {
+    if (hdr_failed_) return false;
+    if (out_format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 && out_format != VK_FORMAT_R16G16B16A16_SFLOAT) return false;
+    if (in_width == hdr_in_width_ && in_height == hdr_in_height_ && out_width == hdr_out_width_ &&
+        out_height == hdr_out_height_ && out_format == hdr_out_format_ && hdr_out_)
+        return true;
+    hdr_failed_ = true;
+    if (!hdr_pq_pipeline_) {
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (!Check(vkCreateSampler(device_, &sci, nullptr, &hdr_sampler_), "vkCreateSampler (HDR)")) return false;
+        VkDescriptorSetLayoutBinding bindings[2] = {};
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[0].descriptorCount = 1;
+        bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[1].binding = 1;
+        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        bindings[1].descriptorCount = 1;
+        bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        lci.bindingCount = 2;
+        lci.pBindings = bindings;
+        if (!Check(vkCreateDescriptorSetLayout(device_, &lci, nullptr, &hdr_set_layout_), "HDR set layout"))
+            return false;
+        const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+                                               {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 2;
+        dpi.pPoolSizes = sizes;
+        if (!Check(vkCreateDescriptorPool(device_, &dpi, nullptr, &hdr_descriptors_), "HDR descriptor pool"))
+            return false;
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = hdr_descriptors_;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &hdr_set_layout_;
+        if (!Check(vkAllocateDescriptorSets(device_, &dai, &hdr_set_), "HDR descriptor set")) return false;
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 36};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &hdr_set_layout_;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &range;
+        if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &hdr_layout_), "HDR pipeline layout")) return false;
+        const struct { const std::uint32_t* code; std::size_t bytes; VkPipeline* pipeline; } shaders[2] = {
+            {spirv_hdr_pq_comp, sizeof spirv_hdr_pq_comp, &hdr_pq_pipeline_},
+            {spirv_hdr_16f_comp, sizeof spirv_hdr_16f_comp, &hdr_16f_pipeline_},
+        };
+        for (const auto& shader : shaders) {
+            VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smi.codeSize = shader.bytes;
+            smi.pCode = shader.code;
+            VkShaderModule module = VK_NULL_HANDLE;
+            if (!Check(vkCreateShaderModule(device_, &smi, nullptr, &module), "HDR shader")) return false;
+            VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpi.stage.module = module;
+            cpi.stage.pName = "main";
+            cpi.layout = hdr_layout_;
+            const VkResult made = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, shader.pipeline);
+            vkDestroyShaderModule(device_, module, nullptr);
+            if (!Check(made, "HDR pipeline")) return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> hold(g_queue_lock);
+        WaitIdle(device_);
+    }
+    DestroyHdrImages();
+    struct Made {
+        VkImage* image;
+        VkDeviceMemory* memory;
+        VkImageView* view;
+        VkFormat format;
+        VkImageUsageFlags usage;
+        std::uint32_t width, height;
+    };
+    const Made made[2] = {
+        {&hdr_in_, &hdr_in_memory_, &hdr_in_view_, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, in_width, in_height},
+        {&hdr_out_, &hdr_out_memory_, &hdr_out_view_, out_format,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out_width, out_height},
+    };
+    for (const Made& m : made) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = m.format;
+        ici.extent = {m.width, m.height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = m.usage;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!Check(vkCreateImage(device_, &ici, nullptr, m.image), "vkCreateImage (HDR)")) return false;
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device_, *m.image, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!Check(vkAllocateMemory(device_, &mai, nullptr, m.memory), "vkAllocateMemory (HDR)")) return false;
+        vkBindImageMemory(device_, *m.image, *m.memory, 0);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = *m.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = m.format;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (!Check(vkCreateImageView(device_, &vci, nullptr, m.view), "vkCreateImageView (HDR)")) return false;
+    }
+    const VkDescriptorImageInfo in{hdr_sampler_, hdr_in_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo out{VK_NULL_HANDLE, hdr_out_view_, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    writes[0].dstSet = writes[1].dstSet = hdr_set_;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &in;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &out;
+    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    hdr_in_width_ = in_width;
+    hdr_in_height_ = in_height;
+    hdr_out_width_ = out_width;
+    hdr_out_height_ = out_height;
+    hdr_out_format_ = out_format;
+    hdr_failed_ = false;
+    return true;
+}
+
+void VulkanDisplay::RecordHdr(VkImage source, std::uint32_t width, std::uint32_t height, std::int32_t x0,
+                              std::int32_t y0, std::int32_t dw, std::int32_t dh) {
+    Barrier(cmd_, hdr_in_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageBlit region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = region.srcSubresource;
+    region.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
+    region.dstOffsets[1] = region.srcOffsets[1];
+    vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hdr_in_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region, VK_FILTER_NEAREST);
+    Barrier(cmd_, hdr_in_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    Barrier(cmd_, hdr_out_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    const bool fp16 = hdr_out_format_ == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool scrgb = color_space_ == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fp16 ? hdr_16f_pipeline_ : hdr_pq_pipeline_);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, hdr_layout_, 0, 1, &hdr_set_, 0, nullptr);
+    struct {
+        std::int32_t out_size[2];
+        std::int32_t rect_origin[2];
+        std::int32_t rect_size[2];
+        float peak_nits;
+        float paper_white;
+        std::uint32_t flags;
+    } params{
+        {std::int32_t(hdr_out_width_), std::int32_t(hdr_out_height_)},
+        {x0, y0},
+        {std::max(dw, 1), std::max(dh, 1)},
+        hdr_peak_nits_.load(std::memory_order_relaxed),
+        hdr_paper_white_.load(std::memory_order_relaxed),
+        (scrgb ? 1u : 0u) | (!fp16 ? 2u : 0u),
+    };
+    vkCmdPushConstants(cmd_, hdr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+    vkCmdDispatch(cmd_, (hdr_out_width_ + 7) / 8, (hdr_out_height_ + 7) / 8, 1);
+    Barrier(cmd_, hdr_out_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
 bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height) {
     const VkImage target = images_[index];
-    Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    const VkClearColorValue black{};
-    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    // The clear done before the picture is blitted over it: two writes to the
-    // same image, unordered without this (AMD's RDNA 3 finished the clear
-    // late, over the picture in a staircase of black tiles - issue #28;
-    // anti-aliasing's passes between happened to order them).
-    Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
     // 4:3 as a television shows it, 16:9, or the window's own shape (SetAspect),
     // centred in the window.
     std::int32_t w = std::int32_t(extent_.width), h = std::int32_t(extent_.height);
@@ -1325,14 +1702,39 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         width = std::uint32_t(dw);
         height = std::uint32_t(dh);
     }
-    VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
-    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[0] = {x0, y0, 0};
-    blit.dstOffsets[1] = {x0 + dw, y0 + dh, 1};
-    vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    if (hdr_active_.load(std::memory_order_relaxed) &&
+        EnsureHdr(width, height, extent_.width, extent_.height, format_)) {
+        RecordHdr(source, width, height, x0, y0, dw, dh);
+        Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = copy.srcSubresource;
+        copy.extent = {extent_.width, extent_.height, 1};
+        vkCmdCopyImage(cmd_, hdr_out_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    } else {
+        Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        const VkClearColorValue black{};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        // The clear done before the picture is blitted over it: two writes to the
+        // same image, unordered without this (AMD's RDNA 3 finished the clear
+        // late, over the picture in a staircase of black tiles - issue #28;
+        // anti-aliasing's passes between happened to order them).
+        Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[0] = {x0, y0, 0};
+        blit.dstOffsets[1] = {x0 + dw, y0 + dh, 1};
+        vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
     DrawReticle(target);
     DrawOverlay(target);
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1851,6 +2253,40 @@ void VulkanDisplay::SetVrr(bool on) {
     if (!vsync_) mode_changed_ = true, stale_ = true;     // (vertical sync's FIFO either way)
 }
 
+void VulkanDisplay::ApplyHdrMetadata() {
+    if (!hdr_metadata_ext_ || !set_hdr_metadata_ || !swapchain_ || !hdr_active_.load(std::memory_order_relaxed)) return;
+    const float peak = hdr::ClampPeakNits(hdr_peak_nits_.load(std::memory_order_relaxed));
+    const float white = std::min(hdr::ClampPaperWhite(hdr_paper_white_.load(std::memory_order_relaxed)), peak);
+    VkHdrMetadataEXT meta{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    // Rec.2020 mastering display primaries & D65 white point (SMPTE ST.2086).
+    meta.displayPrimaryRed = {0.708f, 0.292f};
+    meta.displayPrimaryGreen = {0.170f, 0.797f};
+    meta.displayPrimaryBlue = {0.131f, 0.046f};
+    meta.whitePoint = {0.3127f, 0.3290f};
+    meta.maxLuminance = peak;
+    meta.minLuminance = 0.0001f;
+    meta.maxContentLightLevel = peak;
+    meta.maxFrameAverageLightLevel = white;
+    set_hdr_metadata_(device_, 1, &swapchain_, &meta);
+}
+
+void VulkanDisplay::SetHdr(const HdrConfig& config) {
+    const float peak = hdr::ClampPeakNits(config.peak_nits);
+    const float white = hdr::ClampPaperWhite(config.paper_white);
+    const bool meta_changed =
+        hdr_peak_nits_.exchange(peak, std::memory_order_relaxed) != peak ||
+        hdr_paper_white_.exchange(white, std::memory_order_relaxed) != white;
+    if (hdr_wanted_.exchange(config.enabled, std::memory_order_relaxed) != config.enabled) {
+        hdr_changed_ = true;
+        stale_ = true;
+        return;
+    }
+    if (meta_changed && hdr_active_.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> hold(present_lock_);
+        ApplyHdrMetadata();
+    }
+}
+
 void VulkanDisplay::SetGpuDoneObserver(GpuDoneObserver observer) {
     if (done_watch_ || !observer) return;
     done_watch_ = std::make_unique<DoneWatch>();
@@ -1925,6 +2361,11 @@ bool VulkanDisplay::ResetDevice() {
     DestroyPicture();
     DestroyPostImages();
     DestroySmaa();
+    DestroyHdr();
+    hdr_failed_ = false;
+    hdr_active_ = false;
+    hdr_metadata_ext_ = false;
+    set_hdr_metadata_ = nullptr;
     smaa_tables_sent_ = smaa_failed_ = false;
     smaa_width_ = smaa_height_ = 0;
     smaa_for_in_ = VK_NULL_HANDLE;
@@ -1948,11 +2389,14 @@ bool VulkanDisplay::ResetDevice() {
     overlay_memory_ = VK_NULL_HANDLE;
     overlay_mapped_ = nullptr;
     for (std::uint64_t& g : overlay_slot_generation_) g = 0;
+    for (std::uint64_t& k : overlay_slot_hdr_key_) k = 0;
     if (reticle_buffer_) vkDestroyBuffer(device_, reticle_buffer_, nullptr);
     if (reticle_memory_) vkFreeMemory(device_, reticle_memory_, nullptr);
     reticle_buffer_ = VK_NULL_HANDLE;
     reticle_memory_ = VK_NULL_HANDLE;
     reticle_mapped_ = nullptr;
+    for (std::uint64_t& g : reticle_slot_generation_) g = 0;
+    for (std::uint64_t& k : reticle_slot_hdr_key_) k = 0;
     DestroySwapchain();
     if (device_) {
         for (int i = 0; i < kInFlight; ++i) {
@@ -2004,6 +2448,7 @@ VulkanDisplay::~VulkanDisplay() {
     DestroyPicture();
     DestroyPostImages();
     DestroySmaa();
+    DestroyHdr();
     if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
     if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
     if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);
