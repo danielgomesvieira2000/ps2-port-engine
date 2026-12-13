@@ -53,13 +53,19 @@ extern u8* scratchpad_base;
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define PS2RT_NOINLINE __declspec(noinline)
+#define PS2RT_COLD
+#define PS2RT_LIKELY(x) (x)
+#define PS2RT_UNLIKELY(x) (x)
 #else
 #define PS2RT_NOINLINE __attribute__((noinline))
+#define PS2RT_COLD __attribute__((cold))
+#define PS2RT_LIKELY(x) __builtin_expect(!!(x), 1)
+#define PS2RT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 /* Every address but main RAM's own: the kernel segments' and uncached
    mirrors, the scratchpad, an access running off the end. */
-PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size) {
+PS2RT_NOINLINE PS2RT_COLD inline u8* RamPointerElsewhere(u32 address, u32 size) {
     if (address - 0x80000000u < 0x40000000u) address &= 0x1FFFFFFFu;
     const u32 window = address >> 28;
     if (window == 7) {
@@ -75,7 +81,7 @@ PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size) {
    the rest as RamPointerElsewhere has them (a fifth of the EE's time in a
    race was spent here, every load and store through all of it). */
 inline u8* RamPointer(u32 address, u32 size) {
-    if (address <= (32u << 20) - size && ram_base) return ram_base + address;
+    if (PS2RT_LIKELY(address <= (32u << 20) - size && ram_base)) return ram_base + address;
     // The scratchpad (the game builds its packets there): one more.
     if (address - 0x70000000u <= 0x4000u - size && scratchpad_base) return scratchpad_base + (address - 0x70000000u);
     return RamPointerElsewhere(address, size);
@@ -84,31 +90,31 @@ inline u8* RamPointer(u32 address, u32 size) {
 template <typename T>
 inline bool RamLoad(u32 address, T* value) {
     const u8* p = RamPointer(address, sizeof(T));
-    if (!p) return false;
+    if (PS2RT_UNLIKELY(!p)) return false;
     std::memcpy(value, p, sizeof(T));
     return true;
 }
 
 template <typename T>
 inline bool RamStore(u32 address, T value) {
-    if (ram_watched) return false;
+    if (PS2RT_UNLIKELY(ram_watched)) return false;
     u8* p = RamPointer(address, sizeof(T));
-    if (!p) return false;
+    if (PS2RT_UNLIKELY(!p)) return false;
     std::memcpy(p, &value, sizeof(T));
     return true;
 }
 
 /* The port's own, for what is not main RAM. */
-u64 PortRead(u32 address, u32 size, bool is_signed);
-void PortWrite(u32 address, u64 value, u32 size);
+PS2RT_COLD u64 PortRead(u32 address, u32 size, bool is_signed);
+PS2RT_COLD void PortWrite(u32 address, u64 value, u32 size);
 
-inline u64 ReadS8(u32 a) { s8 v; return RamLoad(a, &v) ? u64(s64(v)) : PortRead(a, 1, true); }
-inline u64 ReadU8(u32 a) { u8 v; return RamLoad(a, &v) ? u64(v) : PortRead(a, 1, false); }
-inline u64 ReadS16(u32 a) { s16 v; return RamLoad(a, &v) ? u64(s64(v)) : PortRead(a, 2, true); }
-inline u64 ReadU16(u32 a) { u16 v; return RamLoad(a, &v) ? u64(v) : PortRead(a, 2, false); }
-inline u64 ReadS32(u32 a) { s32 v; return RamLoad(a, &v) ? u64(s64(v)) : PortRead(a, 4, true); }
-inline u64 ReadU32(u32 a) { u32 v; return RamLoad(a, &v) ? u64(v) : PortRead(a, 4, false); }
-inline u64 ReadU64(u32 a) { u64 v; return RamLoad(a, &v) ? v : PortRead(a, 8, false); }
+inline u64 ReadS8(u32 a) { s8 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? u64(s64(v)) : PortRead(a, 1, true); }
+inline u64 ReadU8(u32 a) { u8 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? u64(v) : PortRead(a, 1, false); }
+inline u64 ReadS16(u32 a) { s16 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? u64(s64(v)) : PortRead(a, 2, true); }
+inline u64 ReadU16(u32 a) { u16 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? u64(v) : PortRead(a, 2, false); }
+inline u64 ReadS32(u32 a) { s32 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? u64(s64(v)) : PortRead(a, 4, true); }
+inline u64 ReadU32(u32 a) { u32 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? u64(v) : PortRead(a, 4, false); }
+inline u64 ReadU64(u32 a) { u64 v; return PS2RT_LIKELY(RamLoad(a, &v)) ? v : PortRead(a, 8, false); }
 
 /*
  * Guest stack, for a derived function whose frame a callee can see - one that
@@ -141,10 +147,10 @@ u64 CallPointer(u32 address, u64 arg0 = 0, u64 arg1 = 0, u64 arg2 = 0, u64 arg3 
                 u64 farg4 = 0, u64 farg5 = 0, u64 farg6 = 0, u64 farg7 = 0);
 
 /* Writes, for the derived functions that have memory effects. */
-inline void Write8(u32 a, u32 v) { if (!RamStore(a, u8(v))) PortWrite(a, v, 1); }
-inline void Write16(u32 a, u32 v) { if (!RamStore(a, u16(v))) PortWrite(a, v, 2); }
-inline void Write32(u32 a, u32 v) { if (!RamStore(a, u32(v))) PortWrite(a, v, 4); }
-inline void Write64(u32 a, u64 v) { if (!RamStore(a, v)) PortWrite(a, v, 8); }
+inline void Write8(u32 a, u32 v) { if (PS2RT_UNLIKELY(!RamStore(a, u8(v)))) PortWrite(a, v, 1); }
+inline void Write16(u32 a, u32 v) { if (PS2RT_UNLIKELY(!RamStore(a, u16(v)))) PortWrite(a, v, 2); }
+inline void Write32(u32 a, u32 v) { if (PS2RT_UNLIKELY(!RamStore(a, u32(v)))) PortWrite(a, v, 4); }
+inline void Write64(u32 a, u64 v) { if (PS2RT_UNLIKELY(!RamStore(a, v))) PortWrite(a, v, 8); }
 
 /*
  * Single-precision arithmetic over raw bit patterns.

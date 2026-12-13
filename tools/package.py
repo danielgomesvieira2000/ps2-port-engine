@@ -48,11 +48,13 @@ ENGINE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ENGINE)
 
 # The libraries built into the port, and where their licence is in their source.
+# Optional entries (4th field True) are included when present (glslang is a
+# build-time shader compiler skipped in cross-builds that pass PS2_HOST_GLSLANG).
 LICENCES = [
-    ("SDL 3", "sdl3-src", ["LICENSE.txt"]),
-    ("volk", "volk-src", ["LICENSE.md"]),
-    ("glslang", "glslang-src", ["LICENSE.txt"]),
-    ("Vulkan-Headers", "vulkan_headers-src", ["LICENSE.md", "LICENSE.txt"]),
+    ("SDL 3", "sdl3-src", ["LICENSE.txt"], False),
+    ("volk", "volk-src", ["LICENSE.md"], False),
+    ("glslang", "glslang-src", ["LICENSE.txt"], True),
+    ("Vulkan-Headers", "vulkan_headers-src", ["LICENSE.md", "LICENSE.txt"], False),
 ]
 # Single headers built in for texture packs and custom songs
 # (engine/host/CMakeLists.txt): the licence in each, from where it starts to
@@ -86,14 +88,75 @@ def header_licence(headers, name, start):
     return "\n".join(line[3:] if line.startswith(" * ") else line.lstrip(" *") for line in lines).strip()
 
 
+def pe_imports(path):
+    """A Windows PE/PE32+ program's imported DLLs (standard and delay-load), read directly."""
+    import struct
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        fail("%s is not a Windows PE executable" % path)
+    pe_off, = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+        fail("%s has no PE header" % path)
+    _machine, num_sections = struct.unpack_from("<HH", data, pe_off + 4)
+    opt_size, = struct.unpack_from("<H", data, pe_off + 20)
+    opt_off = pe_off + 24
+    magic, = struct.unpack_from("<H", data, opt_off)
+    if magic == 0x20B:          # PE32+
+        dd_count_off, dd_off = opt_off + 108, opt_off + 112
+    elif magic == 0x10B:        # PE32
+        dd_count_off, dd_off = opt_off + 92, opt_off + 96
+    else:
+        fail("%s has an unknown PE optional header magic (0x%x)" % (path, magic))
+    num_dd, = struct.unpack_from("<I", data, dd_count_off)
+    sec_off = opt_off + opt_size
+    sections = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
+        sections.append((va, max(vsize, rsize), rptr))
+
+    def rva_to_off(rva):
+        for va, span, rptr in sections:
+            if va <= rva < va + span:
+                return rptr + (rva - va)
+        fail("%s: RVA 0x%x outside PE sections" % (path, rva))
+
+    def read_cstr(rva):
+        off = rva_to_off(rva)
+        end = data.index(b"\0", off)
+        return data[off:end].decode("ascii", errors="replace").lower()
+
+    dlls = set()
+    # DataDirectory[1]: Import Table (20-byte IMAGE_IMPORT_DESCRIPTORs)
+    if num_dd > 1:
+        imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+        if imp_rva and imp_size:
+            pos = rva_to_off(imp_rva)
+            while pos + 20 <= len(data):
+                orig_thunk, _ts, _fwd, name_rva, first_thunk = struct.unpack_from("<IIIII", data, pos)
+                if orig_thunk == 0 and name_rva == 0 and first_thunk == 0:
+                    break
+                if name_rva:
+                    dlls.add(read_cstr(name_rva))
+                pos += 20
+    # DataDirectory[13]: Delay Import Descriptor (32-byte IMAGE_DELAYLOAD_DESCRIPTORs)
+    if num_dd > 13:
+        delay_rva, delay_size = struct.unpack_from("<II", data, dd_off + 13 * 8)
+        if delay_rva and delay_size:
+            pos = rva_to_off(delay_rva)
+            while pos + 32 <= len(data):
+                _attrs, name_rva = struct.unpack_from("<II", data, pos)
+                if name_rva == 0:
+                    break
+                dlls.add(read_cstr(name_rva))
+                pos += 32
+    return sorted(dlls)
+
+
 def imports(build, exe):
-    """The DLLs the executable imports (dumpbin, with the compiler's environment)."""
-    from ps2decomp import cppcheck
-    script = os.path.join(build, "release_dumpbin.bat")
-    with open(script, "w") as f:
-        f.write('@echo off\ncall "%s" >nul\ndumpbin /nologo /dependents "%s"\n' % (cppcheck.find_vcvars(), exe))
-    out = subprocess.run(["cmd", "/c", script], capture_output=True, text=True).stdout
-    return sorted(set(m.lower() for m in re.findall(r"^\s+(\S+\.dll)\s*$", out, re.M)))
+    """The DLLs the executable imports (PE import table, works on Windows and Linux)."""
+    return pe_imports(exe)
 
 
 def check_executable(build, exe, roots):
@@ -102,12 +165,15 @@ def check_executable(build, exe, roots):
     if runtime:
         fail("%s needs the Visual C++ runtime installed (%s): it must be linked in"
              % (os.path.basename(exe), ", ".join(runtime)))
-    data = open(exe, "rb").read()
+    with open(exe, "rb") as handle:
+        data = handle.read()
     for folder in roots:
         for form in (folder, folder.replace("\\", "/")):
             if form.encode() in data or form.lower().encode() in data:
                 fail("%s names a folder of this machine: %s" % (os.path.basename(exe), form))
     if re.search(rb"[A-Za-z]:\\Users\\[^\\\x00]{1,64}\\", data):
+        fail("%s names a user's folder" % os.path.basename(exe))
+    if re.search(rb"/(?:home|Users)/[^/\x00]{1,64}/", data):
         fail("%s names a user's folder" % os.path.basename(exe))
     return dlls
 
@@ -175,10 +241,12 @@ def check_linux(exe, roots):
 def notices(title, deps, headers):
     heading = "Third-party software in the %s PC port" % title
     lines = [heading, "=" * len(heading), ""]
-    for name, folder, files in LICENCES:
+    for name, folder, files, optional in LICENCES:
         path = next((os.path.join(deps, folder, f) for f in files if os.path.exists(os.path.join(deps, folder, f))),
                     None)
         if not path:
+            if optional:
+                continue
             fail("no licence for %s in %s" % (name, os.path.join(deps, folder)))
         with open(path, encoding="utf-8", errors="replace") as f:
             lines += ["-" * 72, name, "-" * 72, f.read().strip(), ""]
@@ -209,17 +277,30 @@ def main():
     build = os.path.join(game, "build")
     cmake = os.path.join(build, "port", "cmake")
     if args.platform == "linux":
+        if not os.path.isdir(os.path.join(cmake, "_deps")) and os.path.isdir(os.path.join(build, "win-cross", "cmake", "_deps")):
+            cmake = os.path.join(build, "win-cross", "cmake")
         return package_linux(game, target, title, version, release, build, cmake, root)
-    exe = os.path.join(cmake, target + ".exe")
-    # The build for processors without AVX2 (port.py build --sse4), which the
-    # main one starts on one (engine/host/src/cpu_check.cpp).
-    exe_sse4 = os.path.join(cmake, target + "-sse4.exe")
+    # Windows binaries: native Windows build (build/port/cmake) or Linux cross-build (build/windows).
+    native_exe = os.path.join(cmake, target + ".exe")
+    cross_exe = os.path.join(build, "windows", target + ".exe")
+    if os.path.exists(cross_exe) and (not os.path.exists(native_exe) or os.path.getmtime(cross_exe) >= os.path.getmtime(native_exe)):
+        exe = cross_exe
+        exe_sse4 = os.path.join(build, "windows", target + "-sse4.exe")
+        if os.path.isdir(os.path.join(build, "win-cross", "cmake", "_deps")):
+            cmake = os.path.join(build, "win-cross", "cmake")
+        hint_cmd = "python engine/tools/win_cross.py --game %s build --sse4" % args.game
+    else:
+        exe = native_exe
+        # The build for processors without AVX2 (port.py build --sse4), which the
+        # main one starts on one (engine/host/src/cpu_check.cpp).
+        exe_sse4 = os.path.join(cmake, target + "-sse4.exe")
+        hint_cmd = "python engine/tools/port.py --game %s build --sse4" % args.game
     if not os.path.exists(exe):
-        fail("no build at %s: build first" % exe)
+        fail("no build at %s (or %s): build first" % (native_exe, cross_exe))
     if not os.path.exists(exe_sse4):
-        fail("no build at %s: build it (python engine/tools/port.py --game %s build --sse4)" % (exe_sse4, args.game))
+        fail("no build at %s: build it (%s)" % (exe_sse4, hint_cmd))
     if os.path.getmtime(exe_sse4) < os.path.getmtime(exe) - 3600:
-        fail("%s is older than %s.exe: build it again (port.py build --sse4)" % (exe_sse4, target))
+        fail("%s is older than %s.exe: build it again (%s)" % (exe_sse4, target, hint_cmd))
     if os.path.exists(os.path.join(build, "port", "icon.ico")):
         fail("build/port/icon.ico is the disc-made logo (the publisher's artwork): delete it, build again")
     roots = {os.path.expanduser("~"), root}

@@ -76,7 +76,7 @@ inline u64 Read64(u32 address) { return generated::ReadU64(address); }
    context's budget to get control at that context's next loop head - to deliver
    an interrupt, say - and throws Abort itself when the run must stop. */
 extern void (*loop_head_hook)(Context& c, u32 address);
-void BudgetSpent(Context& c, u32 address);
+PS2RT_COLD void BudgetSpent(Context& c, u32 address);
 
 /* At every loop head, so a loop that never ends cannot hang the host - and
    where another thread gets control of it (`attention`). Not by zeroing the
@@ -86,10 +86,10 @@ void BudgetSpent(Context& c, u32 address);
    menus' frames waited 20-80 ms for a blank the timer had long delivered.
    The flag is only read here, never written, so it is never lost. */
 inline void Tick(Context& c, u32 address) {
-    if (--c.budget < 0 || *static_cast<volatile u32*>(&c.attention)) BudgetSpent(c, address);
+    if (PS2RT_UNLIKELY(--c.budget < 0 || *static_cast<volatile u32*>(&c.attention))) BudgetSpent(c, address);
 }
 
-inline void Trap(u32 address) { throw Abort{address, 1}; }
+PS2RT_COLD inline void Trap(u32 address) { throw Abort{address, 1}; }
 
 /* 32x32 multiply into HI/LO, as mult/multu/madd do; the caller copies LO to rd. */
 void Multiply(u64& hi, u64& lo, u64 a, u64 b, bool is_signed, bool accumulate);

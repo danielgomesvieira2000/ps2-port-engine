@@ -346,7 +346,11 @@ bool D3D11Display::PresentImage(std::uint64_t image, int layout, std::uint32_t w
     if (!width || !height || !image) return !closed_;
     // The GS renderer's target: an image of the Vulkan layer's, on this device.
     std::uint32_t texture_width = 0, texture_height = 0;
+#ifdef PS2GPU_D3D11
     ID3D11ShaderResourceView* view = vk11::ImageSrv(image, &texture_width, &texture_height);
+#else
+    ID3D11ShaderResourceView* view = nullptr;
+#endif
     if (!view) return !closed_;
     std::lock_guard<std::mutex> hold(present_lock_);
     std::lock_guard<std::mutex> context(gpu_.context_lock);
@@ -658,7 +662,12 @@ bool D3D11Display::Smooth(ID3D11ShaderResourceView** picture, std::uint32_t* wid
 
 int D3D11Display::CopyPaced(std::uint64_t image, std::uint32_t width, std::uint32_t height) {
     std::uint32_t texture_width = 0, texture_height = 0;
+#ifdef PS2GPU_D3D11
     ID3D11ShaderResourceView* view = vk11::ImageSrv(image, &texture_width, &texture_height);
+#else
+    (void)image;
+    ID3D11ShaderResourceView* view = nullptr;
+#endif
     if (!view) return -1;
     int slot = -1;
     {

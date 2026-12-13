@@ -585,23 +585,9 @@ void Note(const std::string& key, const std::string& text) {
     }
 }
 
-void Dispatch(lifted::Context& c, u32 address) {
-    CachedCall& line = g_call_cache[(address >> 2) & (kCallCache - 1)];
-    if (line.address == address && line.function && !g_watching) {
-        if (g_count_calls) ++*line.count;
-        if (g_trace) std::fprintf(stderr, "[call] %s\n", Describe(address).c_str());
-        Frame frame(address);
-        try {
-            line.function(c);
-        } catch (...) {
-            if (RunStats().stopped_in.empty()) {
-                RunStats().stopped_in = CurrentCalls();
-                RunStats().interrupted_in = InterruptedCalls();
-            }
-            throw;
-        }
-        return;
-    }
+namespace {
+
+PS2RT_NOINLINE PS2RT_COLD void DispatchSlow(lifted::Context& c, u32 address, CachedCall& line) {
     const FunctionEntry* entry = Find(address);
     const bool cacheable = entry && entry->function;     // the program's own, or an override
     if (!entry || !entry->function) {
@@ -646,6 +632,28 @@ void Dispatch(lifted::Context& c, u32 address) {
         std::fprintf(stderr, "[watch] %s returned v0=%016llX f0=%08X s0=%08X s1=%08X sp=%08X\n",
                      Describe(address).c_str(), (unsigned long long)c.r[2], c.f[0],
                      unsigned(c.r[16]), unsigned(c.r[17]), unsigned(c.r[29]));
+}
+
+}  // namespace
+
+void Dispatch(lifted::Context& c, u32 address) {
+    CachedCall& line = g_call_cache[(address >> 2) & (kCallCache - 1)];
+    if (PS2RT_LIKELY(line.address == address && line.function && !g_watching)) {
+        if (PS2RT_UNLIKELY(g_count_calls)) ++*line.count;
+        if (PS2RT_UNLIKELY(g_trace)) std::fprintf(stderr, "[call] %s\n", Describe(address).c_str());
+        Frame frame(address);
+        try {
+            line.function(c);
+        } catch (...) {
+            if (RunStats().stopped_in.empty()) {
+                RunStats().stopped_in = CurrentCalls();
+                RunStats().interrupted_in = InterruptedCalls();
+            }
+            throw;
+        }
+        return;
+    }
+    DispatchSlow(c, address, line);
 }
 
 namespace {
