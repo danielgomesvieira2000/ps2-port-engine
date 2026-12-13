@@ -21,6 +21,7 @@ as an Intel GPU's are, so a count, not a pass, against NVIDIA's recordings).
 import argparse
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -111,10 +112,45 @@ def port_target(game) -> str:
     return os.path.basename(os.path.normpath(game.directory))
 
 
-def build(game, jobs: int, sse4: bool = False):
+LICENCE_EXPORT_FILES = (
+    "_deps/sdl3-src/LICENSE.txt",
+    "_deps/volk-src/LICENSE.md",
+    "_deps/glslang-src/LICENSE.txt",
+    "_deps/vulkan_headers-src/LICENSE.md",
+    "_deps/vulkan_headers-src/LICENSE.txt",
+    "_deps/libchdr-src/LICENSE.txt",
+    "_deps/libchdr-src/deps/lzma-25.01/LICENSE",
+    "_deps/libchdr-src/src/libchdr_chd.c",
+    "_deps/libchdr-src/deps/miniz-3.1.1/miniz.c",
+    "_deps/libchdr-src/include/dr_libs/dr_flac.h",
+    "ps2host/third_party/xxhash.h",
+    "ps2host/third_party/bcdec.h",
+    "ps2host/third_party/stb_image.h",
+    "ps2host/third_party/minimp3.h",
+)
+
+
+def _find_clang() -> tuple[str, str]:
+    for c, cxx in (("clang-19", "clang++-19"), ("clang", "clang++")):
+        if shutil.which(c) and shutil.which(cxx):
+            return c, cxx
+    raise SystemExit("linux: clang / clang++ not found on PATH")
+
+
+def _export_licences_script(build_dir: str, dest_dir: str) -> str:
+    files = " ".join(shlex.quote(f) for f in LICENCE_EXPORT_FILES)
+    return (
+        f"mkdir -p {shlex.quote(dest_dir)} && "
+        f"(cd {shlex.quote(build_dir)} && for f in {files}; do "
+        f"[ -f \"$f\" ] && cp --parents \"$f\" {shlex.quote(dest_dir)}/; done; true)"
+    )
+
+
+def build(game, jobs: int, sse4: bool = False, native: bool = False):
     """`sse4`: the build for processors without AVX2 (PS2HOST_AVX2=OFF),
     <target>-sse4 beside the main one - which starts it on such a processor
-    (host/src/cpu_check.cpp)."""
+    (host/src/cpu_check.cpp). `native`: build directly on the Linux host
+    instead of inside the Ubuntu 22.04 Docker container."""
     generated = port.generate(game)
     root = root_of(game)
     target = port_target(game)
@@ -126,6 +162,30 @@ def build(game, jobs: int, sse4: bool = False):
     # file's 2 GB and more - fewer at once than the compiler's jobs.
     wanted = os.environ.get("PS2_LTO", "").lower()
     lto = wanted == "on" or (wanted != "off" and bool(port._game_json(game).get("lto")))
+    if native:
+        if not sys.platform.startswith("linux"):
+            raise SystemExit("linux: --native requires a Linux host")
+        c_comp, cxx_comp = _find_clang()
+        cmake_dir = os.path.join(out, "cmake-sse4" if sse4 else "cmake")
+        configure = [
+            "cmake", "-S", game.path("port"), "-B", cmake_dir, "-G", "Ninja",
+            f"-DCMAKE_C_COMPILER={c_comp}",
+            f"-DCMAKE_CXX_COMPILER={cxx_comp}",
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DPS2_GENERATED_DIR={os.path.abspath(generated)}",
+            f"-DPS2HOST_LTO={'ON' if lto else 'OFF'}",
+            f"-DPS2HOST_LTO_JOBS={max(1, jobs // 2)}",
+            f"-DPS2HOST_AVX2={'OFF' if sse4 else 'ON'}",
+            "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc",
+        ]
+        if os.environ.get("PS2_HOST_GLSLANG"):
+            configure.append(f"-DPS2_HOST_GLSLANG={os.environ['PS2_HOST_GLSLANG']}")
+        run(configure)
+        run(["cmake", "--build", cmake_dir, "-j", str(jobs)])
+        shutil.copy2(os.path.join(cmake_dir, target), os.path.join(out, folder))
+        print("built %s%s (native)" % (os.path.join(out, folder), " (ThinLTO)" if lto else ""))
+        return
+    cmake_export = inside(root, os.path.join(out, "cmake"))
     script = " && ".join([
         "cmake -S %s -B /build/%s -G Ninja -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 "
         "-DCMAKE_BUILD_TYPE=Release -DPS2_GENERATED_DIR=%s -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d "
@@ -134,14 +194,37 @@ def build(game, jobs: int, sse4: bool = False):
            max(1, jobs // 2), "OFF" if sse4 else "ON"),
         "cmake --build /build/%s -j %d" % (folder, jobs),
         "cp /build/%s/%s %s/%s" % (folder, target, inside(root, out), folder),
+        _export_licences_script("/build/%s" % folder, cmake_export),
     ])
     container(game, script)
     print("built %s%s" % (os.path.join(out, folder), " (ThinLTO)" if lto else ""))
 
 
-def test(game, runs: str, gpu: bool, renderer: str = ""):
+def test(game, runs: str, gpu: bool, renderer: str = "", native: bool = False):
     root = root_of(game)
     target = port_target(game)
+    if native:
+        if not sys.platform.startswith("linux"):
+            raise SystemExit("linux: --native requires a Linux host")
+        cmake_dir = game.path(os.path.join(game.build, "linux", "cmake"))
+        run([os.path.join(cmake_dir, "ps2host", "ps2host_tests")])
+        gpu_tests = os.path.join(cmake_dir, "ps2gpu", "ps2gpu_tests")
+        if shutil.which("xvfb-run"):
+            run(["xvfb-run", "-a", gpu_tests])
+        else:
+            run([gpu_tests])
+        env = dict(os.environ)
+        if renderer:
+            env["PS2HOST_RENDERER"] = renderer
+        for r in [r for r in runs.split(",") if r]:
+            cmd = [sys.executable, os.path.join(HERE, "regress.py"), "--game", game.directory, r,
+                   "--exe", os.path.join(cmake_dir, target)]
+            if gpu:
+                cmd.append("--gpu")
+            if shutil.which("xvfb-run"):
+                cmd = ["xvfb-run", "-a"] + cmd
+            run(cmd, env=env)
+        return
     steps = ["/build/%s/ps2host/ps2host_tests | tail -1" % target,
              "/build/%s/ps2gpu/ps2gpu_tests | tail -1" % target]
     # A run with --window gets an X server of its own (Xvfb); PS2HOST_RENDERER
@@ -161,16 +244,22 @@ def main(argv=None) -> int:
     parser.add_argument("--runs", default="", help="test: regress.py runs, by commas")
     parser.add_argument("--gpu", action="store_true", help="test: the runs with the GPU renderer (lavapipe)")
     parser.add_argument("--renderer", default="", help="test: PS2HOST_RENDERER for the runs (sdl, vulkan)")
-    parser.add_argument("--jobs", type=int, default=6, help="build: compile jobs (the container's memory: ~1 GB each)")
+    parser.add_argument("--jobs", type=int, default=0, help="build: compile jobs (default: 6 in Docker, auto for --native)")
     parser.add_argument("--sse4", action="store_true",
                         help="build: the build for processors without AVX2 (<target>-sse4 beside the main one)")
+    parser.add_argument("--native", action="store_true",
+                        help="build/test directly on the Linux host instead of in Docker")
     args = parser.parse_args(argv)
     game = game_config.from_args(args)
-    image()
+    if args.native and args.action == "shell":
+        raise SystemExit("linux: shell is only for Docker mode")
+    if not args.native:
+        image()
+    jobs = args.jobs or (port._build_jobs() if args.native else 6)
     if args.action == "build":
-        build(game, args.jobs, args.sse4)
+        build(game, jobs, args.sse4, native=args.native)
     elif args.action == "test":
-        test(game, args.runs, args.gpu, args.renderer)
+        test(game, args.runs, args.gpu, args.renderer, native=args.native)
     else:
         container(game, "", interactive=True)
     return 0

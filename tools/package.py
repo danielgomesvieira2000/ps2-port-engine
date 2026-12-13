@@ -2,15 +2,17 @@
 what it is built with, in one archive - checked to carry nothing of the
 game's but its translated program, and nothing of the machine it was built on.
 
-    python engine/tools/package.py --game games/<name>                    # Windows: a zip
-    python engine/tools/package.py --game games/<name> --platform linux   # Linux: a .tar.gz
+    python engine/tools/package.py --game games/<name>                                     # Windows: a zip
+    python engine/tools/package.py --game games/<name> --platform linux                    # Linux: a .tar.gz
+    python engine/tools/package.py --game games/<name> --platform linux --format appimage  # Linux: an .AppImage
+    python engine/tools/package.py --game games/<name> --platform linux --format all       # Linux: .tar.gz + .AppImage
 
 Linux: build first with engine/tools/linux.py (<game>/build/linux/<name>);
-the archive is <release name>-<version>-linux-x64.tar.gz, the program
-executable in it. Refused when it needs the C++ runtime installed
+the release is <release name>-<version>-linux-x64.tar.gz and/or
+<release name>-<version>-linux-x64.AppImage, with both AVX2 and SSE4.1
+executables inside. Refused when a binary needs the C++ runtime installed
 (libstdc++, libgcc_s: linux.py links them in) or names a folder of the
-machine; the notices are the Windows build's (the same libraries'
-sources), so build that too.
+machine.
 
 Build first (engine/tools/port.py --game games/<name> pgo for the
 profile-guided build - or build - then --sse4 build). Written to
@@ -30,6 +32,9 @@ What is the game's own comes from its game.json:
                "extras": {path in the zip: file in the game's directory}
                - more text files for the player (a texture pack folder's
                README, say), written with Windows line ends,
+               "icon": optional relative path to a clean-room PNG icon for
+               Linux AppImage builds (defaults to port/icon.png or
+               assets/icon.png),
                "github": "owner/repository" - where the game's update
                check (engine/host/src/updater.cpp) finds its releases,
                and its crash reports' GitHub issues}.
@@ -37,15 +42,34 @@ The player README is the game's port/release/README.txt.
 """
 
 import argparse
+import hashlib
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.request
 import zipfile
 
 ENGINE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, ENGINE)
+
+APPIMAGETOOL_VERSION = "1.9.1"
+APPIMAGETOOL_ASSETS = {
+    "x86_64": (
+        f"https://github.com/AppImage/appimagetool/releases/download/{APPIMAGETOOL_VERSION}/"
+        "appimagetool-x86_64.AppImage",
+        "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
+    ),
+    "aarch64": (
+        f"https://github.com/AppImage/appimagetool/releases/download/{APPIMAGETOOL_VERSION}/"
+        "appimagetool-aarch64.AppImage",
+        "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158",
+    ),
+}
 
 # The libraries built into the port, and where their licence is in their source.
 # Optional entries (4th field True) are included when present (glslang is a
@@ -276,10 +300,178 @@ def notices(title, deps, headers):
     return "\r\n".join(lines)
 
 
+def find_linux_cmake(build):
+    """Locate a CMake build directory carrying _deps and ps2host/third_party for notices."""
+    candidates = (
+        os.path.join(build, "linux", "cmake"),
+        os.path.join(build, "port", "cmake"),
+        os.path.join(build, "win-cross", "cmake"),
+    )
+    for path in candidates:
+        if os.path.isdir(os.path.join(path, "_deps")) and os.path.isdir(os.path.join(path, "ps2host", "third_party")):
+            return path
+    for path in candidates:
+        if os.path.isdir(os.path.join(path, "_deps")):
+            return path
+    return os.path.join(build, "port", "cmake")
+
+
+def find_appimagetool(explicit=None):
+    for candidate in (
+        explicit,
+        os.environ.get("PS2_APPIMAGETOOL"),
+        shutil.which("appimagetool"),
+        shutil.which("appimagetool-x86_64.AppImage"),
+        os.path.expanduser("~/.local/bin/appimagetool"),
+    ):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return None
+
+
+def ensure_appimagetool(explicit=None):
+    found = find_appimagetool(explicit)
+    if found:
+        return found
+    if explicit:
+        fail("appimagetool not found or not executable at %s" % explicit)
+    if not sys.platform.startswith("linux"):
+        fail("AppImage packaging requires Linux (or pass --appimagetool)")
+    arch = platform.machine().lower()
+    if arch in ("amd64", "x86_64"):
+        arch = "x86_64"
+    elif arch in ("arm64", "aarch64"):
+        arch = "aarch64"
+    if arch not in APPIMAGETOOL_ASSETS:
+        fail("appimagetool not found and no prebuilt release known for %s" % arch)
+    url, expected_sha = APPIMAGETOOL_ASSETS[arch]
+    dest_dir = os.path.expanduser("~/.local/bin")
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, "appimagetool")
+    print("package: downloading appimagetool %s (%s)..." % (APPIMAGETOOL_VERSION, arch), flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        downloaded = os.path.join(tmp, "appimagetool")
+        urllib.request.urlretrieve(url, downloaded)
+        actual = hashlib.sha256(open(downloaded, "rb").read()).hexdigest()
+        if actual != expected_sha:
+            fail("appimagetool checksum mismatch (got %s, expected %s)" % (actual, expected_sha))
+        shutil.copyfile(downloaded, dest + ".new")
+        os.chmod(dest + ".new", 0o755)
+        os.replace(dest + ".new", dest)
+    print("package: installed appimagetool to %s" % dest, flush=True)
+    return dest
+
+
+def write_linux_icon(game, root, release, dest_png):
+    """Write a clean-room PNG icon for the AppImage to `dest_png`."""
+    candidates = []
+    if release.get("icon"):
+        candidates.append(os.path.join(game, release["icon"]))
+    candidates.extend([
+        os.path.join(game, "port", "icon.png"),
+        os.path.join(root, "assets", "icon.png"),
+        os.path.join(game, "port", "icon.ico"),
+    ])
+    for source in candidates:
+        if not os.path.isfile(source):
+            continue
+        if source.lower().endswith(".png"):
+            shutil.copyfile(source, dest_png)
+            return source
+        if source.lower().endswith(".ico"):
+            try:
+                from PIL import Image
+            except ImportError:
+                continue
+            with Image.open(source) as img:
+                img.convert("RGBA").save(dest_png, format="PNG")
+            return source
+    fail("no clean-room PNG icon found (expected port/icon.png or assets/icon.png)")
+
+
+def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png, extras=None):
+    """Populate a standard AppDir ready for appimagetool."""
+    bin_dir = os.path.join(appdir, "usr", "bin")
+    doc_dir = os.path.join(appdir, "usr", "share", "doc", target)
+    apps_dir = os.path.join(appdir, "usr", "share", "applications")
+    icons_dir = os.path.join(appdir, "usr", "share", "icons", "hicolor", "256x256", "apps")
+    for folder in (bin_dir, doc_dir, apps_dir, icons_dir):
+        os.makedirs(folder, exist_ok=True)
+
+    for src, name in ((exe, target), (exe_sse4, target + "-sse4")):
+        dst = os.path.join(bin_dir, name)
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o755)
+
+    with open(os.path.join(doc_dir, "README.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(readme)
+    with open(os.path.join(doc_dir, "THIRD-PARTY-NOTICES.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(notices_text.replace("\r\n", "\n"))
+    for inside, text in (extras or {}).items():
+        extra_path = os.path.join(doc_dir, inside)
+        os.makedirs(os.path.dirname(extra_path), exist_ok=True)
+        with open(extra_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    desktop = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={title}\n"
+        f"Comment={title} native PC port\n"
+        f"Exec={target}\n"
+        f"Icon={target}\n"
+        "Categories=Game;\n"
+        "Terminal=false\n"
+    )
+    for path in (os.path.join(appdir, f"{target}.desktop"), os.path.join(apps_dir, f"{target}.desktop")):
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(desktop)
+
+    root_icon = os.path.join(appdir, f"{target}.png")
+    shutil.copyfile(icon_png, root_icon)
+    shutil.copyfile(icon_png, os.path.join(icons_dir, f"{target}.png"))
+    dir_icon = os.path.join(appdir, ".DirIcon")
+    if os.path.lexists(dir_icon):
+        os.unlink(dir_icon)
+    os.symlink(f"{target}.png", dir_icon)
+
+    apprun = os.path.join(appdir, "AppRun")
+    with open(apprun, "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "#!/bin/sh\n"
+            'HERE="$(dirname "$(readlink -f "$0")")"\n'
+            f'exec "$HERE/usr/bin/{target}" "$@"\n'
+        )
+    os.chmod(apprun, 0o755)
+
+
+def build_appimage(out, game, root, release, target, title, exe, exe_sse4, readme, notices_text,
+                   extras=None, appimagetool=None):
+    tool = ensure_appimagetool(appimagetool)
+    with tempfile.TemporaryDirectory(prefix=f"{target}-appdir-") as tmp:
+        icon_png = os.path.join(tmp, f"{target}.png")
+        write_linux_icon(game, root, release, icon_png)
+        appdir = os.path.join(tmp, f"{target}.AppDir")
+        stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png, extras=extras)
+        env = dict(os.environ)
+        env.setdefault("ARCH", "x86_64")
+        env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
+        cmd = [tool, "--no-appstream", appdir, out]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stdout + "\n" + result.stderr).strip()
+            fail("appimagetool failed (%d):\n%s" % (result.returncode, detail[-2000:]))
+    os.chmod(out, 0o755)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", required=True, help="the game's directory (with game.json)")
     parser.add_argument("--platform", default="windows", choices=("windows", "linux"))
+    parser.add_argument("--format", default="auto", choices=("auto", "zip", "tar.gz", "appimage", "all"),
+                        help="output format (default: zip on windows, tar.gz on linux; linux supports tar.gz, appimage, all)")
+    parser.add_argument("--appimagetool", default=None,
+                        help="path to appimagetool executable (default: PS2_APPIMAGETOOL, PATH, or auto-downloaded)")
     args = parser.parse_args()
     game = os.path.abspath(args.game)
     root = os.path.normpath(os.path.join(ENGINE, ".."))
@@ -292,9 +484,15 @@ def main():
     build = os.path.join(game, "build")
     cmake = os.path.join(build, "port", "cmake")
     if args.platform == "linux":
-        if not os.path.isdir(os.path.join(cmake, "_deps")) and os.path.isdir(os.path.join(build, "win-cross", "cmake", "_deps")):
-            cmake = os.path.join(build, "win-cross", "cmake")
-        return package_linux(game, target, title, version, release, build, cmake, root)
+        fmt = "tar.gz" if args.format == "auto" else args.format
+        if fmt not in ("tar.gz", "appimage", "all"):
+            fail("--format %s is not supported for --platform linux (use tar.gz, appimage, or all)" % fmt)
+        cmake = find_linux_cmake(build)
+        package_linux(game, target, title, version, release, build, cmake, root,
+                      fmt=fmt, appimagetool=args.appimagetool)
+        return
+    if args.format not in ("auto", "zip", "all"):
+        fail("--format %s is not supported for --platform windows (use zip)" % args.format)
     # Windows binaries: native Windows build (build/port/cmake) or Linux cross-build (build/windows).
     native_exe = os.path.join(cmake, target + ".exe")
     cross_exe = os.path.join(build, "windows", target + ".exe")
@@ -340,7 +538,7 @@ def main():
     print("package: %s (%.1f MB; imports %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(dlls)))
 
 
-def package_linux(game, target, title, version, release, build, cmake, root):
+def package_linux(game, target, title, version, release, build, cmake, root, fmt="tar.gz", appimagetool=None):
     import tarfile
     import io
     import time
@@ -363,29 +561,45 @@ def package_linux(game, target, title, version, release, build, cmake, root):
     text = notices(title, os.path.join(cmake, "_deps"), os.path.join(cmake, "ps2host", "third_party"))
     with open(os.path.join(game, "port", "release", "README.txt"), encoding="utf-8") as f:
         readme = f.read().replace("{version}", version)
+    extras_text = {}
+    for inside, source in (release.get("extras") or {}).items():
+        with open(os.path.join(game, source), encoding="utf-8") as f:
+            extras_text[inside] = f.read()
     name = "%s-%s" % (release.get("name") or re.sub(r"[^A-Za-z0-9]", "", title) + "-PC", version)
     out_dir = os.path.join(build, "release")
     os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, "%s-linux-x64.tar.gz" % name)
-    now = time.time()
+    outputs = []
 
-    def add_bytes(tar, path, data, mode=0o644):
-        info = tarfile.TarInfo(path)
-        info.size = len(data)
-        info.mode = mode
-        info.mtime = now
-        tar.addfile(info, io.BytesIO(data))
+    if fmt in ("tar.gz", "all"):
+        out = os.path.join(out_dir, "%s-linux-x64.tar.gz" % name)
+        now = time.time()
 
-    with tarfile.open(out, "w:gz", compresslevel=9) as tar:
-        for path, inside in ((exe, target), (exe_sse4, target + "-sse4")):
-            with open(path, "rb") as f:
-                add_bytes(tar, "%s/%s" % (name, inside), f.read(), 0o755)
-        add_bytes(tar, "%s/README.txt" % name, readme.encode("utf-8"))
-        add_bytes(tar, "%s/THIRD-PARTY-NOTICES.txt" % name, text.replace("\r\n", "\n").encode("utf-8"))
-        for inside, source in (release.get("extras") or {}).items():
-            with open(os.path.join(game, source), encoding="utf-8") as f:
-                add_bytes(tar, "%s/%s" % (name, inside), f.read().encode("utf-8"))
-    print("package: %s (%.1f MB; needs %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(needed)))
+        def add_bytes(tar, path, data, mode=0o644):
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            info.mode = mode
+            info.mtime = now
+            tar.addfile(info, io.BytesIO(data))
+
+        with tarfile.open(out, "w:gz", compresslevel=9) as tar:
+            for path, inside in ((exe, target), (exe_sse4, target + "-sse4")):
+                with open(path, "rb") as f:
+                    add_bytes(tar, "%s/%s" % (name, inside), f.read(), 0o755)
+            add_bytes(tar, "%s/README.txt" % name, readme.encode("utf-8"))
+            add_bytes(tar, "%s/THIRD-PARTY-NOTICES.txt" % name, text.replace("\r\n", "\n").encode("utf-8"))
+            for inside, content in extras_text.items():
+                add_bytes(tar, "%s/%s" % (name, inside), content.encode("utf-8"))
+        print("package: %s (%.1f MB; needs %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(needed)))
+        outputs.append(out)
+
+    if fmt in ("appimage", "all"):
+        out = os.path.join(out_dir, "%s-linux-x64.AppImage" % name)
+        build_appimage(out, game, root, release, target, title, exe, exe_sse4, readme, text,
+                       extras=extras_text, appimagetool=appimagetool)
+        print("package: %s (%.1f MB; needs %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(needed)))
+        outputs.append(out)
+
+    return outputs
 
 
 if __name__ == "__main__":

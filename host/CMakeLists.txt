@@ -3,6 +3,9 @@
 # hooks. A game port adds its translated functions with ps2_add_port().
 
 cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(ps2host LANGUAGES C CXX)
+endif()
 
 set(PS2_ENGINE_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
 

@@ -144,6 +144,7 @@ def find_host_glslang(game) -> str:
         shutil.which("glslang"),
         shutil.which("glslangValidator"),
         game.path(os.path.join(game.build, "port", "cmake", "_deps", "glslang-build", "StandAlone", "glslang")),
+        game.path(os.path.join(game.build, "linux", "cmake", "_deps", "glslang-build", "StandAlone", "glslang")),
     ]
     for path in candidates:
         if path and os.path.isfile(path) and os.access(path, os.X_OK):

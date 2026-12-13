@@ -15,6 +15,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev libxinerama-dev \
         libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev \
         libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
-        libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb binutils \
+        libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb binutils file desktop-file-utils \
+    && wget -qO /usr/local/bin/appimagetool \
+        https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+    && echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  /usr/local/bin/appimagetool" | sha256sum -c - \
+    && chmod +x /usr/local/bin/appimagetool \
     && pip3 install --no-cache-dir pillow \
     && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh

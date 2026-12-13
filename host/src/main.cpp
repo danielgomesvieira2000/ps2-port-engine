@@ -171,10 +171,14 @@ std::string PickDisc() {
 
 /* Where a player's files go: beside the program, as on Windows (a folder
    unpacked from the release), else - where it may not write (installed for
-   every user) - $XDG_DATA_HOME/<target>, ~/.local/share/<target>. */
+   every user, or inside an AppImage whose mount or extracted directory is
+   read-only or ephemeral) - $XDG_DATA_HOME/<target>, ~/.local/share/<target>. */
 std::filesystem::path PlayerFolder(const std::filesystem::path& program) {
     std::error_code error;
-    if (access(program.c_str(), W_OK) == 0) return program;
+    const char* appimage = std::getenv("APPIMAGE");
+    const char* appdir = std::getenv("APPDIR");
+    const bool in_appimage = (appimage && *appimage) || (appdir && *appdir);
+    if (!in_appimage && access(program.c_str(), W_OK) == 0) return program;
     const char* data = std::getenv("XDG_DATA_HOME");
     const char* home = std::getenv("HOME");
     std::filesystem::path folder = data && *data ? std::filesystem::path(data)
@@ -270,6 +274,15 @@ std::string FindDiscBeside(const std::filesystem::path& primary, const std::file
     };
     std::string found = scan(primary);
     if (found.empty() && !secondary.empty() && secondary != primary) found = scan(secondary);
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (found.empty()) {
+        if (const char* appimage = std::getenv("APPIMAGE"); appimage && *appimage) {
+            const std::filesystem::path appimage_dir = std::filesystem::path(appimage).parent_path();
+            if (!appimage_dir.empty() && appimage_dir != primary && appimage_dir != secondary)
+                found = scan(appimage_dir);
+        }
+    }
+#endif
     return found;
 }
 
@@ -339,7 +352,7 @@ std::vector<std::string> PlayArguments(const char* self) {
         if (dp.is_relative()) disc = (program / dp).lexically_normal().string();
     }
     // None chosen yet, or gone: an image of the game's disc beside the
-    // executable is taken without asking.
+    // executable (or beside the .AppImage on Linux) is taken without asking.
     if (!IsGameDisc(disc)) {
         const std::string beside = FindDiscBeside(here, program);
         if (!beside.empty()) disc = beside;
