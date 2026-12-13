@@ -693,6 +693,9 @@ Pack& ThePack() {
 std::atomic<bool> g_enabled{true};
 std::atomic<u64> g_generation{1};
 std::atomic<std::size_t> g_count{0};
+std::atomic<bool> g_upscale_available{false};
+std::atomic<bool> g_upscale_enabled{false};
+std::atomic<std::uint32_t> g_upscale_scale{4};
 
 }  // namespace
 
@@ -885,6 +888,19 @@ bool Wanted(u32 bits) {
     bits &= 0x3FFFu;
     return (g_override_bits[bits / 64] >> (bits % 64)) & 1;
 }
+
+bool UpscaleAvailable() { return g_upscale_available; }
+void SetUpscaleAvailable(bool on) { g_upscale_available = on; }
+bool UpscaleEnabled() { return g_upscale_enabled; }
+void SetUpscaleEnabled(bool on) {
+    if (g_upscale_enabled.exchange(on) != on) ++g_generation;
+}
+std::uint32_t UpscaleScale() { return g_upscale_scale; }
+void SetUpscaleScale(std::uint32_t scale) {
+    const std::uint32_t clamped = scale <= 2 ? 2u : 4u;
+    if (g_upscale_scale.exchange(clamped) != clamped && g_upscale_enabled) ++g_generation;
+}
+std::uint32_t ActiveUpscale() { return g_upscale_enabled ? g_upscale_scale.load() : 1u; }
 
 std::shared_ptr<const Image> Find(const Name& name, bool* pending) {
     *pending = false;

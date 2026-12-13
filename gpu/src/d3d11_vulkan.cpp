@@ -73,6 +73,8 @@
 #include "swizzle_depth_comp.h"
 #include "decode_comp.h"
 #include "decode_image_comp.h"
+#include "upscale_comp.h"
+#include "upscale_mip_comp.h"
 #include "patch_comp.h"
 #include "d3d_gs_vert_dxbc.h"
 #include "d3d_gs_frag_dxbc.h"
@@ -118,6 +120,8 @@
 #include "d3d_swizzle_depth_dxbc.h"
 #include "d3d_decode_dxbc.h"
 #include "d3d_decode_image_dxbc.h"
+#include "d3d_upscale_dxbc.h"
+#include "d3d_upscale_mip_dxbc.h"
 #include "d3d_patch_dxbc.h"
 #include "shuffle_comp.h"
 #include "d3d_shuffle_dxbc.h"
@@ -596,6 +600,8 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_swizzle_depth_comp, dxbc_d3d_swizzle_depth),
     PS2GPU_SHADER(spirv_decode_comp, dxbc_d3d_decode),
     PS2GPU_SHADER(spirv_decode_image_comp, dxbc_d3d_decode_image),
+    PS2GPU_SHADER(spirv_upscale_comp, dxbc_d3d_upscale),
+    PS2GPU_SHADER(spirv_upscale_mip_comp, dxbc_d3d_upscale_mip),
     PS2GPU_SHADER(spirv_patch_comp, dxbc_d3d_patch),
     PS2GPU_SHADER(spirv_shuffle_comp, dxbc_d3d_shuffle),
     PS2GPU_SHADER(spirv_effects_0, dxbc_d3d_effects_0),

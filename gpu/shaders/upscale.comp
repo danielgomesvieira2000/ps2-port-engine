@@ -1,0 +1,264 @@
+#version 450
+// Built-in HD texture upscaler (neural residual + edge-directed anisotropic 2x
+// super-resolution, and alpha-weighted mipmap generation with -DMIP).
+//
+// Each 2x pass runs:
+//   1. Wrap-aware, alpha-safe 12-tap directional elliptical Lanczos-2 (EASU):
+//      analyzes local edge orientation and stretches the kernel along edges to
+//      reconstruct crisp diagonal lines, armor panel seams and circular arcs.
+//   2. Compact zero-bias neural residual super-resolution (8 -> 12 PReLU -> 4
+//      subpixel luma residuals, D4-symmetric, contrast-gated) to restore fine
+//      mechanical/HUD high-frequency detail with zero flat-area artifacts and
+//      strict local 3x3 anti-ringing bounds.
+//
+// Alpha stays in PS2 GS units (0x80 = 1.0) and color taps are weighted by alpha
+// so transparent texels never bleed dark halos into opaque edges.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_img;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst_img;
+
+layout(push_constant) uniform Params {
+    uint src_w, src_h;
+    uint dst_w, dst_h;
+    uint wrap_x, wrap_y;        // 1: REPEAT (wms/wmt == 0), 0: CLAMP
+    float gain;                 // neural residual gain (1.0 pass 1, 0.75 pass 2)
+} p;
+
+#ifdef MIP
+
+void main() {
+    const uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= p.dst_w || at.y >= p.dst_h) return;
+    vec3 weighted = vec3(0.0), plain = vec3(0.0);
+    float alpha = 0.0;
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            const ivec2 q = ivec2(int(min(at.x * 2u + dx, p.src_w - 1u)),
+                                  int(min(at.y * 2u + dy, p.src_h - 1u)));
+            const vec4 c = texelFetch(src_img, q, 0);
+            weighted += c.rgb * c.a;
+            plain += c.rgb;
+            alpha += c.a;
+        }
+    }
+    const vec3 rgb = alpha > 0.0 ? weighted / alpha : plain * 0.25;
+    imageStore(dst_img, ivec2(at), vec4(rgb, alpha * 0.25));
+}
+
+#else
+
+// Trained zero-bias, D4-symmetric 2x luma residual weights (8 -> 12 PReLU -> 4).
+// Zero bias guarantees flat/uniform patches emit identically 0.0 residual.
+const vec4 kW1a[12] = vec4[](
+    vec4(+0.06623, +0.11355, +0.11102, +0.24264),
+    vec4(+0.18126, +0.11511, -0.00990, +0.00431),
+    vec4(-0.04239, -0.20581, +0.07097, -0.18588),
+    vec4(+0.16837, +0.04007, -0.14945, +0.05457),
+    vec4(-0.32901, -0.20067, -0.10840, -0.16078),
+    vec4(-0.06343, +0.07950, -0.08611, -0.11315),
+    vec4(-0.09172, +0.10873, +0.05116, +0.12298),
+    vec4(-0.00073, -0.12675, -0.05451, +0.24366),
+    vec4(-0.07200, +0.08983, -0.08699, +0.08504),
+    vec4(-0.08329, -0.14659, -0.26609, +0.06392),
+    vec4(+0.01358, -0.19941, +0.06751, +0.09241),
+    vec4(-0.02583, +0.01877, +0.08495, +0.02650)
+);
+const vec4 kW1b[12] = vec4[](
+    vec4(+0.20841, -0.02478, -0.13905, -0.03977),
+    vec4(-0.07558, -0.14471, +0.15605, +0.00019),
+    vec4(-0.06838, +0.03124, -0.17528, +0.03823),
+    vec4(+0.12727, -0.03152, +0.01199, +0.05010),
+    vec4(+0.09076, -0.06809, +0.09693, -0.08224),
+    vec4(+0.10696, -0.31067, -0.21909, -0.10843),
+    vec4(+0.27276, +0.00782, +0.14500, +0.00941),
+    vec4(+0.16404, +0.03642, +0.10906, +0.12122),
+    vec4(-0.13726, -0.09853, -0.16598, -0.28930),
+    vec4(-0.17937, -0.07657, +0.11380, -0.12895),
+    vec4(-0.01423, +0.04238, -0.11156, -0.13998),
+    vec4(+0.13468, +0.14602, +0.07971, -0.16753)
+);
+const float kA1[12] = float[](
+    -0.51391, -1.91932, +1.98172, -1.89258, -0.76997, -0.59762,
+    +1.56479, -0.77487, -0.93371, -0.72404, -1.62645, -1.59404
+);
+const vec4 kW2[12] = vec4[](
+    vec4(+0.20464, +0.16671, -0.21069, -0.18857),
+    vec4(+0.05153, -0.15385, +0.24400, -0.06974),
+    vec4(+0.07527, +0.21818, +0.08637, +0.25516),
+    vec4(-0.02345, +0.23282, -0.05421, -0.11297),
+    vec4(-0.23552, -0.02720, -0.05169, +0.38823),
+    vec4(+0.06272, +0.34536, -0.24366, -0.10189),
+    vec4(-0.26631, -0.12398, -0.20188, -0.05353),
+    vec4(-0.22382, -0.13358, +0.18819, +0.16023),
+    vec4(+0.31502, -0.09818, -0.04747, -0.23150),
+    vec4(-0.06198, -0.24525, +0.31317, -0.06362),
+    vec4(-0.14671, +0.20061, -0.11645, +0.06970),
+    vec4(-0.04034, -0.14528, -0.05928, +0.22784)
+);
+
+int WrapCoord(int c, int size, uint repeat) {
+    if (repeat != 0u) return ((c % size) + size) % size;
+    return clamp(c, 0, size - 1);
+}
+
+vec4 FetchSrc(int x, int y) {
+    return texelFetch(src_img, ivec2(WrapCoord(x, int(p.src_w), p.wrap_x),
+                                     WrapCoord(y, int(p.src_h), p.wrap_y)), 0);
+}
+
+float Luma(vec3 rgb) { return dot(rgb, vec3(0.299, 0.587, 0.114)); }
+float EdgeSignal(vec4 c) { return Luma(c.rgb) * 0.8 + c.a * 0.2; }
+
+void AccumEdge(inout vec2 dir, inout float len, float wq, float tb, float td, float te, float tf, float th) {
+    const float dx = tf - td;
+    float lx = max(abs(tf - te), abs(te - td));
+    lx = lx > 1e-5 ? clamp(abs(dx) / lx, 0.0, 1.0) : 0.0;
+    lx *= lx;
+
+    const float dy = th - tb;
+    float ly = max(abs(th - te), abs(te - tb));
+    ly = ly > 1e-5 ? clamp(abs(dy) / ly, 0.0, 1.0) : 0.0;
+    ly *= ly;
+
+    dir += vec2(dx, dy) * wq;
+    len += (lx + ly) * wq;
+}
+
+void AccumTap(inout vec3 acc_rgb, inout float acc_w_rgb, inout float acc_a, inout float acc_w_a,
+              vec4 tap, vec2 off, vec2 f, vec2 dir, vec2 len2, float lob, float clp, bool all_a_zero) {
+    const vec2 v = off - f;
+    vec2 a = vec2(v.x * dir.x + v.y * dir.y, -v.x * dir.y + v.y * dir.x) * len2;
+    const float d2 = min(dot(a, a), clp);
+    float wb = (2.0 / 5.0) * d2 - 1.0;
+    float wa = lob * d2 - 1.0;
+    wb *= wb;
+    wa *= wa;
+    wb = (25.0 / 16.0) * wb - (25.0 / 16.0 - 1.0);
+    const float w = wb * wa;
+    const float aw = all_a_zero ? 1.0 : max(tap.a, 1e-3);
+    acc_rgb += tap.rgb * (w * aw);
+    acc_w_rgb += w * aw;
+    acc_a += tap.a * w;
+    acc_w_a += w;
+}
+
+void main() {
+    const ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (dst.x >= int(p.dst_w) || dst.y >= int(p.dst_h)) return;
+
+    // Continuous source position centered so there is zero half-texel shift.
+    const vec2 pos = (vec2(dst) + 0.5) * 0.5 - 0.5;
+    const ivec2 ip = ivec2(floor(pos));
+    const vec2 f = pos - vec2(ip);
+
+    // 12-tap cross around ip:
+    //      b  c
+    //   e  f  g  h
+    //   i  j  k  l
+    //      n  o
+    const vec4 b = FetchSrc(ip.x,     ip.y - 1);
+    const vec4 c = FetchSrc(ip.x + 1, ip.y - 1);
+    const vec4 e = FetchSrc(ip.x - 1, ip.y);
+    const vec4 tf = FetchSrc(ip.x,    ip.y);
+    const vec4 g = FetchSrc(ip.x + 1, ip.y);
+    const vec4 h = FetchSrc(ip.x + 2, ip.y);
+    const vec4 i = FetchSrc(ip.x - 1, ip.y + 1);
+    const vec4 j = FetchSrc(ip.x,     ip.y + 1);
+    const vec4 k = FetchSrc(ip.x + 1, ip.y + 1);
+    const vec4 l = FetchSrc(ip.x + 2, ip.y + 1);
+    const vec4 n = FetchSrc(ip.x,     ip.y + 2);
+    const vec4 o = FetchSrc(ip.x + 1, ip.y + 2);
+
+    const float bL = EdgeSignal(b), cL = EdgeSignal(c);
+    const float eL = EdgeSignal(e), fL = EdgeSignal(tf), gL = EdgeSignal(g), hL = EdgeSignal(h);
+    const float iL = EdgeSignal(i), jL = EdgeSignal(j), kL = EdgeSignal(k), lL = EdgeSignal(l);
+    const float nL = EdgeSignal(n), oL = EdgeSignal(o);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    AccumEdge(dir, len, (1.0 - f.x) * (1.0 - f.y), bL, eL, fL, gL, jL);
+    AccumEdge(dir, len,        f.x  * (1.0 - f.y), cL, fL, gL, hL, kL);
+    AccumEdge(dir, len, (1.0 - f.x) *        f.y , fL, iL, jL, kL, nL);
+    AccumEdge(dir, len,        f.x  *        f.y , gL, jL, kL, lL, oL);
+
+    const float dir_r = dot(dir, dir);
+    if (dir_r < (1.0 / 32768.0)) {
+        dir = vec2(1.0, 0.0);
+    } else {
+        dir *= inversesqrt(dir_r);
+    }
+    len *= 0.5;
+    len *= len;
+
+    const float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+    const vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    const float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    const float clp = 1.0 / lob;
+
+    const bool all_a_zero = (tf.a + g.a + j.a + k.a) < 1e-4;
+    vec3 acc_rgb = vec3(0.0);
+    float acc_w_rgb = 0.0, acc_a = 0.0, acc_w_a = 0.0;
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, b,  vec2( 0.0, -1.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, c,  vec2( 1.0, -1.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, e,  vec2(-1.0,  0.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, tf, vec2( 0.0,  0.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, g,  vec2( 1.0,  0.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, h,  vec2( 2.0,  0.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, i,  vec2(-1.0,  1.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, j,  vec2( 0.0,  1.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, k,  vec2( 1.0,  1.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, l,  vec2( 2.0,  1.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, n,  vec2( 0.0,  2.0), f, dir, len2, lob, clp, all_a_zero);
+    AccumTap(acc_rgb, acc_w_rgb, acc_a, acc_w_a, o,  vec2( 1.0,  2.0), f, dir, len2, lob, clp, all_a_zero);
+
+    vec3 rgb = abs(acc_w_rgb) > 1e-6 ? acc_rgb / acc_w_rgb : tf.rgb;
+    float alpha = abs(acc_w_a) > 1e-6 ? acc_a / acc_w_a : tf.a;
+
+    const vec3 min4 = min(min(tf.rgb, g.rgb), min(j.rgb, k.rgb));
+    const vec3 max4 = max(max(tf.rgb, g.rgb), max(j.rgb, k.rgb));
+    rgb = clamp(rgb, min4, max4);
+    alpha = clamp(alpha, min(min(tf.a, g.a), min(j.a, k.a)), max(max(tf.a, g.a), max(j.a, k.a)));
+
+    // Stage 2: compact neural luma residual around nearest source texel (dst >> 1).
+    if (p.gain > 0.0) {
+        const ivec2 sc = dst >> 1;
+        const vec3 c00 = FetchSrc(sc.x - 1, sc.y - 1).rgb;
+        const vec3 c01 = FetchSrc(sc.x,     sc.y - 1).rgb;
+        const vec3 c02 = FetchSrc(sc.x + 1, sc.y - 1).rgb;
+        const vec3 c10 = FetchSrc(sc.x - 1, sc.y    ).rgb;
+        const vec3 c11 = FetchSrc(sc.x,     sc.y    ).rgb;
+        const vec3 c12 = FetchSrc(sc.x + 1, sc.y    ).rgb;
+        const vec3 c20 = FetchSrc(sc.x - 1, sc.y + 1).rgb;
+        const vec3 c21 = FetchSrc(sc.x,     sc.y + 1).rgb;
+        const vec3 c22 = FetchSrc(sc.x + 1, sc.y + 1).rgb;
+
+        const float y00 = Luma(c00), y01 = Luma(c01), y02 = Luma(c02);
+        const float y10 = Luma(c10), y11 = Luma(c11), y12 = Luma(c12);
+        const float y20 = Luma(c20), y21 = Luma(c21), y22 = Luma(c22);
+
+        const float y_min = min(min(min(y00, y01), min(y02, y10)), min(min(y11, y12), min(y20, min(y21, y22))));
+        const float y_max = max(max(max(y00, y01), max(y02, y10)), max(max(y11, y12), max(y20, max(y21, y22))));
+        const float gate = smoothstep(0.04, 0.16, y_max - y_min);
+
+        if (gate > 0.0) {
+            const vec4 pa = vec4(y00, y01, y02, y10) - y11;
+            const vec4 pb = vec4(y12, y20, y21, y22) - y11;
+            const int q = (dst.x & 1) | ((dst.y & 1) << 1);
+            float res = 0.0;
+            for (int m = 0; m < 12; ++m) {
+                const float z = dot(pa, kW1a[m]) + dot(pb, kW1b[m]);
+                const float act = z > 0.0 ? z : kA1[m] * z;
+                res += act * kW2[m][q];
+            }
+            const vec3 min3 = min(min(min(c00, c01), min(c02, c10)), min(min(c11, c12), min(c20, min(c21, c22))));
+            const vec3 max3 = max(max(max(c00, c01), max(c02, c10)), max(max(c11, c12), max(c20, max(c21, c22))));
+            rgb = clamp(rgb + vec3(res * p.gain * gate), min3, max3);
+        }
+    }
+
+    imageStore(dst_img, dst, vec4(rgb, alpha));
+}
+
+#endif

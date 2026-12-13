@@ -138,6 +138,20 @@ const std::vector<Choice>& Choices() {
          [] { return Setting("frame_rate", "60"); },
          [](const std::string& v) { SetSetting("frame_rate", v); },
          "FRAME RATE", {"60", "120", "DISPLAY"}, "Pictures a second; the game still steps at its own pace."},
+        {"HD textures", {"on", "off"}, {"On", "Off"},
+         [] { return OnOff(texture_pack::UpscaleEnabled()); },
+         [](const std::string& v) {
+             texture_pack::SetUpscaleEnabled(v == "on");
+             SetSettingOn("hd_textures", v == "on");
+         },
+         "HD TEXTURES", {"ON", "OFF"}, "Built-in HD texture mod: neural/edge-aware GPU upscaling."},
+        {"HD texture scale", {"2x", "4x"}, {"2x", "4x"},
+         [] { return texture_pack::UpscaleScale() == 2u ? std::string("2x") : std::string("4x"); },
+         [](const std::string& v) {
+             texture_pack::SetUpscaleScale(v == "2x" ? 2u : 4u);
+             SetSetting("hd_texture_scale", v);
+         },
+         "HD SCALE", {"2X", "4X"}, "Upscale factor for the built-in HD texture pack mod."},
         {"Texture pack", {"on", "off"}, {"On", "Off"},
          [] { return OnOff(texture_pack::Enabled()); },
          [](const std::string& v) {
@@ -181,6 +195,7 @@ std::vector<int> Rows() {
         // A phone's screen: always the whole of it, synced, no VRR or GPU boost to ask for.
         if (OnPhone() && (label == "Fullscreen" || label == "Fullscreen mode" || label == "V-sync" || label == "VRR" || label == "GPU boost"))
             continue;
+        if ((label == "HD textures" || label == "HD texture scale") && !texture_pack::UpscaleAvailable()) continue;
         if (label != "Texture pack" || texture_pack::Count()) rows.push_back(i);
     }
     return rows;

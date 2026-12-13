@@ -620,6 +620,75 @@ void TallerThanDepth(ps2gpu::GsRenderer& renderer) {
     renderer.SetScale(1);
 }
 
+// Built-in HD texture upscaler (upscale.comp): 2x and 4x GPU super-resolution
+// with mipmaps, preserving flat colors and exact PS2 GS alpha (0x80), and
+// toggling cleanly back to 1x native on the same key.
+void TextureUpscaling(ps2gpu::GsRenderer& renderer) {
+    Check(renderer.CanUpscaleTextures(), "renderer supports built-in GPU texture upscaling");
+    if (!renderer.CanUpscaleTextures()) return;
+
+    // Upload a flat 16x16 CT32 texture (RGBA = 0x34, 0x78, 0xBC, 0x80) to GS memory at TBP 0x3400.
+    const std::uint32_t tbp = 0x3400;
+    const std::uint32_t flat_px = Rgba(0x34, 0x78, 0xBC, 0x80);
+    std::vector<std::uint8_t> mem(64 * 32 * 4);
+    for (std::size_t i = 0; i < mem.size(); i += 4) {
+        mem[i + 0] = 0x34;
+        mem[i + 1] = 0x78;
+        mem[i + 2] = 0xBC;
+        mem[i + 3] = 0x80;
+    }
+    renderer.MemoryWrite(tbp, tbp + 32, mem.data());
+
+    ps2gpu::GsTextureDecode d;
+    d.tbp = tbp;
+    d.tbw = 1;
+    d.psm = 0;
+    d.tw = 16;
+    d.th = 16;
+
+    // 2x upscale -> 32x32 image, flat color and GS alpha exact.
+    d.upscale = 2;
+    renderer.TextureFromMemory(950, d);
+    std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    Check(renderer.ReadTexture(950, &px, &w, &h) && w == 32 && h == 32, "2x upscale produces 32x32 texture");
+    if (px.size() == 32 * 32) {
+        Check(px[16 * 32 + 16] == flat_px, "2x upscale preserves exact flat color and PS2 alpha 0x80");
+    }
+
+    // 4x upscale -> 64x64 image, flat color and GS alpha exact.
+    d.upscale = 4;
+    renderer.TextureFromMemory(950, d);
+    px.clear();
+    w = h = 0;
+    Check(renderer.ReadTexture(950, &px, &w, &h) && w == 64 && h == 64, "4x upscale produces 64x64 texture");
+    if (px.size() == 64 * 64) {
+        Check(px[32 * 64 + 32] == flat_px, "4x upscale preserves exact flat color and PS2 alpha 0x80");
+    }
+
+    // Draw with the 4x upscaled texture into a target and verify clean rendering.
+    ps2gpu::GsDrawState st = Target(0x240);
+    st.textured = true;
+    st.texture = 950;
+    st.tw = 16;
+    st.th = 16;
+    st.bilinear = true;
+    st.wms = st.wmt = 1;
+    st.tfx = ps2gpu::TextureFunction::Decal;
+    Rect(renderer, st, 0, 0, 32, 64, Rgba(0x80, 0x80, 0x80, 0x80));
+    Check(Pixel(renderer, 0x240, 16, 32) == flat_px, "drawing with 4x upscaled texture produces exact color/alpha");
+
+    // Toggle back to 1x native on the same key.
+    d.upscale = 1;
+    renderer.TextureFromMemory(950, d);
+    px.clear();
+    w = h = 0;
+    Check(renderer.ReadTexture(950, &px, &w, &h) && w == 16 && h == 16, "toggling back to 1x restores 16x16 texture");
+    Rect(renderer, st, 32, 0, 64, 64, Rgba(0x80, 0x80, 0x80, 0x80));
+    Check(Pixel(renderer, 0x240, 48, 32) == flat_px, "drawing after toggle back to 1x succeeds");
+    renderer.ReleaseTexture(950);
+}
+
 int main() {
     std::string error;
     // PS2HOST_RENDERER=d3d11: the same tests on Direct3D 11.
@@ -652,6 +721,7 @@ int main() {
     Meshes(*renderer);
     Multisampled(*renderer);
     TallerThanDepth(*renderer);
+    TextureUpscaling(*renderer);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

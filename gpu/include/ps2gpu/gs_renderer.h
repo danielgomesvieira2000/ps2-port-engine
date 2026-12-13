@@ -190,6 +190,10 @@ struct GsTextureDecode {
        level 0 (2-7; mipgen.comp - each the four texels above it averaged), in
        the same layout, where the renderer can (MakesTextureLevels). */
     std::uint32_t auto_levels = 1;
+    /* Built-in HD texture upscaler (upscale.comp): 1 off (native PS2 texels),
+       2 or 4 to upscale level 0 on the GPU and generate a full mipmap chain,
+       sampled as a replacement texture (anisotropic/trilinear filtering). */
+    std::uint32_t upscale = 1;
     /* The CLUT as the GS model holds it, or null: the CLUT the GPU holds
        (ClutFromMemory, ClutRows) at this point of what is recorded. */
     const std::uint32_t* clut = nullptr;
@@ -329,6 +333,8 @@ public:
     virtual bool DrawsMeshes() const { return false; }
     /* Whether a decode's auto_levels are made (GsTextureDecode). */
     virtual bool MakesTextureLevels() const { return false; }
+    /* Whether the renderer can upscale decoded textures on the GPU (GsTextureDecode::upscale). */
+    virtual bool CanUpscaleTextures() const { return false; }
     /* How many bytes of textures the bridge's cache may keep on the GPU (TextureFromMemory's images): a share
        of the device's own memory - past it, the least recently drawn go. */
     virtual std::uint64_t TextureBudget() const { return std::uint64_t(512) << 20; }

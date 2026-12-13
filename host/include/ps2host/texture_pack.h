@@ -110,5 +110,17 @@ bool Active();
    cheap test before NameOf's hashing. */
 bool Wanted(std::uint32_t bits);
 
+/* Built-in HD texture pack mod (real-time GPU neural/edge-aware upscaling of
+   decoded PS2 textures, with mipmaps and anisotropic filtering). Custom pack
+   files and game overrides still take priority over it. Changing enabled or
+   scale bumps Generation so cached textures re-decode on the next frame. */
+bool UpscaleAvailable();
+void SetUpscaleAvailable(bool on);
+bool UpscaleEnabled();
+void SetUpscaleEnabled(bool on);
+std::uint32_t UpscaleScale();               // 2 or 4
+void SetUpscaleScale(std::uint32_t scale);
+std::uint32_t ActiveUpscale();              // 1 if disabled, else UpscaleScale()
+
 }  // namespace texture_pack
 }  // namespace ps2host

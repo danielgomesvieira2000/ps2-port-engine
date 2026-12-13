@@ -750,14 +750,25 @@ bool PumpWindow() {
             RefreshOverlay();
             fps_drawn = now;
         }
-        // Tab: the texture pack on or off, said on the screen for two seconds.
+        // Tab: the HD texture mod / texture pack on or off, said on the screen for two seconds.
         static std::chrono::steady_clock::time_point notice_until{};
         static bool notice = false;
-        if (g_display->TakeTexturePackToggle() && texture_pack::Count()) {
-            const bool on = !texture_pack::Enabled();
-            texture_pack::SetEnabled(on);
-            SetSettingOn("texture_pack", on);
-            SetWindowOverlay({on ? "TEXTURE PACK ON  (Tab)" : "TEXTURE PACK OFF  (Tab)"});
+        if (g_display->TakeTexturePackToggle() && (texture_pack::Count() || texture_pack::UpscaleAvailable())) {
+            const bool has_pack = texture_pack::Count() != 0;
+            const bool has_hd = texture_pack::UpscaleAvailable();
+            const bool was_on = (has_hd && texture_pack::UpscaleEnabled()) || (has_pack && texture_pack::Enabled());
+            const bool on = !was_on;
+            if (has_pack) {
+                texture_pack::SetEnabled(on);
+                SetSettingOn("texture_pack", on);
+            }
+            if (has_hd) {
+                texture_pack::SetUpscaleEnabled(on);
+                SetSettingOn("hd_textures", on);
+            }
+            const char* msg = has_hd ? (on ? "HD TEXTURES ON  (Tab)" : "HD TEXTURES OFF  (Tab)")
+                                     : (on ? "TEXTURE PACK ON  (Tab)" : "TEXTURE PACK OFF  (Tab)");
+            SetWindowOverlay({msg});
             notice = true;
             notice_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         }

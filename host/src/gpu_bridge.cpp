@@ -241,6 +241,7 @@ struct Cached {
     // file still being read (looked for again each time it is drawn); as of
     // the pack's generation (Tab turns it on and off).
     bool replaced = false, pack_pending = false;
+    u32 upscaled = 1;
     texture_pack::Name pack_name;
     u64 replacement = 0;            // the renderer's image for it (texture_pack::Image::id)
     u64 pack_generation = 0;
@@ -1114,9 +1115,10 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     // GPU drew, as PCSX2 replaces none of those. Turned on or off (Tab):
     // every texture comes back once, replaced or as the game has it.
     const bool pack = texture_pack::Active() && texture_pack::Wanted(Bits(c.tex0, 20, 14));
+    const u32 active_upscale = texture_pack::ActiveUpscale();
     if (t.pack_generation != texture_pack::Generation()) {
         t.pack_generation = texture_pack::Generation();
-        if (pack || t.replaced) t.valid = t.decoded = false;
+        if (pack || t.replaced || active_upscale > 1 || t.upscaled > 1) t.valid = t.decoded = false;
     }
     if (t.valid && t.pack_pending && pack) Replace(b, t);       // its file read since
     // Its replacement gone from the GPU (not drawn for a while): again.
@@ -1124,7 +1126,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     // Decoded on the GPU, from its copy of local memory and its CLUT, the
     // CPU's newer blocks and CLUT rows sent over first.
     bool gpu_holds_now = false;
-    auto gpu_decode = [&] {
+    auto gpu_decode = [&](u32 upscale) {
         for (auto& [okey, o] : b.owned)
             if (o.gpu_newer && o.dirty_begin < t.end && t.begin < o.dirty_end && !HighBitsOf24(psm, o.psm))
                 WriteBack(b, o);
@@ -1146,9 +1148,25 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         d.csa = Bits(c.tex0, 56, 5);
         d.levels = mips.count;
         d.auto_levels = auto_levels;
+        d.upscale = upscale;
         for (u32 n = 0; n < mips.count; ++n) {
             d.level_tbp[n] = mips.tbp[n];
             d.level_tbw[n] = mips.tbw[n];
+        }
+        // Track effective GPU VRAM size for the texture cache budget.
+        u32 eff_up = 1;
+        if (upscale > 1 && b.renderer->CanUpscaleTextures() && tw >= 8 && th >= 8) {
+            if (upscale >= 4 && tw <= 512 && th <= 512) eff_up = 4;
+            else if (tw <= 1024 && th <= 1024) eff_up = 2;
+        }
+        t.upscaled = eff_up;
+        u64 rows = 0;
+        for (u32 n = 0; n < std::max(mips.count, auto_levels); ++n) rows += std::max(1u, th >> n);
+        const u64 new_bytes =
+            eff_up > 1 ? (u64(tw) * eff_up * u64(th) * eff_up * 4 * 4) / 3 : u64(tw) * rows * 4;
+        if (new_bytes != t.bytes) {
+            b.texture_bytes = b.texture_bytes - std::min(b.texture_bytes, t.bytes) + new_bytes;
+            t.bytes = new_bytes;
         }
         // Through the GPU's CLUT, its rows the GPU lacks sent over first.
         d.clut = nullptr;
@@ -1193,7 +1211,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: a texture decoded on the GPU");
         gpu_holds_now = true;
-        gpu_decode();
+        gpu_decode(1u);
         t.replaced = t.pack_pending = false;
         b.Validated(&t);
         t.decoded = false;              // the CPU's copy was not read: no hash to compare
@@ -1222,7 +1240,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
             if (pack || dump_dir)
                 t.pack_name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, texa,
                                                    gs::TheGs().Clut().data());
-            if (!pack || !Replace(b, t)) gpu_decode();
+            if (!pack || !Replace(b, t)) gpu_decode(dump_dir ? 1u : active_upscale);
             static std::set<std::string> dumped;
             std::vector<u32> pixels;
             u32 w = 0, h = 0;
@@ -3159,6 +3177,28 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
    scripted run (no PC settings): it draws the game's own textures. */
 void OpenTexturePack() {
     namespace fs = std::filesystem;
+    // Built-in HD texture pack mod (real-time GPU neural/edge-aware upscaler).
+    // Scripted runs without PC settings stay 1x unless PS2HOST_HD_TEXTURES is set.
+    if (const char* hd_env = std::getenv("PS2HOST_HD_TEXTURES")) {
+        const std::string v = hd_env;
+        if (v == "off" || v == "0" || v == "1x" || v == "1") {
+            texture_pack::SetUpscaleEnabled(false);
+        } else {
+            texture_pack::SetUpscaleScale((v == "2x" || v == "2") ? 2u : 4u);
+            texture_pack::SetUpscaleEnabled(true);
+        }
+    } else if (!SettingsPath().empty() && texture_pack::UpscaleAvailable()) {
+        const std::string scale = Setting("hd_texture_scale", "4x");
+        texture_pack::SetUpscaleScale(scale == "2x" ? 2u : 4u);
+        texture_pack::SetUpscaleEnabled(SettingOn("hd_textures", true));
+    } else {
+        texture_pack::SetUpscaleEnabled(false);
+    }
+    if (texture_pack::ActiveUpscale() > 1 && g_bridge && g_bridge->renderer &&
+        g_bridge->renderer->CanUpscaleTextures()) {
+        std::fprintf(stderr, "[hd textures] built-in %ux GPU upscaler active (Tab toggles)\n",
+                     unsigned(texture_pack::ActiveUpscale()));
+    }
     std::string dir = std::getenv("PS2HOST_TEXTURE_PACK") ? std::getenv("PS2HOST_TEXTURE_PACK") : "";
     if (dir.empty() && !SettingsPath().empty()) {
         dir = Setting("texture_pack_dir");

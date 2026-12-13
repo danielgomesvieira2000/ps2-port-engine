@@ -64,7 +64,7 @@ set(PS2GPU_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(GLOB PS2GPU_GENERATED_GLSL ${CMAKE_CURRENT_LIST_DIR}/shaders/generated/*.glsl)
 file(MAKE_DIRECTORY ${PS2GPU_SHADER_DIR})
 set(PS2GPU_SHADER_HEADERS)
-foreach(shader gs.vert gs_mesh.vert gs_mesh_chars.vert gs_mesh_rw.vert gs.frag date.vert date.frag swizzle.comp decode.comp mipgen.comp msaa_expand.vert msaa_expand.frag depth_load.frag patch.comp shuffle.comp fxaa.comp downsample.comp
+foreach(shader gs.vert gs_mesh.vert gs_mesh_chars.vert gs_mesh_rw.vert gs.frag date.vert date.frag swizzle.comp decode.comp mipgen.comp upscale.comp msaa_expand.vert msaa_expand.frag depth_load.frag patch.comp shuffle.comp fxaa.comp downsample.comp
                smaa_edges.comp smaa_weights.comp smaa_blend.comp)
     string(REPLACE "." "_" name ${shader})
     set(out ${PS2GPU_SHADER_DIR}/${name}.h)
@@ -141,6 +141,14 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/decode.comp ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl
             ${GLSLANG}
     COMMENT "glslang decode.comp (into a texture's image)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# The built-in HD texture upscaler's mipmap generator (alpha-weighted 2x downsample).
+set(out ${PS2GPU_SHADER_DIR}/upscale_mip_comp.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${GLSLANG} -V --target-env vulkan1.1 -DMIP --vn spirv_upscale_mip_comp
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/upscale.comp
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/upscale.comp ${GLSLANG}
+    COMMENT "glslang upscale.comp (mipmap downsample)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # ...and from a depth buffer, sampled.
 set(out ${PS2GPU_SHADER_DIR}/swizzle_depth_comp.h)
@@ -254,6 +262,8 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_swizzle_depth swizzle.comp cs_5_0 -DDEPTH_IMAGE)
     ps2gpu_hlsl(d3d_decode decode.comp cs_5_0)
     ps2gpu_hlsl(d3d_decode_image decode.comp cs_5_0 -DTO_IMAGE)
+    ps2gpu_hlsl(d3d_upscale upscale.comp cs_5_0)
+    ps2gpu_hlsl(d3d_upscale_mip upscale.comp cs_5_0 -DMIP)
     ps2gpu_hlsl(d3d_patch patch.comp cs_5_0)
     ps2gpu_hlsl(d3d_shuffle shuffle.comp cs_5_0)
     ps2gpu_hlsl(d3d_fxaa fxaa.comp cs_5_0)

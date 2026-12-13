@@ -68,6 +68,8 @@
 #include "decode_comp.h"
 #include "decode_image_comp.h"
 #include "mipgen_comp.h"
+#include "upscale_comp.h"
+#include "upscale_mip_comp.h"
 #include "msaa_expand_vert.h"
 #include "msaa_expand_frag.h"
 #include "patch_comp.h"
@@ -316,6 +318,18 @@ struct DecodeParams {
     std::uint32_t mode = 0;     // 0 a texture, 1 a CLUT load
     std::uint32_t row0 = 0;     // into the image (decode_image_pipeline_): the level's first row
 };
+
+/* upscale.comp's push constants (2x neural-EASU upscale and alpha-weighted mip downsample). */
+struct UpscaleParams {
+    std::uint32_t src_w, src_h;
+    std::uint32_t dst_w, dst_h;
+    std::uint32_t wrap_x, wrap_y;
+    float gain;
+};
+
+inline std::uint64_t TexturePoolKey(std::uint32_t width, std::uint32_t height, std::uint32_t levels) {
+    return (std::uint64_t(levels) << 48) | (std::uint64_t(width) << 24) | std::uint64_t(height);
+}
 
 /* swizzle.comp's push constants. */
 struct SwizzleParams {
@@ -589,6 +603,9 @@ public:
     void ReleaseTexture(std::uint64_t key) override;
     bool DrawsMeshes() const override { return mesh_vert_ && mesh_pool_; }
     bool MakesTextureLevels() const override { return decode_image_pipeline_ && mipgen_pipeline_; }
+    bool CanUpscaleTextures() const override {
+        return decode_image_pipeline_ && upscale_pipeline_ && upscale_mip_pipeline_;
+    }
     /* A quarter of the largest device-local heap, 256 MB to 2 GB (an 8 GB card: 2 GB; an integrated GPU's
        shared heap: its quarter) - the rest for the targets at the internal resolution, MSAA's twins, the
        meshes, the effects. PS2HOST_TEXTURE_BUDGET_MB to test another. */
@@ -1074,7 +1091,8 @@ private:
        one of samplers_' from 8. */
     static int ReplacementSampler(const GsDrawState& s) {
         const int clamps = int((s.wms & 1u) << 1 | (s.wmt & 1u));
-        const int taps = ((s.tag >> 11) & 3u) == 3u ? int(std::min((s.tag >> 8) & 7u, 4u)) : 0;
+        const std::uint32_t forced = (s.tag >> 11) & 3u;
+        const int taps = forced == 3u ? int(std::min((s.tag >> 8) & 7u, 4u)) : forced == 0u ? 4 : 0;
         return 8 + clamps * 5 + taps;
     }
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -1194,7 +1212,7 @@ private:
     bool InitMemory(std::string* error);
     bool DeviceBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer* buffer, VkDeviceMemory* memory);
     /* A texture image of this size under `key`, made (or made again) if need be. */
-    Texture* TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height);
+    Texture* TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height, std::uint32_t levels = 1);
     /* The state a command buffer's draws last set: set again only when it
        changes (a race records ~2,000 batches a picture, and most set what
        the one before did - a dozen calls into the driver each). */
@@ -1230,6 +1248,19 @@ private:
     VkPipeline decode_image_pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool texture_storage_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet TextureStorageSet(Image& image);
+    // Built-in HD texture upscaler (upscale.comp): ping-pong scratch images and compute pipelines.
+    VkShaderModule upscale_ = VK_NULL_HANDLE;
+    VkShaderModule upscale_mip_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout upscale_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout upscale_layout_ = VK_NULL_HANDLE;
+    VkPipeline upscale_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline upscale_mip_pipeline_ = VK_NULL_HANDLE;
+    VkDescriptorPool upscale_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet upscale_set_ab_ = VK_NULL_HANDLE;
+    VkDescriptorSet upscale_set_ba_ = VK_NULL_HANDLE;
+    Image upscale_a_, upscale_b_;
+    void MakeUpscalePipeline();
+    bool EnsureUpscaleScratch(std::uint32_t width, std::uint32_t height);
     VkPipeline decode_pipeline_ = VK_NULL_HANDLE;
     VkShaderModule swizzle_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout swizzle_set_layout_ = VK_NULL_HANDLE;
@@ -2114,6 +2145,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
     g_.end_pass = [this](VkCommandBuffer cmd) { EndPass(cmd); };
     init_step("DATE's");
     if (!InitMemory(error)) return false;
+    MakeUpscalePipeline();
     init_step("the memory's (compute)");
     return true;
 }
@@ -2347,6 +2379,113 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
         MemoryBarrier(cmd);
     });
     return true;
+}
+
+void VulkanGsRenderer::MakeUpscalePipeline() {
+    if (!decode_image_pipeline_) return;
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dsl.bindingCount = 2;
+    dsl.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(g_.device, &dsl, nullptr, &upscale_set_layout_) != VK_SUCCESS) return;
+    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(UpscaleParams)};
+    VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    lci.setLayoutCount = 1;
+    lci.pSetLayouts = &upscale_set_layout_;
+    lci.pushConstantRangeCount = 1;
+    lci.pPushConstantRanges = &push;
+    if (vkCreatePipelineLayout(g_.device, &lci, nullptr, &upscale_layout_) != VK_SUCCESS) return;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = sizeof spirv_upscale_comp;
+    ci.pCode = spirv_upscale_comp;
+    if (vkCreateShaderModule(g_.device, &ci, nullptr, &upscale_) != VK_SUCCESS) return;
+    ci.codeSize = sizeof spirv_upscale_mip_comp;
+    ci.pCode = spirv_upscale_mip_comp;
+    if (vkCreateShaderModule(g_.device, &ci, nullptr, &upscale_mip_) != VK_SUCCESS) return;
+    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.pName = "main";
+    cpi.layout = upscale_layout_;
+    cpi.stage.module = upscale_;
+    if (vkCreateComputePipelines(g_.device, cache_, 1, &cpi, nullptr, &upscale_pipeline_) != VK_SUCCESS) {
+        upscale_pipeline_ = VK_NULL_HANDLE;
+        return;
+    }
+    cpi.stage.module = upscale_mip_;
+    if (vkCreateComputePipelines(g_.device, cache_, 1, &cpi, nullptr, &upscale_mip_pipeline_) != VK_SUCCESS) {
+        upscale_mip_pipeline_ = VK_NULL_HANDLE;
+        return;
+    }
+    VkDescriptorPoolSize sizes[2] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+    };
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = 2;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(g_.device, &dp, nullptr, &upscale_pool_) != VK_SUCCESS) {
+        upscale_pipeline_ = upscale_mip_pipeline_ = VK_NULL_HANDLE;
+        return;
+    }
+    VkDescriptorSetLayout set_layouts[2] = {upscale_set_layout_, upscale_set_layout_};
+    VkDescriptorSet sets[2] = {};
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = upscale_pool_;
+    ai.descriptorSetCount = 2;
+    ai.pSetLayouts = set_layouts;
+    if (vkAllocateDescriptorSets(g_.device, &ai, sets) != VK_SUCCESS) {
+        upscale_pipeline_ = upscale_mip_pipeline_ = VK_NULL_HANDLE;
+        return;
+    }
+    upscale_set_ab_ = sets[0];
+    upscale_set_ba_ = sets[1];
+}
+
+bool VulkanGsRenderer::EnsureUpscaleScratch(std::uint32_t width, std::uint32_t height) {
+    if (upscale_a_.image && upscale_b_.image && upscale_a_.width >= width && upscale_a_.height >= height) return true;
+    const std::uint32_t nw = std::max(upscale_a_.width, std::max(512u, width));
+    const std::uint32_t nh = std::max(upscale_a_.height, std::max(512u, height));
+    if (upscale_a_.image || upscale_b_.image) g_.Submit("upscale scratch resized");
+    if (upscale_a_.storage) {
+        vkFreeDescriptorSets(g_.device, texture_storage_pool_, 1, &upscale_a_.storage);
+        upscale_a_.storage = VK_NULL_HANDLE;
+    }
+    DestroyImage(upscale_a_);
+    DestroyImage(upscale_b_);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!MakeImage(upscale_a_, nw, nh, usage) || !MakeImage(upscale_b_, nw, nh, usage)) {
+        DestroyImage(upscale_a_);
+        DestroyImage(upscale_b_);
+        return false;
+    }
+    auto bind_pair = [&](VkDescriptorSet set, const Image& src, const Image& dst) {
+        const VkDescriptorImageInfo src_info{samplers_[3], src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet writes[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+        };
+        writes[0].dstSet = set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &src_info;
+        writes[1].dstSet = set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[1].pImageInfo = &dst_info;
+        vkUpdateDescriptorSets(g_.device, 2, writes, 0, nullptr);
+    };
+    bind_pair(upscale_set_ab_, upscale_a_, upscale_b_);
+    bind_pair(upscale_set_ba_, upscale_b_, upscale_a_);
+    return TextureStorageSet(upscale_a_) != VK_NULL_HANDLE;
 }
 
 void VulkanGsRenderer::MakeShufflePipeline() {
@@ -3743,6 +3882,7 @@ void VulkanGsRenderer::UploadTexture(std::uint64_t key, const std::uint32_t* pix
     Texture* texture = TextureImage(key, width, height);
     if (!texture) return;
     texture->replacement = 0;
+    texture->replaced = 0;
     Fill(*texture, pixels);
 }
 
@@ -3846,10 +3986,12 @@ void VulkanGsRenderer::DestroyTexture(Texture texture) {
     });
 }
 
-Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height) {
+Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height,
+                                        std::uint32_t levels) {
     Texture& texture = textures_[key];
     // (Or none made of it yet: its memory was not to be had - asked for again.)
-    if (texture.image.width != width || texture.image.height != height || !texture.image.view) {
+    if (texture.image.width != width || texture.image.height != height || texture.image.levels != levels ||
+        !texture.image.view) {
         if (texture.image.image) g_.Submit("a texture resized");   // recorded draws may still sample it
         for (VkDescriptorSet& set : texture.sets)
             if (set) {
@@ -3859,23 +4001,165 @@ Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, 
         if (texture.image.storage) vkFreeDescriptorSets(g_.device, texture_storage_pool_, 1, &texture.image.storage);
         texture.image.storage = VK_NULL_HANDLE;
         DestroyImage(texture.image);
-        auto pooled = texture_pool_.find(std::uint64_t(width) << 32 | height);
+        auto pooled = texture_pool_.find(TexturePoolKey(width, height, levels));
         if (pooled != texture_pool_.end() && !pooled->second.empty()) {
             texture = pooled->second.back();
             pooled->second.pop_back();
             --pooled_textures_;
             return &texture;
         }
-        if (!MakeImage(texture.image, width, height,
-                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                           (decode_image_pipeline_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0)))
-            return nullptr;
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            (levels == 1 && decode_image_pipeline_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
+        if (!MakeImage(texture.image, width, height, usage, VK_FORMAT_R8G8B8A8_UNORM, 1, levels)) return nullptr;
     }
     return &texture;
 }
 
 void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecode& d) {
     Flush();                        // what is pending may sample the old contents
+    // Built-in HD texture upscaler (upscale.comp): decode level 0 into scratch,
+    // run 1 (2x) or 2 (4x) neural/edge-aware super-resolution passes, copy into
+    // a true mipmapped image, and mark it as a replacement so gs.frag samples it
+    // with hardware trilinear/anisotropic filtering and exact GS wrap/region modes.
+    std::uint32_t up_scale = 1;
+    if (d.upscale > 1 && CanUpscaleTextures() && d.tw >= 8 && d.th >= 8) {
+        if (d.upscale >= 4 && d.tw <= 512 && d.th <= 512) up_scale = 4;
+        else if (d.tw <= 1024 && d.th <= 1024) up_scale = 2;
+    }
+    if (up_scale > 1) {
+        const std::uint32_t hd_w = d.tw * up_scale, hd_h = d.th * up_scale;
+        std::uint32_t mip_levels = 1;
+        for (std::uint32_t s = std::max(hd_w, hd_h); s > 1 && mip_levels < 8; s >>= 1) ++mip_levels;
+        if (EnsureUpscaleScratch(hd_w, hd_h)) {
+            Texture* texture = TextureImage(key, hd_w, hd_h, mip_levels);
+            if (texture) {
+                if (pass_cmd_ && texture->image.image &&
+                    std::find(pass_sampled_.begin(), pass_sampled_.end(), texture->image.image) != pass_sampled_.end()) {
+                    const Texture old = *texture;
+                    *texture = Texture{};
+                    texture = TextureImage(key, hd_w, hd_h, mip_levels);
+                    if (!texture || !texture->image.image) {
+                        if (texture) *texture = old;
+                        else textures_[key] = old;
+                        texture = &textures_[key];
+                    } else {
+                        texture->replaced = old.replaced;
+                        texture->last_used = old.last_used;
+                        RetireTexture(old);
+                        ++g_renamed;
+                    }
+                }
+                texture->replacement = 0;
+                texture->replaced = 0x100u | ((mip_levels - 1u) << 9);
+                Image& t = texture->image;
+                const VkDescriptorSet decode_dst = TextureStorageSet(upscale_a_);
+                RecordBeside(t.image, d.clut != nullptr, [&](VkCommandBuffer cmd) {
+                    MemoryBarrier(cmd);
+                    if (d.clut) {
+                        vkCmdUpdateBuffer(cmd, clut_, 0, 1024, d.clut);
+                        MemoryBarrier(cmd);
+                    }
+                    drawn_ = DrawState{};
+                    // Step 1: decode native level 0 into upscale_a_.
+                    Transition(cmd, upscale_a_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    const VkDescriptorSet dsets[2] = {swizzle_set_, decode_dst};
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decode_image_pipeline_);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, swizzle_image_layout_, 0, 2, dsets, 0,
+                                            nullptr);
+                    DecodeParams dp{d.tbp, d.tbw, d.psm, d.tw, d.th, d.wms, d.wmt, d.minu, d.maxu, d.minv, d.maxv,
+                                    d.texa_lo, d.ta1, d.csa};
+                    vkCmdPushConstants(cmd, swizzle_image_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dp, &dp);
+                    ++g_dispatches;
+                    vkCmdDispatch(cmd, (d.tw + 7) / 8, (d.th + 7) / 8, 1);
+
+                    // Step 2: 2x neural/edge-aware upscale pass 1 (upscale_a_ -> upscale_b_).
+                    const std::uint32_t wrap_x = d.wms == 0 ? 1u : 0u;
+                    const std::uint32_t wrap_y = d.wmt == 0 ? 1u : 0u;
+                    Transition(cmd, upscale_a_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    Transition(cmd, upscale_b_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upscale_pipeline_);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upscale_layout_, 0, 1,
+                                            &upscale_set_ab_, 0, nullptr);
+                    UpscaleParams up{d.tw, d.th, d.tw * 2, d.th * 2, wrap_x, wrap_y, 1.0f};
+                    vkCmdPushConstants(cmd, upscale_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof up, &up);
+                    ++g_dispatches;
+                    vkCmdDispatch(cmd, (up.dst_w + 7) / 8, (up.dst_h + 7) / 8, 1);
+
+                    Image* cur = &upscale_b_;
+                    Image* other = &upscale_a_;
+                    bool cur_is_b = true;
+
+                    // Step 3: if 4x, second 2x neural/edge-aware pass (upscale_b_ -> upscale_a_).
+                    if (up_scale == 4) {
+                        Transition(cmd, upscale_b_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        Transition(cmd, upscale_a_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upscale_layout_, 0, 1,
+                                                &upscale_set_ba_, 0, nullptr);
+                        UpscaleParams up2{d.tw * 2, d.th * 2, hd_w, hd_h, wrap_x, wrap_y, 0.75f};
+                        vkCmdPushConstants(cmd, upscale_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof up2, &up2);
+                        ++g_dispatches;
+                        vkCmdDispatch(cmd, (hd_w + 7) / 8, (hd_h + 7) / 8, 1);
+                        cur = &upscale_a_;
+                        other = &upscale_b_;
+                        cur_is_b = false;
+                    }
+
+                    // Step 4: copy mip 0 into target image and build alpha-weighted mipmap chain.
+                    Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    Transition(cmd, *cur, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkImageCopy copy{};
+                    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.extent = {hd_w, hd_h, 1};
+                    vkCmdCopyImage(cmd, cur->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+                    if (mip_levels > 1) {
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upscale_mip_pipeline_);
+                        std::uint32_t cw = hd_w, ch = hd_h;
+                        for (std::uint32_t level = 1; level < mip_levels; ++level) {
+                            const std::uint32_t mw = std::max(1u, cw >> 1), mh = std::max(1u, ch >> 1);
+                            Transition(cmd, *cur, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            Transition(cmd, *other, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            const VkDescriptorSet set = cur_is_b ? upscale_set_ba_ : upscale_set_ab_;
+                            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upscale_layout_, 0, 1, &set, 0,
+                                                    nullptr);
+                            UpscaleParams mp{cw, ch, mw, mh, 0, 0, 0.0f};
+                            vkCmdPushConstants(cmd, upscale_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof mp, &mp);
+                            ++g_dispatches;
+                            vkCmdDispatch(cmd, (mw + 7) / 8, (mh + 7) / 8, 1);
+                            Transition(cmd, *other, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+                            VkImageCopy mcopy{};
+                            mcopy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                            mcopy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+                            mcopy.extent = {mw, mh, 1};
+                            vkCmdCopyImage(cmd, other->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.image,
+                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &mcopy);
+                            std::swap(cur, other);
+                            cur_is_b = !cur_is_b;
+                            cw = mw;
+                            ch = mh;
+                        }
+                    }
+                    g_.Mark(cmd, kProfDecode);
+                    Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                });
+                return;
+            }
+        }
+    }
     // Mipmap levels below level 0, each at the left edge (gs.frag's Texel); a texture without its own, the ones
     // asked for made from level 0 (auto_levels: mipgen.comp, after the decode).
     const std::uint32_t levels = std::min(7u, std::max(1u, d.levels));
@@ -3904,6 +4188,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
         }
     }
     texture->replacement = 0;
+    texture->replaced = 0;
     Image& t = texture->image;
     // Straight into the image where it can be (see decode_image_pipeline_):
     // one barrier for what wrote local memory and the CLUT before, the
@@ -4270,12 +4555,14 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
 
 void VulkanGsRenderer::RetireTexture(Texture texture) {
     texture.replacement = 0;
+    texture.replaced = 0;
     // Recorded draws may still sample it: it goes after they have run - into
     // the pool, or away.
     if (texture.image.image && pooled_textures_ < kPooledTextures) {
         ++pooled_textures_;
         g_.AfterSubmit([this, texture] {
-            texture_pool_[std::uint64_t(texture.image.width) << 32 | texture.image.height].push_back(texture);
+            texture_pool_[TexturePoolKey(texture.image.width, texture.image.height, texture.image.levels)].push_back(
+                texture);
         });
         return;
     }
@@ -5390,6 +5677,8 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     for (auto& [size, list] : texture_pool_)
         for (Texture& texture : list) DestroyImage(texture.image);
     DestroyImage(blank_.image);
+    DestroyImage(upscale_a_);
+    DestroyImage(upscale_b_);
     for (auto& [size, copy] : feedbacks_) DestroyImage(copy);
     for (auto& [id, replacement] : replacements_) DestroyImage(replacement.image);      // (a texture pack's)
     for (VkDeviceMemory block : image_blocks_) vkFreeMemory(g_.device, block, nullptr);     // (ImageMemory's)
@@ -5447,15 +5736,16 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     if (shuffle_layout_) vkDestroyPipelineLayout(g_.device, shuffle_layout_, nullptr);
     if (shuffle_) vkDestroyShaderModule(g_.device, shuffle_, nullptr);
     // The swizzle and decode to and from images, the memory patch, depth out and back.
-    for (VkPipeline p : {swizzle_image_pipeline_, decode_image_pipeline_, mipgen_pipeline_, patch_pipeline_,
-                         swizzle_depth_pipeline_, depth_load_pipeline_})
+    for (VkPipeline p : {swizzle_image_pipeline_, decode_image_pipeline_, mipgen_pipeline_, upscale_pipeline_,
+                         upscale_mip_pipeline_, patch_pipeline_, swizzle_depth_pipeline_, depth_load_pipeline_})
         if (p) vkDestroyPipeline(g_.device, p, nullptr);
-    for (VkPipelineLayout l : {swizzle_image_layout_, patch_layout_, swizzle_depth_layout_, depth_load_layout_})
+    for (VkPipelineLayout l : {swizzle_image_layout_, upscale_layout_, patch_layout_, swizzle_depth_layout_, depth_load_layout_})
         if (l) vkDestroyPipelineLayout(g_.device, l, nullptr);
-    for (VkShaderModule m : {swizzle_image_, decode_image_, mipgen_, patch_, swizzle_depth_, depth_load_vert_, depth_load_frag_})
+    for (VkShaderModule m : {swizzle_image_, decode_image_, mipgen_, upscale_, upscale_mip_, patch_, swizzle_depth_, depth_load_vert_, depth_load_frag_})
         if (m) vkDestroyShaderModule(g_.device, m, nullptr);
-    for (VkDescriptorSetLayout l : {image_set_layout_, depth_set_layout_})
+    for (VkDescriptorSetLayout l : {image_set_layout_, depth_set_layout_, upscale_set_layout_})
         if (l) vkDestroyDescriptorSetLayout(g_.device, l, nullptr);
+    if (upscale_pool_) vkDestroyDescriptorPool(g_.device, upscale_pool_, nullptr);
     if (storage_pool_) vkDestroyDescriptorPool(g_.device, storage_pool_, nullptr);
     for (auto& format : swizzle_image_specialised_)
         for (auto& direction : format)
