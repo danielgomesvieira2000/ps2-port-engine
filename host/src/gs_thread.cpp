@@ -75,6 +75,8 @@ constexpr u32 kVertexWords = sizeof(gs::Vertex) / 4;
 static_assert(sizeof(gs::Vertex) % 4 == 0, "a vertex is whole words");
 
 std::atomic<u64> g_gs_busy_us{0};       // the GS thread at work, not waiting for more (--frame-times)
+std::atomic<u64> g_gs_frames_submitted{0};
+std::atomic<u64> g_gs_frames_completed{0};
 
 // GsFrame's work, on the GS thread at the frame's place in the stream.
 std::function<void(u64)> g_frame_handler;
@@ -337,10 +339,16 @@ u64 Value(const u32* at) { return u64(at[0]) | u64(at[1]) << 32; }
 
 void FrameEnd(const u32* e) {
     gs::TheGs().RecordBlank();          // (a capture's replay.bin: the frames apart)
-    if (!g_frame_handler) return;
+    if (!g_frame_handler) {
+        g_gs_frames_completed.fetch_add(1, std::memory_order_release);
+        WakeBlankTimer();
+        return;
+    }
     const u64 frame = Value(e + 1);
     const u64 took = g_hitch ? ClockNs() : 0;
     g_frame_handler(frame);
+    g_gs_frames_completed.fetch_add(1, std::memory_order_release);
+    WakeBlankTimer();
     if (g_hitch) HitchFrame(frame, took, ClockNs());
 }
 
@@ -636,6 +644,7 @@ u64 SteadyNowNs() {
 }
 
 u64 FrameDue(u64 frame) {
+    if (BlankUnlocked()) return SteadyNowNs();
     // The delay each frame came with, the longest of the last 120 (two
     // seconds: a race's heavy moments come together) the one
     // every frame keeps to (and half a millisecond more), so frames go out
@@ -688,9 +697,16 @@ u64 FrameDue(u64 frame) {
 
 u64 GsBusyMicroseconds() { return g_gs_busy_us.load(std::memory_order_relaxed); }
 
+u64 GsFramesInFlight() {
+    const u64 sub = g_gs_frames_submitted.load(std::memory_order_acquire);
+    const u64 done = g_gs_frames_completed.load(std::memory_order_acquire);
+    return sub > done ? sub - done : 0;
+}
+
 bool GsFrame(u64 frame) {
     if (!g_frame_handler) return false;
     if (!OnVif1Worker()) {
+        g_gs_frames_submitted.fetch_add(1, std::memory_order_release);
         // The frame's vertical blank as the timer had it: frames a period
         // apart however late the EE took each (a long loop runs on to its
         // next loop head first).
@@ -710,6 +726,8 @@ bool GsFrame(u64 frame) {
     }
     if (!g_feed) {
         g_frame_handler(frame);
+        g_gs_frames_completed.fetch_add(1, std::memory_order_release);
+        WakeBlankTimer();
         return true;
     }
     u32* e = g_feed->Reserve(3);

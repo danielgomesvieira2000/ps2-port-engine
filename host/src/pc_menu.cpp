@@ -125,14 +125,24 @@ const std::vector<Choice>& Choices() {
          "PACING", {"ON", "OFF"}, "Frame pacing: pictures shown at an even pace."},
         // FRAME RATE (high_fps.h): a game at 30 pictures a second has 30
         // among its rates; one at 60 does not (the row its own, below).
-        {"Frame rate", {"30", "60", "120", "display"}, {"30 (the game's)", "60", "120", "The screen's"},
+        {"Frame rate", {"30", "60", "120", "144", "display", "unlocked"},
+         {"30 (the game's)", "60", "120", "144", "The screen's", "Unlocked"},
          [] { return Setting("frame_rate", "30"); },
-         [](const std::string& v) { SetSetting("frame_rate", v); },
-         "FRAME RATE", {"30", "60", "120", "DISPLAY"}, "Pictures a second; the game still steps at its own pace."},
-        {"Frame rate ", {"60", "120", "display"}, {"60 (the game's)", "120", "The screen's"},
+         [](const std::string& v) {
+             SetSetting("frame_rate", v);
+             SetWindowKeepRefresh(v == "144" || v == "display" || v == "unlocked");
+         },
+         "FRAME RATE", {"30", "60", "120", "144", "DISPLAY", "UNLOCKED"},
+         "Pictures a second; the game still steps at its own pace."},
+        {"Frame rate ", {"60", "120", "144", "display", "unlocked"},
+         {"60 (the game's)", "120", "144", "The screen's", "Unlocked"},
          [] { return Setting("frame_rate", "60"); },
-         [](const std::string& v) { SetSetting("frame_rate", v); },
-         "FRAME RATE", {"60", "120", "DISPLAY"}, "Pictures a second; the game still steps at its own pace."},
+         [](const std::string& v) {
+             SetSetting("frame_rate", v);
+             SetWindowKeepRefresh(v == "144" || v == "display" || v == "unlocked");
+         },
+         "FRAME RATE", {"60", "120", "144", "DISPLAY", "UNLOCKED"},
+         "Pictures a second; the game still steps at its own pace."},
         {"HD textures", {"on", "off"}, {"On", "Off"},
          [] { return OnOff(texture_pack::UpscaleEnabled()); },
          [](const std::string& v) {

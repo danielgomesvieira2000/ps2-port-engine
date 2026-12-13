@@ -3456,7 +3456,8 @@ void PresentWaiting() {
     if (!g_present_waits) return;
     g_present_waits = false;
     if (ps2gpu::Display* display = WindowDisplay()) {
-        const bool pace = !VirtualClock() && (g_between || SettingOn("frame_pacing", FramePacingDefault()));    // (PC SETTINGS)
+        const bool pace = !VirtualClock() && !BlankUnlocked() &&
+                          (g_between || SettingOn("frame_pacing", FramePacingDefault()));    // (PC SETTINGS)
         // (Its blank, for the GPU's done time: the locked blanks' lead, NoteGpuDone.)
         if (!pace && !VirtualClock()) display->SetPresentTag(FrameEndedNs(g_present_frame));
         const u64 due = pace ? FrameDue(g_present_frame) : 0;

@@ -46,13 +46,20 @@ namespace {
 HighFpsGame g_game;
 bool g_configured = false;
 
-// The pictures a second while above 60 (0: not), and the steps one blank
-// moves the game's time on.
+// The pictures a second while above 60 (0: not; g_unlocked: uncapped), and
+// the steps one blank moves the game's time on.
+constexpr double kUnlocked = -1.0;
 double g_rate = 0.0;
+bool g_unlocked = false;
 double g_per_picture = 1.0;
-// The steps asked for: each blank adds g_per_picture; past 1 the game's next
-// frame steps, and 1 is taken off (HighFpsSteps).
+// The steps asked for: each blank adds g_per_picture (or wall-clock elapsed
+// steps in real-clock mode); past 1 the game's next frame steps, and 1 is
+// taken off (HighFpsSteps).
 double g_time = 1.0;
+u64 g_last_step_clock_ns = 0;
+std::chrono::steady_clock::time_point g_last_frame_at{};
+bool Active() { return g_unlocked || g_rate > 0.0; }
+bool UseRealClockSteps() { return !VirtualClock() && (g_unlocked || g_game.real_clock_steps); }
 // How far the picture is behind the last step the game ran (see above), and
 // the picture's place between its last two steps: 1 less that.
 double g_behind = 0.0;
@@ -127,30 +134,15 @@ double RiseMs() {
 int g_looks = 0;                        // looks since the rate changed
 u64 g_late_seen = 0;                    // LatePictures at the last look
 
-/* FRAME RATE, as pictures a second (60: none above the game's own):
-   PS2HOST_FRAME_RATE, else the setting - 120, or "display", the screen's
-   refresh (up to 240; 60 where it is not known or below 90) - never above
-   the screen's refresh. */
+/* FRAME RATE, as pictures a second (60: none above the game's own;
+   kUnlocked: uncapped): PS2HOST_FRAME_RATE, else the setting - "60", "120",
+   "144", "display" (the screen's refresh, up to 240; 60 where not known or
+   below 90), or "unlocked" (no FPS cap). */
 /* The game's own picture rate: 60 for a game that steps each blank, 30 for
    one that steps every second one. */
 double Own() { return 60.0 * g_game.steps_per_blank; }
 
 double Wanted() {
-    static const char* env = std::getenv("PS2HOST_FRAME_RATE");
-    const std::string rate = env ? std::string(env) : Setting("frame_rate", g_game.default_rate);
-    double hz = rate == "display" ? double(WindowRefreshRate()) : std::atof(rate.c_str());
-    // On a VRR screen (WindowVrr), DISPLAY 3% under its refresh (139 on 144,
-    // 160 on 165): at the very top of its range a picture a little early
-    // waits for the next refresh as with a fixed one, and the queue behind it.
-    if (rate == "display" && WindowVrr()) hz = std::floor(hz * 0.97);
-    // Never above the screen's refresh: a picture more than it shows is drawn
-    // and thrown away (MAILBOX keeps the newest), its input no newer - the
-    // game steps at its own rate. 120 on a 60 Hz screen (a fullscreen mode
-    // 60 divides) was twice the work for nothing - at 3x the GS thread full,
-    // pictures 70 ms behind. (A rate within 2% of it is its.)
-    const double screen = double(WindowRefreshRate());
-    if (screen > 0.0 && hz > screen * 1.02) hz = WindowVrr() ? std::floor(screen * 0.97) : screen;
-    double want = hz >= 1.5 * Own() ? std::min(hz, 240.0) : Own();
     // PS2HOST_HIGH_FPS_FROM=<frame>: 60 until then (a scripted run's test:
     // its presses land as at 60, and the same screen at 60 and above is
     // compared at the same times).
@@ -160,10 +152,25 @@ double Wanted() {
         const std::string set = Setting("high_fps_from", "");
         return e ? std::strtoull(e, nullptr, 10) : set.empty() ? 0ull : std::strtoull(set.c_str(), nullptr, 10);
     }();
-    if (FrameNumber() < from) want = Own();
+    if (FrameNumber() < from) return Own();
     // Minimised: pictures nobody sees - the game's own rate (at 144 a race
     // took 2 cores, at 60 0.7), back up when the window is.
-    if (WindowMinimized()) want = Own();
+    if (WindowMinimized()) return Own();
+    static const char* env = std::getenv("PS2HOST_FRAME_RATE");
+    const std::string rate = env ? std::string(env) : Setting("frame_rate", g_game.default_rate);
+    if (rate == "unlocked" || rate == "unlimited" || rate == "uncapped") return kUnlocked;
+    double want = Own();
+    if (rate == "display") {
+        double hz = double(WindowRefreshRate());
+        // On a VRR screen (WindowVrr), DISPLAY 3% under its refresh (139 on 144,
+        // 160 on 165): at the very top of its range a picture a little early
+        // waits for the next refresh as with a fixed one, and the queue behind it.
+        if (WindowVrr()) hz = std::floor(hz * 0.97);
+        want = hz >= 1.5 * Own() ? std::min(hz, 240.0) : Own();
+    } else {
+        const double hz = std::atof(rate.c_str());
+        want = hz >= 1.5 * Own() ? std::min(hz, 1000.0) : Own();
+    }
     return g_cap > 0.0 ? std::min(want, g_cap) : want;
 }
 
@@ -189,6 +196,7 @@ void KeepUp() {
    120, 180, 240) as SetFastForward's multiple, exact; another (144, 165) at
    its own rate. The steps a blank moves the game's time on. */
 double Pace(double hz) {
+    SetBlankUnlocked(false);
     const int multiple = std::max(int(hz / 60.0 + 0.5), 1);
     if (std::fabs(hz - 60.0 * multiple) < multiple) {
         SetBlankRate(0.0);
@@ -673,6 +681,7 @@ void Reset() {
     g_stepped.clear();
     g_stepped_before.clear();
     g_time = 1.0;
+    g_last_step_clock_ns = 0;
     g_behind = 0.0;
     g_counted = false;
 }
@@ -697,25 +706,28 @@ void HighFpsFrameStart() { PutBack(); }
 
 bool HighFpsFrameSteps(u32 steps_so_far, unsigned blanks) {
     g_blanks_since = 0;
+    g_last_frame_at = std::chrono::steady_clock::now();
     ++g_frames;
-    if (g_rate > 0.0) KeepUp();
+    if (g_rate > 0.0 && !g_unlocked && g_game.adaptive_cap) KeepUp();
     g_frame_steps = g_counted ? steps_so_far - g_step_count : 1;
     g_frame_blanks = blanks;
     g_step_count = steps_so_far;
     g_counted = true;
-    if (g_rate > 0.0) {
-        g_behind += double(g_frame_steps) - g_per_picture * std::max(1u, blanks);
-        if (g_behind >= 1.0) g_behind -= std::floor(g_behind);
-        if (g_behind < 0.0) g_behind = 0.0;
-        g_picture_time = float(1.0 - g_behind);
+    if (Active()) {
+        if (!UseRealClockSteps()) {
+            g_behind += double(g_frame_steps) - g_per_picture * std::max(1u, blanks);
+            if (g_behind >= 1.0) g_behind -= std::floor(g_behind);
+            if (g_behind < 0.0) g_behind = 0.0;
+            g_picture_time = float(1.0 - g_behind);
+        }
     } else {
         g_picture_time = 1.0f;
     }
-    return !(g_rate > 0.0 && g_frame_steps == 0);
+    return !(Active() && g_frame_steps == 0);
 }
 
 void HighFpsStepped() {
-    if (g_rate > 0.0) {
+    if (Active()) {
         TakeDown();
         Measure();
         LogBlends();
@@ -763,33 +775,49 @@ void HighFpsPicture() {
     const bool running = Running();
     if (!running) g_cap = 0.0;          // (the next run tries the setting's rate again)
     const double want = running ? Wanted() : Own();
-    const double now = g_target > 0.0 ? g_target : g_rate > 0.0 ? g_rate : Own();
+    const double now = g_unlocked ? kUnlocked : g_target > 0.0 ? g_target : g_rate > 0.0 ? g_rate : Own();
+    const bool want_above = (want == kUnlocked) || (want > Own());
     differing = std::fabs(want - now) >= 0.5 ? differing + 1 : 0;
-    if (differing >= (want > Own() ? 1 : g_game.settle)) {
+    if (differing >= (want_above ? 1 : g_game.settle)) {
         differing = 0;
-        std::fprintf(stderr, "[high fps] %.0f pictures a second\n", want);
         PutBack();
         Reset();
         g_sampled = 0;
         g_looks = 0;
-        if (want > Own()) {
+        if (want == kUnlocked) {
+            std::fprintf(stderr, "[high fps] unlocked pictures a second\n");
+            g_target = 0.0;
+            g_unlocked = true;
+            g_rate = 0.0;
+            g_per_picture = g_game.steps_per_blank / 4.0;   // deterministic virtual-time rate (240 Hz)
+            g_last_frame_at = std::chrono::steady_clock::now();
+            SetFastForward(1);
+            SetBlankRate(0.0);
+            SetBlankUnlocked(true);
+        } else if (want > Own()) {
+            std::fprintf(stderr, "[high fps] %.0f pictures a second\n", want);
             // From the game's own rate: rising to it (Rise).
-            const bool rising = g_rate <= 0.0 && RiseMs() > 0.0;
+            const bool rising = !Active() && g_game.adaptive_cap && RiseMs() > 0.0;
+            g_unlocked = false;
+            SetBlankUnlocked(false);
             g_target = rising ? want : 0.0;
             g_rise_from = std::chrono::steady_clock::now();
             g_rise_new = rising;
             g_rate = rising ? Own() + (want - Own()) / 8.0 : want;
             g_per_picture = Pace(g_rate);
         } else {
+            std::fprintf(stderr, "[high fps] %.0f pictures a second\n", want);
+            g_unlocked = false;
             g_target = 0.0;
             g_rate = 0.0;
             g_per_picture = 1.0;
+            SetBlankUnlocked(false);
             SetBlankRate(0.0);
             SetFastForward(1);
         }
     }
-    Rise();
-    if (g_rate > 0.0 && Blend()) {
+    if (!g_unlocked) Rise();
+    if (Active() && Blend()) {
         PutBack();
         PlaceBetween(g_picture_time);
         Poke();
@@ -798,7 +826,30 @@ void HighFpsPicture() {
 }
 
 int HighFpsSteps(unsigned blanks, int most) {
-    if (g_rate <= 0.0) return -1;
+    if (!Active()) return -1;
+    if (UseRealClockSteps()) {
+        const u64 now_ns = ClockNs();
+        if (g_last_step_clock_ns == 0 || now_ns < g_last_step_clock_ns) {
+            g_last_step_clock_ns = now_ns;
+            g_time = 1.0;
+        } else {
+            const double dt_ns = std::min(double(now_ns - g_last_step_clock_ns), 100e6);
+            g_last_step_clock_ns = now_ns;
+            const double step_period_ns = 1e9 / (kStepRate * g_game.steps_per_blank);
+            g_time += dt_ns / step_period_ns;
+        }
+        int steps = 0;
+        while (g_time >= 1.0 - 1e-6) {
+            g_time -= 1.0;
+            ++steps;
+        }
+        if (steps > most) {
+            steps = most;
+            g_time = 0.0;
+        }
+        g_picture_time = float(std::clamp(g_time, 0.0, 1.0));
+        return steps;
+    }
     g_time += g_per_picture * std::max(1u, blanks);
     int steps = 0;
     while (g_time > 1.0 + 1e-6) {
@@ -813,25 +864,42 @@ int HighFpsSteps(unsigned blanks, int most) {
 }
 
 void HighFpsBlank() {
-    if (g_rate <= 0.0 || ++g_blanks_since <= g_game.gone * std::max(1, int(g_rate / 60.0 + 0.5))) return;
+    if (!Active()) return;
+    if (g_unlocked && !VirtualClock()) {
+        if (g_last_frame_at.time_since_epoch().count() == 0) return;
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_last_frame_at).count();
+        const double limit_ms = double(std::max(1, g_game.gone)) * 16.683;
+        if (elapsed_ms <= limit_ms) return;
+        HighFpsLeave("the game's frames stopped");
+        return;
+    }
+    const int scale = g_unlocked ? 4 : std::max(1, int(g_rate / 60.0 + 0.5));
+    if (++g_blanks_since <= g_game.gone * scale) return;
     HighFpsLeave("the game's frames stopped");
 }
 
 void HighFpsLeave(const char* why) {
-    if (g_rate <= 0.0) return;
+    if (!Active()) return;
     std::fprintf(stderr, "[high fps] %.0f pictures a second (%s)\n", Own(), why);
     g_cap = 0.0;
     g_target = 0.0;
     g_placed.clear();
     for (CameraValues& v : g_cameras) v.placing = false;
+    g_unlocked = false;
     g_rate = 0.0;
     g_per_picture = 1.0;
     Reset();
+    SetBlankUnlocked(false);
     SetBlankRate(0.0);
     SetFastForward(1);
 }
 
-double HighFpsRate() { return g_rate; }
+double HighFpsRate() { return g_unlocked ? kUnlocked : g_rate; }
+
+bool HighFpsUnlocked() { return g_unlocked; }
+
+bool HighFpsActive() { return Active(); }
 
 float HighFpsPictureTime() { return g_picture_time; }
 

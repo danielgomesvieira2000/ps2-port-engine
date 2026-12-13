@@ -49,6 +49,11 @@ namespace ps2host {
 // for "exclusive" (the "fullscreen_mode" setting): a mode 60 divides evenly,
 // taken by switching the screen - a black flicker, and lost on a click on
 // another screen. Always the screen's own for DISPLAY's frame rate and VRR.
+static bool FrameRateKeepsRefresh() {
+    const std::string r = Setting("frame_rate", "60");
+    return r == "144" || r == "display" || r == "unlocked" || r == "unlimited" || r == "uncapped";
+}
+
 static bool KeepRefresh(bool display_rate) {
     return display_rate || SettingOn("vrr") || Setting("fullscreen_mode", "borderless") != "exclusive";
 }
@@ -362,7 +367,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         Note("window", std::string("window: ") + api + " on " + g_display->Describe() + why_not);
         g_display->SetVrr(SettingOn("vrr"));
         g_display->SetGpuBoost(SettingOn("gpu_boost", true));      // (the GPU's clocks kept up)
-        g_display->SetKeepRefresh(KeepRefresh(Setting("frame_rate", "60") == "display"));
+        g_display->SetKeepRefresh(KeepRefresh(FrameRateKeepsRefresh()));
         if (SettingOn("fullscreen")) g_display->SetFullscreen(true);
         ApplyCursorArt();
         g_display->SetPresentObserver([](std::uint64_t due_ns, std::uint64_t shown_ns, bool dropped) {
@@ -379,9 +384,9 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
             // after the one before (the one before shown again meanwhile).
             static std::uint64_t last_shown = 0;
             if (dropped) {
-                g_late_pictures.fetch_add(1, std::memory_order_relaxed);
+                if (!BlankUnlocked()) g_late_pictures.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if (last_shown && shown_ns - last_shown > BlankPeriodNs() * 3 / 2)
+                if (!BlankUnlocked() && last_shown && shown_ns - last_shown > BlankPeriodNs() * 3 / 2)
                     g_late_pictures.fetch_add(1, std::memory_order_relaxed);
                 last_shown = shown_ns;
             }
@@ -1179,7 +1184,7 @@ void SetWindowVrr(bool on) {
 #ifdef PS2HOST_VULKAN
     if (g_display) {
         g_display->SetVrr(on);
-        g_display->SetKeepRefresh(KeepRefresh(Setting("frame_rate", "60") == "display"));
+        g_display->SetKeepRefresh(KeepRefresh(FrameRateKeepsRefresh()));
     }
 #endif
 }

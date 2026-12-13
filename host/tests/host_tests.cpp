@@ -22,6 +22,7 @@
 #include "ps2host/gs.h"
 #include "ps2host/bindings.h"
 #include "ps2host/custom_songs.h"
+#include "ps2host/high_fps.h"
 #include "ps2host/host.h"
 #include "ps2host/hud.h"
 #include "ps2host/iop_sound.h"
@@ -2736,8 +2737,73 @@ void DiscSha256AndVerifyBoot() {
           "bad boot executable checksum rejected");
 }
 
+void HighFpsCapsAndUnlocked() {
+    ps2host::HighFpsGame game;
+    game.steps_per_blank = 1.0;
+    game.default_rate = "60";
+    game.adaptive_cap = false;
+    game.real_clock_steps = false;
+    ps2host::HighFpsConfigure(game);
+    Check(ps2host::HighFpsOwnRate() == 60.0, "HighFpsOwnRate reports 60");
+
+    // 60: inactive, steps return -1, blank unlocked off.
+    ps2host::SetSetting("frame_rate", "60");
+    ps2host::HighFpsFrameSteps(1, 1);
+    ps2host::HighFpsPicture();
+    Check(!ps2host::HighFpsActive() && !ps2host::HighFpsUnlocked(), "60 leaves high fps inactive");
+    Check(ps2host::HighFpsSteps(1, 4) == -1, "60 returns -1 from HighFpsSteps");
+    Check(!ps2host::BlankUnlocked(), "60 keeps BlankUnlocked false");
+
+    // 120: 2x fast-forward, half step per picture.
+    ps2host::SetSetting("frame_rate", "120");
+    ps2host::HighFpsFrameSteps(2, 1);
+    ps2host::HighFpsPicture();
+    Check(ps2host::HighFpsActive() && !ps2host::HighFpsUnlocked(), "120 activates capped high fps");
+    Check(ps2host::HighFpsRate() == 120.0, "120 rate is 120");
+    Check(ps2host::FastForward() == 2 && !ps2host::BlankUnlocked(), "120 sets FastForward=2");
+    int steps120 = 0;
+    for (int i = 0; i < 20; ++i) {
+        int s = ps2host::HighFpsSteps(1, 4);
+        steps120 += s;
+        ps2host::HighFpsFrameSteps(u32(2 + steps120), 1);
+    }
+    Check(steps120 == 10, "120 steps 10 times in 20 pictures");
+
+    // 144: explicit blank rate 144 Hz, ~59.94/144 steps per picture.
+    ps2host::SetSetting("frame_rate", "144");
+    ps2host::HighFpsFrameSteps(13, 1);
+    ps2host::HighFpsPicture();
+    Check(ps2host::HighFpsActive() && !ps2host::HighFpsUnlocked(), "144 activates capped high fps");
+    Check(ps2host::HighFpsRate() == 144.0, "144 rate is 144");
+    Check(ps2host::FastForward() == 1 && !ps2host::BlankUnlocked(), "144 uses custom blank rate");
+    const u64 p144 = ps2host::BlankPeriodNs();
+    Check(p144 > 6'900'000 && p144 < 7'000'000, "144 blank period is ~6.944 ms");
+    int steps144 = 0;
+    for (int i = 0; i < 144; ++i) {
+        int s = ps2host::HighFpsSteps(1, 4);
+        steps144 += s;
+        ps2host::HighFpsFrameSteps(u32(13 + steps144), 1);
+    }
+    Check(steps144 >= 59 && steps144 <= 61, "144 steps ~60 times in 144 pictures");
+
+    // Unlocked: BlankUnlocked true, HighFpsUnlocked true, rate -1.
+    ps2host::SetSetting("frame_rate", "unlocked");
+    ps2host::HighFpsFrameSteps(80, 1);
+    ps2host::HighFpsPicture();
+    Check(ps2host::HighFpsActive() && ps2host::HighFpsUnlocked(), "unlocked activates unlocked mode");
+    Check(ps2host::HighFpsRate() == -1.0, "unlocked reports sentinel rate -1");
+    Check(ps2host::BlankUnlocked(), "unlocked sets BlankUnlocked true");
+
+    // Leave resets everything cleanly back to 60.
+    ps2host::HighFpsLeave("test");
+    Check(!ps2host::HighFpsActive() && !ps2host::HighFpsUnlocked(), "HighFpsLeave resets active/unlocked");
+    Check(!ps2host::BlankUnlocked() && ps2host::FastForward() == 1, "HighFpsLeave resets blank timer");
+    ps2host::SetSetting("frame_rate", "60");
+}
+
 int main() {
     DiscSha256AndVerifyBoot();
+    HighFpsCapsAndUnlocked();
     GsTouchHighByteUses32RowPages();
     EeFloatDivByZeroSaturates();
     SettingsReadPastAByteOrderMark();

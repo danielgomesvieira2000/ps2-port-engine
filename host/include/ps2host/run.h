@@ -295,8 +295,20 @@ void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter);
 void SetFastForward(unsigned factor);
 /* Real time: vertical blanks at `hz` a second instead of the display's
    59.94 - a game's pictures at a screen's own refresh (a high frame rate's
-   DISPLAY); 0 for the display's again. SetFastForward above 1 comes first. */
+   DISPLAY) or a cap (144); 0 for the display's again. SetFastForward above 1
+   comes first. */
 void SetBlankRate(double hz);
+/* Real time: deliver vertical blanks as fast as the EE and GS finish frames
+   (bounded by frames in flight), with no fixed-rate sleep (UNLOCKED frame
+   rate). */
+void SetBlankUnlocked(bool on);
+bool BlankUnlocked();
+/* Real time: frames submitted to the GS thread that have not yet finished
+   presenting (used to bound latency in unlocked mode). */
+u64 GsFramesInFlight();
+/* Real time: wake the vertical blank timer immediately (called when a blank
+   is consumed or a GS frame finishes while unlocked). */
+void WakeBlankTimer();
 /* Real time, from a guest thread (a game's override): the IOP runs a short
    slice and what it answered is delivered - its replies, due timers, a
    better thread woken - as in the EE's idle wait, so a loading step the game

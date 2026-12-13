@@ -79,6 +79,15 @@ struct HighFpsGame {
     // transform nearest it - how its drawn place went from picture to
     // picture against the camera's.
     std::vector<u32> subjects;
+    // Step down the cap automatically if >5% of pictures are late (KeepUp).
+    // Disabled for unlocked mode; games that use wall-clock step pacing
+    // (real_clock_steps) can turn this off so explicit caps (e.g. 144) stay
+    // at full speed without permanently locking back down to 60.
+    bool adaptive_cap = true;
+    // In real time, accumulate simulation steps from ClockNs() rather than a
+    // fixed per-blank fraction: keeps game speed exact even when actual FPS
+    // varies below a cap (or runs unlocked). Virtual time stays deterministic.
+    bool real_clock_steps = false;
 };
 
 /* The game's, once, at start-up. */
@@ -121,8 +130,15 @@ void HighFpsBlank();
    at the wrong cadence, ran short). */
 void HighFpsLeave(const char* why);
 
-/* Above the game's own rate: the rate (pictures a second; 0 at its own). */
+/* Above the game's own rate: the rate (pictures a second; 0 at its own;
+   -1.0 when unlocked). */
 double HighFpsRate();
+
+/* True when the high frame rate is currently unlocked (no fixed FPS cap). */
+bool HighFpsUnlocked();
+
+/* True when running above the game's own rate (either capped or unlocked). */
+bool HighFpsActive();
 
 /* Where the picture drawn now is between the game's last two steps (1: as
    the last left it) - for a game that makes its pictures between steps

@@ -372,6 +372,7 @@ std::thread& TimerThread() {
 }
 void StopTimer() {
     g_timer_stop = true;
+    WakeBlankTimer();
     if (TimerThread().joinable()) TimerThread().join();
 }
 
@@ -400,6 +401,7 @@ bool TakeVblank(Scheduler& s) {
     while (owed && !s.vblank_owed.compare_exchange_weak(owed, owed - 1)) {
     }
     if (owed) s.vblank_due = true;
+    WakeBlankTimer();
     return true;
 }
 
@@ -419,6 +421,8 @@ bool TakeVblank(Scheduler& s) {
 // millisecond.
 std::atomic<unsigned> g_fast_forward{1};    // SetFastForward
 std::atomic<s64> g_blank_period_ns{0};      // SetBlankRate (0: the display's)
+std::atomic<bool> g_blank_unlocked{false};  // SetBlankUnlocked
+std::atomic<u32> g_blank_wake_seq{0};       // WakeBlankTimer
 std::atomic<u64> g_fast_until{0};           // SetFastUntil: blanks faster before this frame...
 std::atomic<unsigned> g_fast_until_factor{8};   // ...this many times
 std::atomic<int> g_interrupt_waits{0};      // InterruptWait
@@ -507,6 +511,7 @@ std::atomic<u64> g_refresh_lead{0};             // SetRefreshLead
    "refresh_lock" setting (on by default) unless VRR's on (its refresh
    follows the pictures). Looked at every few hundred blanks. */
 bool RefreshLockWanted() {
+    if (g_blank_unlocked.load(std::memory_order_relaxed)) return false;
     static const char* env = std::getenv("PS2HOST_REFRESH_LOCK");
     if (env) return env[0] == '1';
     static unsigned looks = 0;
@@ -552,13 +557,38 @@ std::chrono::steady_clock::duration LockedStep(std::chrono::steady_clock::durati
         std::chrono::nanoseconds(std::llround(step)));
 }
 
+// In real time with unlocked blanks, deliver a vertical blank as soon as the
+// EE finishes its frame and reaches a wait point, bounded by at most two GS
+// frames in flight so latency stays low.
+bool TryDeliverUnlockedBlank(Scheduler& s) {
+    if (!g_blank_unlocked.load(std::memory_order_acquire)) return false;
+    if (GsFramesInFlight() >= 2) return false;
+    const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count());
+    g_last_vblank_ns.store(now_ns, std::memory_order_relaxed);
+    s.vblank_due.store(true, std::memory_order_release);
+    return true;
+}
+
 void VblankTimer() {
     using clock = std::chrono::steady_clock;
     const auto period = std::chrono::microseconds(16683);      // NTSC, 59.94 Hz
     const auto margin = std::chrono::microseconds(700);    // the precise sleep's (SleepUntil), then a spin
     auto next = clock::now() + period;
     u64 period_seen = BlankPeriodNs();
+    bool was_unlocked = false;
     while (!StopRequested() && !g_timer_stop) {
+        const bool unlocked = g_blank_unlocked.load(std::memory_order_relaxed);
+        if (unlocked) {
+            was_unlocked = true;
+            if (g_refresh_locked.load(std::memory_order_relaxed))
+                g_refresh_locked.store(false, std::memory_order_relaxed);
+        } else if (was_unlocked) {
+            was_unlocked = false;
+            next = clock::now() + period;
+            g_refresh_lock.Pull();
+            period_seen = BlankPeriodNs();
+        }
         // The blanks quicker from now (a high frame rate taken up): the one
         // waited for a period of the new rate after the last, not the old
         // rate's - a picture each blank, the first after the change shown
@@ -621,34 +651,49 @@ void VblankTimer() {
             while (clock::now() < wake && !StopRequested() && !g_timer_stop) std::this_thread::yield();
         }
         if (clock::now() >= next) {
-            const auto late = clock::now() - next;
-            if (late > std::chrono::milliseconds(1) && timeline::On())
-                timeline::Instant("blank late (us)", timeline::Now(),
-                                  u64(std::chrono::duration_cast<std::chrono::microseconds>(late).count()));
-            g_last_vblank_ns.store(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count()),
-                                   std::memory_order_relaxed);
-            unsigned factor = g_fast_forward.load(std::memory_order_relaxed);
-            if (S().frames < g_fast_until.load(std::memory_order_relaxed)) factor = std::max(factor, g_fast_until_factor.load(std::memory_order_relaxed));
-            const s64 own = g_blank_period_ns.load(std::memory_order_relaxed);
-            next += LockedStep(factor > 1 ? clock::duration(period / factor)
-                               : own > 0  ? std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(own))
-                                          : clock::duration(period),
-                               next);
-            if (clock::now() >= next + period) {        // a stall: start again from now
-                next = clock::now() + period;
-                g_refresh_lock.Pull();
-            }
-            if (g_hitch_blanks && !s.vblank_due.load())
-                g_blank_due_ns.store(ClockNs(), std::memory_order_relaxed);
-            if (s.vblank_due.exchange(true)) {
-                if (s.vblank_owed.load() < kOwedVblanks) s.vblank_owed.fetch_add(1);
-                else {
-                    g_lost_vblanks.fetch_add(1, std::memory_order_relaxed);
-                    timeline::BlankLost();
+            const auto now = clock::now();
+            const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+            const u64 last_ns = g_last_vblank_ns.load(std::memory_order_relaxed);
+            if (g_blank_unlocked.load(std::memory_order_relaxed) && last_ns && now_ns >= last_ns &&
+                now_ns - last_ns < 16'683'000ull) {
+                // Unlocked blanks are delivered right when the EE waits; keep the
+                // timer as a 60 Hz fallback in case a frame stalls mid-render.
+                next = clock::time_point{std::chrono::duration_cast<clock::duration>(
+                    std::chrono::nanoseconds(last_ns + 16'683'000ull))};
+                if (next <= now) next = now + period;
+            } else {
+                const auto late = now - next;
+                if (late > std::chrono::milliseconds(1) && timeline::On())
+                    timeline::Instant("blank late (us)", timeline::Now(),
+                                      u64(std::chrono::duration_cast<std::chrono::microseconds>(late).count()));
+                g_last_vblank_ns.store(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count()),
+                                       std::memory_order_relaxed);
+                unsigned factor = g_fast_forward.load(std::memory_order_relaxed);
+                if (S().frames < g_fast_until.load(std::memory_order_relaxed)) factor = std::max(factor, g_fast_until_factor.load(std::memory_order_relaxed));
+                const s64 own = g_blank_period_ns.load(std::memory_order_relaxed);
+                next += LockedStep(factor > 1 ? clock::duration(period / factor)
+                                   : own > 0  ? std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(own))
+                                              : clock::duration(period),
+                                   next);
+                if (clock::now() >= next + period) {        // a stall: start again from now
+                    next = clock::now() + period;
+                    g_refresh_lock.Pull();
+                }
+                if (g_hitch_blanks && !s.vblank_due.load())
+                    g_blank_due_ns.store(ClockNs(), std::memory_order_relaxed);
+                if (s.vblank_due.exchange(true)) {
+                    if (s.vblank_owed.load() < kOwedVblanks) s.vblank_owed.fetch_add(1);
+                    else {
+                        g_lost_vblanks.fetch_add(1, std::memory_order_relaxed);
+                        timeline::BlankLost();
+                    }
                 }
             }
         }
-        if (timer >= 0 && (!retrying || clock::now() >= timer_at)) s.timer_due = true;
+        if (timer >= 0 && (!retrying || clock::now() >= timer_at)) {
+            s.timer_due = true;
+            WakeBlankTimer();
+        }
         if (lifted::Context* c = s.running.load())
             if (!retrying || s.vblank_due.load() || s.timer_due.load()) SpendBudget(*c);
         TimerTick();
@@ -699,6 +744,18 @@ void LoopHead(lifted::Context& c, u32 address) {
     if (realtime_idle) {
         const auto idle_from = std::chrono::steady_clock::now();
         for (;;) {
+            if (s.vblank_due || s.timer_due || s.current->delivery_requested || StopRequested() ||
+                IopReplyPending())
+                break;
+            if (g_blank_unlocked.load(std::memory_order_acquire)) {
+                if (TryDeliverUnlockedBlank(s)) break;
+                u32 seen = g_blank_wake_seq.load(std::memory_order_acquire);
+                if (g_blank_unlocked.load(std::memory_order_acquire) && GsFramesInFlight() >= 2 &&
+                    !s.vblank_due && !s.timer_due && !s.current->delivery_requested && !StopRequested() &&
+                    !IopReplyPending())
+                    WaitOnAddress(&g_blank_wake_seq, &seen, sizeof seen, 1);
+                continue;
+            }
             u32 seen = g_timer_seq.load(std::memory_order_acquire);
             if (s.vblank_due || s.timer_due || s.current->delivery_requested || StopRequested() ||
                 IopReplyPending())
@@ -764,6 +821,17 @@ void WaitForGuestEvent() {
     if (!s.realtime || s.in_interrupt || !s.current) return;
     const auto idle_from = std::chrono::steady_clock::now();
     for (;;) {
+        if (s.vblank_due || s.timer_due || s.current->delivery_requested || StopRequested() || IopReplyPending())
+            break;
+        if (g_blank_unlocked.load(std::memory_order_acquire)) {
+            if (TryDeliverUnlockedBlank(s)) break;
+            u32 seen = g_blank_wake_seq.load(std::memory_order_acquire);
+            if (g_blank_unlocked.load(std::memory_order_acquire) && GsFramesInFlight() >= 2 &&
+                !s.vblank_due && !s.timer_due && !s.current->delivery_requested && !StopRequested() &&
+                !IopReplyPending())
+                WaitOnAddress(&g_blank_wake_seq, &seen, sizeof seen, 1);
+            continue;
+        }
         u32 seen = g_timer_seq.load(std::memory_order_acquire);
         if (s.vblank_due || s.timer_due || s.current->delivery_requested || StopRequested() || IopReplyPending())
             break;
@@ -777,7 +845,11 @@ void WaitForGuestEvent() {
     if (s.vblank_due || s.timer_due) SpendBudget(s.current->context);
 }
 
-InterruptWait::InterruptWait() { g_interrupt_waits.fetch_add(1, std::memory_order_relaxed); }
+InterruptWait::InterruptWait() {
+    g_interrupt_waits.fetch_add(1, std::memory_order_relaxed);
+    Scheduler& s = S();
+    if (s.realtime && !s.in_interrupt && s.current) SpendBudget(s.current->context);
+}
 InterruptWait::~InterruptWait() { g_interrupt_waits.fetch_sub(1, std::memory_order_relaxed); }
 
 std::atomic<bool>& StopRequested() {
@@ -1075,6 +1147,14 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
                         iop::Run(50'000);           // a short slice: the blank may come meanwhile
                     }
                     if (IopReplyPending()) break;
+                    if (g_blank_unlocked.load(std::memory_order_acquire)) {
+                        if (TryDeliverUnlockedBlank(s)) break;
+                        u32 seen = g_blank_wake_seq.load(std::memory_order_acquire);
+                        if (g_blank_unlocked.load(std::memory_order_acquire) && GsFramesInFlight() >= 2 &&
+                            !s.vblank_due && !s.timer_due && !StopRequested() && !IopReplyPending())
+                            WaitOnAddress(&g_blank_wake_seq, &seen, sizeof seen, 1);
+                        continue;
+                    }
                     // Asleep until the timer marks a blank or an interrupt due
                     // (TimerTick wakes this at once), or a millisecond: the
                     // IOP's next slice. A fixed 200 us sleep was 5,000 wakes a
@@ -1447,6 +1527,21 @@ void SetFastForward(unsigned factor) {
 void SetBlankRate(double hz) {
     g_blank_period_ns.store(hz > 1.0 ? s64(1e9 / hz + 0.5) : 0, std::memory_order_relaxed);
 }
+
+void WakeBlankTimer() {
+    g_blank_wake_seq.fetch_add(1, std::memory_order_release);
+    WakeByAddressAll(&g_blank_wake_seq);
+}
+
+void SetBlankUnlocked(bool on) {
+    const bool before = g_blank_unlocked.exchange(on, std::memory_order_relaxed);
+    if (before != on) {
+        WakeBlankTimer();
+        if (before && !on && !VirtualClock()) GsDrain();
+    }
+}
+
+bool BlankUnlocked() { return g_blank_unlocked.load(std::memory_order_relaxed); }
 
 unsigned FastForward() { return g_fast_forward.load(std::memory_order_relaxed); }
 
