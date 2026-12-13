@@ -36,5 +36,18 @@ class SpilledRecordsTest(unittest.TestCase):
         self.assertEqual(records[0x200], "second")
 
 
+class CompileErrorOwnerTest(unittest.TestCase):
+    def test_an_error_in_a_float_returning_function_names_it(self):
+        import tempfile
+        source = ("void func_00100000(u32 arg0) {\n}\n"
+                  "u32 func_00100010(u32 arg0) {\n    return r1;\n}\n")
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "accessors.cpp")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            found = derive._functions_at_errors(path, "%s(4): error undeclared r1" % path)
+        self.assertEqual(found, {0x00100010})
+
+
 if __name__ == "__main__":
     unittest.main()

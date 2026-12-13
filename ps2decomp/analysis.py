@@ -90,6 +90,9 @@ class ImageAnalyzer:
         self.code_bytes = bytearray(len(data))  # 1 where traversal proved code
         self.call_sites: dict = collections.defaultdict(set)
         self.case_targets: set = set()    # labels reached through switch jump tables
+        # The program's other loaded sections, (bytes, address): switch tables
+        # can sit there (Armored Core 2's are in .rodata), as lift.use_sections.
+        self.sections: list = []
         self.stats = collections.Counter()
 
     # -- address helpers ----------------------------------------------
@@ -101,6 +104,15 @@ class ImageAnalyzer:
         if not self.contains(addr) or (addr - self.base) % 4:
             return 0
         return self.words[(addr - self.base) // 4]
+
+    def table_word(self, addr: int) -> int:
+        """A word of the image or of another loaded section (0 if neither holds it)."""
+        if self.contains(addr):
+            return self.word_at(addr)
+        for data, base in self.sections:
+            if base <= addr and addr + 4 <= base + len(data) and (addr - base) % 4 == 0:
+                return struct.unpack_from("<I", data, addr - base)[0]
+        return 0
 
     def _index(self, addr: int) -> int:
         return addr - self.base
@@ -258,6 +270,7 @@ class ImageAnalyzer:
         bound the table's length is unknown, and nothing is claimed.
         """
         load = index = low = table = bound = None
+        cases = set()                   # registers holding the case number before it is scaled
         register_of_sum = register
         addr = jr_addr - 4
         for _ in range(self.JUMP_TABLE_WINDOW):
@@ -267,6 +280,12 @@ class ImageAnalyzer:
             if not ins.is_valid or ins.is_call:
                 break
             m = ins.mnemonic
+            if index and (ins.rd in cases or (m == "sll" and not cases and ins.rd in index)):
+                # `sll $i, $n, 2` and the moves and sign extensions before it carry the case number
+                if m in ("sll", "sra", "dsll32", "dsra32"):
+                    cases.add(ins.rt)
+                elif m in ("addu", "daddu", "or") and 0 in (ins.rs, ins.rt):
+                    cases.add(ins.rs or ins.rt)
             if load is None:
                 if m == "lw" and ins.rt == register_of_sum:
                     load = ins
@@ -283,19 +302,39 @@ class ImageAnalyzer:
                     # The table's low half is in the addiu, or else in the load's
                     # own offset: `lui $t, hi; addu $t, $t, $i; lw $r, lo($t)`.
                     table = ((ins.imm << 16) + (low[1] if low else 0) + load.imm) & 0xFFFFFFFF
-            elif m == "sltiu":
+            elif m == "sltiu" and (not cases or ins.rs in cases):
+                # The bound tests the case number; another sltiu on the way (a branch's
+                # delay slot: Armored Core 2's 0x001AE5F8) is not it.
                 bound = ins.imm
                 break
-            addr -= 4
+            addr = self._before(addr)
+            if addr is None:
+                break
         if table is None or not bound or bound > self.MAX_CASES:
             return None
         targets = []
         for i in range(bound):
-            target = self.word_at(table + 4 * i)
+            target = self.table_word(table + 4 * i)
             if not self.contains(target) or target % 4:
                 return None             # not a table of code addresses after all
             targets.append(target)
         return targets
+
+    def _before(self, addr: int):
+        """Where the walk back from `addr` goes on: the instruction before it, or,
+        when nothing falls into `addr` (an unconditional jump's delay slot is
+        before it), the delay slot of the branch that reaches it. Armored Core 2's
+        0x001A88EC is bounded in the delay slot of a `bne` to its block."""
+        jump = addr - 8
+        if not self.contains(jump) or not DISASM.decode(self.word_at(jump), jump).ends_block:
+            return addr - 4
+        for at in range(jump - 4, max(self.base, jump - 4 * self.BRANCH_SEARCH) - 4, -4):
+            ins = DISASM.decode(self.word_at(at), at)
+            if ins.is_branch and ins.target == addr:
+                return at + 4
+        return None
+
+    BRANCH_SEARCH = 256                 # instructions searched back for that branch
 
     # A function's pieces outside its range add up to no more than this; more is
     # a closure that leaked into other code. Burnout 3's largest, 0x00186850,

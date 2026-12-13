@@ -102,7 +102,12 @@ games/<name>/       game.json, src/, include/, config/functions.csv, docs/,
 5. Check the test memory layout. The defaults put scratch memory at 0x01800000
    and the test stack at 0x01F00000. If the executable or its BSS reaches into
    those, override `scratch`/`stack_top` in `layout` to free addresses below 32 MB.
-6. Run the pipeline, then record progress:
+6. Build the interpreter's native run loop if Rust is installed
+   (`python engine/tools/build_native.py`, then `python engine/tools/emucheck.py
+   --game games/<name>`, which must report every check identical). It makes
+   derive and lift several times faster with the same results; without it the
+   Python loop runs (`engine/native/ee_core/README.md`).
+   Run the pipeline, then record progress:
    ```sh
    python -u engine/tools/derive.py --game games/<name> --emit --csv > games/<name>/build/derive.log
    python engine/tools/progress.py --game games/<name> --markdown > games/<name>/docs/PROGRESS.md

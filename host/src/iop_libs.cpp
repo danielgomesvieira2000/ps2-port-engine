@@ -7,7 +7,11 @@
  * IOP's calling convention passes them: $a0-$a3, then the stack.
  *
  *   sysmem, sysclib, stdio   memory, C library, console output (logged as [iop])
- *   intrman                  interrupts: the host has no interrupt masking
+ *   intrman                  interrupts: handlers by line, enabled and disabled;
+ *                            the hardware timers' raised (TimerInterrupts).
+ *                            Threads' CPU masking only marks the thread.
+ *   timrman                  the six root counters, by handler or by register
+ *   ioman                    the IOP's own file calls, on the disc
  *   thbase, thsemap, thevent the IOP kernel's threads, semaphores, event flags,
  *                            clock and alarms, on the interpreter's scheduler
  *   sifman, sifcmd           SIF DMA and commands, to and from the EE (iop.cpp)
@@ -392,17 +396,38 @@ Outcome PollMbx(Vm& vm, Context& c) {
 
 // ---------------------------------------------------------------- hardware timers
 
-constexpr s32 KE_ILLEGAL_TIMERID = -150, KE_NO_TIMER = -151;
+constexpr s32 KE_NO_TIMER = -150, KE_ILLEGAL_TIMERID = -151;
 
-// AllocHardTimer(source, size, prescale): an id for a timer of that clock.
+// The IOP's six counters as timrman hands them out (ps2sdk timrman.c): the
+// clocks each can count (1 system, 2 pixel, 4 horizontal blank, 8 gated), its
+// width, largest prescale, register address and interrupt code; AllocHardTimer
+// tries them in kAllocOrder.
+struct Counter { u32 sources, size, max_prescale, address, irq; };
+constexpr Counter kCounters[6] = {
+    {0xB, 16, 1, 0xBF801100u, 4},   {0xD, 16, 1, 0xBF801110u, 5},   {0x1, 16, 8, 0xBF801120u, 6},
+    {0x5, 32, 1, 0xBF801480u, 14},  {0x1, 32, 256, 0xBF801490u, 15}, {0x1, 32, 256, 0xBF8014A0u, 16}};
+constexpr u32 kAllocOrder[6] = {2, 5, 4, 3, 0, 1};
+
+// AllocHardTimer(source, size, prescale): the first free counter that can
+// count that clock, of that width, with that prescale. Its id, as timrman's:
+// the counter's number + 1 in the top bits, its register address >> 4 below.
 Outcome AllocHardTimer(Vm& vm, Context& c) {
-    if (vm.hard_timers.size() >= 4) return Ret(c, u32(KE_NO_TIMER));
-    HardTimer t;
-    t.source = A(vm, c, 0);
-    t.prescale = std::max(1u, A(vm, c, 2));
-    const u32 id = 0x100 + u32(vm.hard_timers.size());
-    vm.hard_timers[id] = t;
-    return Ret(c, id);
+    const u32 source = A(vm, c, 0), size = A(vm, c, 1), prescale = A(vm, c, 2);
+    for (u32 index : kAllocOrder) {
+        const Counter& k = kCounters[index];
+        const u32 id = ((index + 1) << 28) | (k.address >> 4);
+        if (vm.hard_timers.count(id) || !(k.sources & source) || k.size != size || k.max_prescale < prescale)
+            continue;
+        HardTimer t;
+        t.source = source;
+        t.prescale = std::max(1u, prescale);
+        t.index = index;
+        t.size = k.size;
+        vm.hard_timers[id] = t;
+        vm.interrupts[k.irq].enabled = false;               // timrman: DisableIntr(irq)
+        return Ret(c, id);
+    }
+    return Ret(c, u32(KE_NO_TIMER));
 }
 
 HardTimer* TimerOf(Vm& vm, Context& c) {
@@ -413,6 +438,164 @@ HardTimer* TimerOf(Vm& vm, Context& c) {
 Outcome FreeHardTimer(Vm& vm, Context& c) {
     return Ret(c, vm.hard_timers.erase(A(vm, c, 0)) ? u32(KE_OK) : u32(KE_ILLEGAL_TIMERID));
 }
+
+// GetHardTimerIntrCode(id): the counter's interrupt code, for intrman.
+Outcome GetHardTimerIntrCode(Vm& vm, Context& c) {
+    const HardTimer* t = TimerOf(vm, c);
+    return Ret(c, t ? kCounters[t->index].irq : u32(KE_ILLEGAL_TIMERID));
+}
+
+// Writes to a counter's registers, as the IOP's root counters take them
+// (psx-spx; PCSX2's psxcounters): the mode word's clock bits pick the
+// counter's clock (0x100: its external one - pixel for counter 0, horizontal
+// blank for 1 and 3; prescales 0x200 on counter 2, bits 13-14 on 4 and 5);
+// 0x08 counts from 0 again at the target, 0x10 interrupts there, 0x40 every
+// time rather than once. Writing the mode restarts the counter from 0.
+// When the counter, at 0 at start_us, next reaches its target.
+void Schedule(HardTimer& t, u64 now) {
+    const u64 width = u64(1) << t.size;
+    t.due_us = t.start_us + HardTimerTicksUs(t, t.compare ? t.compare : width);
+    // Already past a new target: the counter goes round its width to it (as
+    // many times as it has wrapped since start_us, without 0x08).
+    const u64 round = HardTimerTicksUs(t, width);
+    if (t.due_us < now) t.due_us += ((now - t.due_us) / round + 1) * round;
+}
+
+// SetTimerMode(id, mode)
+Outcome SetTimerMode(Vm& vm, Context& c) {
+    HardTimer* t = TimerOf(vm, c);
+    if (!t) return Ret(c, 0);
+    const u32 mode = A(vm, c, 1) & 0xE3FFu;                  // bits 10-12 are status, not written
+    const bool external = mode & 0x100;
+    t->mode = mode;
+    t->source = !external ? 1 : t->index == 0 ? 2 : (t->index == 1 || t->index == 3) ? 4 : 1;
+    t->prescale = t->index == 2 ? (mode & 0x200 ? 8 : 1)
+                : t->index >= 4 ? std::array<u32, 4>{1, 8, 16, 256}[(mode >> 13) & 3] : 1;
+    t->flags = 0;
+    t->interrupted = false;
+    t->start_us = vm.NowUs();
+    if (mode) Schedule(*t, t->start_us);
+    return Ret(c, 0);
+}
+
+// GetTimerStatus(id): the mode register as read - its mode, bit 10 (no
+// interrupt request pending: pulses are over at once here), 0x800 the target
+// and 0x1000 overflow reached since the last read, which the read clears.
+Outcome GetTimerStatus(Vm& vm, Context& c) {
+    HardTimer* t = TimerOf(vm, c);
+    if (!t) return Ret(c, u32(KE_ILLEGAL_TIMERID));
+    const u32 status = t->mode | 0x400 | t->flags;
+    t->flags = 0;
+    return Ret(c, status);
+}
+
+// SetTimerCompare(id, compare): the target, of the counter's width; a counter
+// already counting reaches the new one from where it is.
+Outcome SetTimerCompare(Vm& vm, Context& c) {
+    HardTimer* t = TimerOf(vm, c);
+    if (!t) return Ret(c, 0);
+    t->compare = t->size == 16 ? A(vm, c, 1) & 0xFFFF : A(vm, c, 1);
+    if (t->mode) Schedule(*t, vm.NowUs());
+    return Ret(c, 0);
+}
+
+// ---------------------------------------------------------------- interrupts (intrman)
+
+constexpr s32 KE_ILLEGAL_INTRCODE = -101, KE_INTRDISABLE = -103;
+constexpr s32 KE_FOUND_HANDLER = -104, KE_NOTFOUND_HANDLER = -105;
+
+// The codes intrman takes: the interrupt controller's lines (0-0x1F), DMA
+// channels 0-6 (0x20-0x26) and 7-13 (0x28-0x2E). A DMA code's mode bits
+// (0x100, 0x200: its DICR's) are not kept.
+bool IntrCode(u32 code) { return code < 0x27 || (code >= 0x28 && code <= 0x2E); }
+// The handler table also has DMA's bus error (0x27) and the software
+// interrupts (0x30, 0x31).
+bool HandlerCode(u32 code) { return code <= 0x2E || code == 0x30 || code == 0x31; }
+
+// RegisterIntrHandler(code, mode, handler, arg): one handler a line.
+Outcome RegisterIntrHandler(Vm& vm, Context& c) {
+    const u32 code = A(vm, c, 0);
+    if (!HandlerCode(code)) return Ret(c, u32(KE_ILLEGAL_INTRCODE));
+    Interrupt& line = vm.interrupts[code];
+    if (line.handler) return Ret(c, u32(KE_FOUND_HANDLER));
+    line.handler = A(vm, c, 2);
+    line.arg = A(vm, c, 3);
+    return Ret(c, KE_OK);
+}
+
+Outcome ReleaseIntrHandler(Vm& vm, Context& c) {
+    const u32 code = A(vm, c, 0);
+    if (!HandlerCode(code)) return Ret(c, u32(KE_ILLEGAL_INTRCODE));
+    Interrupt& line = vm.interrupts[code];
+    if (!line.handler) return Ret(c, u32(KE_NOTFOUND_HANDLER));
+    line.handler = 0;
+    return Ret(c, KE_OK);
+}
+
+Outcome EnableIntr(Vm& vm, Context& c) {
+    const u32 code = A(vm, c, 0) & 0xFF;
+    if (!IntrCode(code)) return Ret(c, u32(KE_ILLEGAL_INTRCODE));
+    vm.interrupts[code].enabled = true;
+    return Ret(c, KE_OK);
+}
+
+// DisableIntr(code, &was): *was is the code if it was enabled, else
+// KE_INTRDISABLE, which it then returns too (an illegal code: *was is
+// KE_INTRDISABLE, the return KE_ILLEGAL_INTRCODE).
+Outcome DisableIntr(Vm& vm, Context& c) {
+    const u32 code = A(vm, c, 0) & 0xFF, was = A(vm, c, 1);
+    if (!IntrCode(code)) {
+        if (was) vm.Write(was, u32(KE_INTRDISABLE), 4);
+        return Ret(c, u32(KE_ILLEGAL_INTRCODE));
+    }
+    Interrupt& line = vm.interrupts[code];
+    // A line no guest module handles is one the host's own services own (vblank,
+    // SPU2, CDVD, SIF DMA): on the console their modules enabled it, so it reads
+    // as enabled, as the engine answered before intrman was modelled.
+    const bool enabled = line.enabled || !line.handler;
+    line.enabled = false;
+    if (was) vm.Write(was, enabled ? code : u32(KE_INTRDISABLE), 4);
+    return Ret(c, enabled ? u32(KE_OK) : u32(KE_INTRDISABLE));
+}
+
+}  // namespace
+
+bool TimerInterrupts(Vm& vm, u64 now) {
+    bool behind = false;
+    for (auto& [id, t] : vm.hard_timers) {
+        if (!t.mode || t.handler || now < t.due_us) continue;
+        t.flags |= 0x800;
+        if ((t.mode & 0x10) && ((t.mode & 0x40) || !t.interrupted)) {
+            t.interrupted = true;
+            vm.interrupts[kCounters[t.index].irq].pending = true;
+        }
+        const u64 width = u64(1) << t.size;
+        if (t.mode & 0x08) {
+            t.start_us = t.due_us;
+            t.due_us += HardTimerTicksUs(t, t.compare ? t.compare : width);
+        } else {
+            t.due_us += HardTimerTicksUs(t, width);
+        }
+        // shortcut: more than 100 ms behind (a stalled host) the targets
+        // missed are dropped, not delivered in a burst.
+        if (now > t.due_us + 100000) {
+            t.start_us = now;
+            Schedule(t, now);
+        }
+        behind = behind || now >= t.due_us;
+    }
+    // The dispatcher masks a line while its handler runs, and enables it
+    // again when the handler returns nonzero (intrman).
+    for (auto& [code, line] : vm.interrupts) {
+        if (!line.pending || !line.enabled || !line.handler) continue;
+        line.pending = false;
+        line.enabled = false;
+        if (vm.Call(line.handler, {line.arg})) line.enabled = true;
+    }
+    return behind;
+}
+
+namespace {
 
 // SetTimerHandler(id, compare, handler, common)
 Outcome SetTimerHandler(Vm& vm, Context& c) {
@@ -994,6 +1177,103 @@ Outcome CdGetDiskType(Vm&, Context& c) {                          // SCECdPS2CD,
 }
 Outcome CdDiskReady(Vm&, Context& c) { return Ret(c, 2); }         // SCECdComplete
 
+// ---------------------------------------------------------------- files (ioman)
+
+// The IOP's own file calls (the old ioman: open, close, read, lseek, ioctl)
+// on the disc's "cdrom0:" device, as cdvdman serves them; reads finish at once.
+// Errors are negative errno values. Descriptors are ioman's table indices, 0
+// and 1 being the console's (stdin, stdout) and 16 at most.
+constexpr s32 kENOENT = -2, kEIO = -5, kEBADF = -9, kEFAULT = -14, kENODEV = -19, kEINVAL = -22;
+constexpr s32 kEMFILE = -24;
+constexpr u32 kMaxFiles = 16;
+
+// open(path, flags)
+Outcome IoOpen(Vm& vm, Context& c) {
+    const std::string path = vm.String(A(vm, c, 0));
+    const u32 flags = A(vm, c, 1);
+    s32 fd = 2;
+    while (fd < s32(kMaxFiles) && vm.files.count(fd)) ++fd;
+    if (fd == s32(kMaxFiles)) return Ret(c, u32(kEMFILE));
+    const std::size_t colon = path.find(':');
+    if (colon == std::string::npos || path.rfind("cdrom", 0) != 0) {
+        Note("ioman open " + path, "IOP ioman: open " + path + " (no such device: fails)");
+        return Ret(c, u32(kENODEV));
+    }
+    Disc::File file;
+    if (!GuestDisc().IsOpen() || !GuestDisc().Find(path.substr(colon + 1), &file)) {
+        Note("ioman open " + path, "IOP ioman: open " + path + " (not found)");
+        return Ret(c, u32(kENOENT));
+    }
+    Note("ioman open " + path, "IOP ioman: open " + path);
+    vm.files[fd] = IoFile{file.lsn, file.size, 0, flags};
+    return Ret(c, u32(fd));
+}
+
+IoFile* FileOf(Vm& vm, Context& c) {
+    auto found = vm.files.find(s32(A(vm, c, 0)));
+    return found == vm.files.end() ? nullptr : &found->second;
+}
+
+Outcome IoClose(Vm& vm, Context& c) {
+    return Ret(c, vm.files.erase(s32(A(vm, c, 0))) ? u32(KE_OK) : u32(kEBADF));
+}
+
+// read(fd, buffer, size): up to the file's end; the bytes read. The open
+// flags are not checked: shipped drivers open cdrom files with flags 0 (no
+// O_RDONLY) and read them - AC2's FSIOPSND adsOpen retries such a read
+// forever until it gets its header - so the console's ioman cannot refuse
+// it, though ps2sdk's reimplementation does (-EBADF).
+Outcome IoRead(Vm& vm, Context& c) {
+    IoFile* f = FileOf(vm, c);
+    if (!f) return Ret(c, u32(kEBADF));
+    const u32 buffer = A(vm, c, 1);
+    const s32 asked = s32(A(vm, c, 2));
+    if (asked < 0) return Ret(c, u32(kEINVAL));
+    const u32 size = std::min(u32(asked), f->size > f->position ? f->size - f->position : 0u);
+    if (!size) return Ret(c, 0);
+    u8* out = vm.At(buffer, size);
+    if (!out) return Ret(c, u32(kEFAULT));
+    // Whole sectors from the disc, then the bytes asked for out of them.
+    const u32 first = f->position / kSectorSize, last = (f->position + size + kSectorSize - 1) / kSectorSize;
+    std::vector<u8> sectors(std::size_t(last - first) * kSectorSize);
+    if (!GuestDisc().Read(f->lsn + first, last - first, sectors.data())) return Ret(c, u32(kEIO));
+    std::memcpy(out, sectors.data() + (f->position - first * kSectorSize), size);
+    f->position += size;
+    return Ret(c, size);
+}
+
+// lseek(fd, offset, whence) as cdvdman's: from the start, the position, or
+// back from the end (SEEK_END takes the offset away); never past the end.
+Outcome IoLseek(Vm& vm, Context& c) {
+    IoFile* f = FileOf(vm, c);
+    if (!f) return Ret(c, u32(kEBADF));
+    const s64 offset = s32(A(vm, c, 1));
+    const u32 whence = A(vm, c, 2);
+    if (whence > 2) return Ret(c, u32(kEINVAL));
+    s64 position = whence == 0 ? offset : whence == 1 ? s64(f->position) + offset : s64(f->size) - offset;
+    if (position < 0) return Ret(c, u32(kEINVAL));
+    position = std::min<s64>(position, f->size);
+    f->position = u32(position);
+    return Ret(c, u32(position));
+}
+
+// ioctl(fd, request, arg). 1 is SCE_FS_EXECUTING (Sony's sifdev.h): whether
+// the operation of a file opened with O_NOWAIT (0x8000) still runs, written
+// to *arg - never here, every read is done when it returns. Others fail
+// visibly, as cdvdman's ioctl does (-EIO).
+Outcome IoIoctl(Vm& vm, Context& c) {
+    if (!FileOf(vm, c)) return Ret(c, u32(kEBADF));
+    const u32 request = A(vm, c, 1), arg = A(vm, c, 2);
+    if (request == 1) {
+        if (arg) vm.Write(arg, 0, 4);
+        return Ret(c, KE_OK);
+    }
+    char hex[16];
+    std::snprintf(hex, sizeof hex, "0x%X", request);
+    Note(std::string("ioman ioctl ") + hex, std::string("IOP ioman: ioctl ") + hex + " (not implemented: fails)");
+    return Ret(c, u32(kEIO));
+}
+
 Outcome FlushDcache(Vm&, Context& c) { return Ret(c, 0); }
 // RegisterLibraryEntries(table): a module offers its functions to the modules
 // loaded after it (iop_vm.cpp links their imports to them).
@@ -1286,8 +1566,11 @@ const Map& Table() {
         {{"sysclib", 27}, Strlen}, {{"sysclib", 29}, Strncmp}, {{"sysclib", 30}, Strncpy},
         {{"sysclib", 32}, Strrchr}, {{"sysclib", 34}, Strstr}, {{"sysclib", 36}, Strtol},
         {{"sysclib", 38}, Strtoul}, {{"sysclib", 42}, Vsprintf},
-        {{"intrman", 4}, Succeed}, {{"intrman", 5}, Succeed}, {{"intrman", 6}, Succeed},
-        {{"intrman", 7}, Succeed}, {{"intrman", 8}, CpuDisableIntr}, {{"intrman", 9}, CpuEnableIntr},
+        {{"intrman", 4}, RegisterIntrHandler}, {{"intrman", 5}, ReleaseIntrHandler},
+        {{"intrman", 6}, EnableIntr}, {{"intrman", 7}, DisableIntr},
+        {{"intrman", 8}, CpuDisableIntr}, {{"intrman", 9}, CpuEnableIntr},
+        {{"ioman", 4}, IoOpen}, {{"ioman", 5}, IoClose}, {{"ioman", 6}, IoRead},
+        {{"ioman", 8}, IoLseek}, {{"ioman", 9}, IoIoctl},
         {{"intrman", 17}, CpuSuspendIntr}, {{"intrman", 18}, CpuResumeIntr},
         {{"intrman", 23}, QueryIntrContext},
         {{"thbase", 4}, CreateThread}, {{"thbase", 5}, DeleteThread},
@@ -1328,6 +1611,8 @@ const Map& Table() {
         {{"thmsgbx", 6}, SendMbx}, {{"thmsgbx", 7}, SendMbx},
         {{"thmsgbx", 8}, ReceiveMbx}, {{"thmsgbx", 9}, PollMbx},
         {{"timrman", 4}, AllocHardTimer}, {{"timrman", 6}, FreeHardTimer},
+        {{"timrman", 7}, SetTimerMode}, {{"timrman", 8}, GetTimerStatus},
+        {{"timrman", 11}, SetTimerCompare}, {{"timrman", 16}, GetHardTimerIntrCode},
         {{"timrman", 20}, SetTimerHandler}, {{"timrman", 22}, SetupHardTimer},
         {{"timrman", 23}, StartHardTimer}, {{"timrman", 24}, StopHardTimer},
         {{"sifcmd", 23}, SifGetOtherData},

@@ -685,7 +685,8 @@ class FloatOp(Expr):
         return "%s(%s, %s)" % (name, _float_operand(self.left), _float_operand(self.right))
 
     def evaluate(self, args, read) -> int:
-        a = _bits_to_float(self.left.evaluate(args, read))
+        a_bits = self.left.evaluate(args, read)
+        a = _bits_to_float(a_bits)
         if self.third is not None:
             product = (_bits_to_float(self.right.evaluate(args, read))
                        * _bits_to_float(self.third.evaluate(args, read)))
@@ -698,12 +699,12 @@ class FloatOp(Expr):
                 "sqrt": lambda x: x ** 0.5 if x >= 0 else 0.0,
             }[self.op](a)
             return _float_to_bits(result)
-        b = _bits_to_float(self.right.evaluate(args, read))
+        b_bits = self.right.evaluate(args, read)
+        b = _bits_to_float(b_bits)
         if self.op == "div":
-            # The FPU flags division by zero rather than trapping; the interpreter
-            # yields zero, and the two must agree or every such function would
-            # register as a disagreement.
-            result = 0.0 if b == 0.0 else a / b
+            if b == 0.0:
+                return ((a_bits ^ b_bits) & 0x80000000) | 0x7F7FFFFF
+            result = a / b
         else:
             result = {
                 "add": lambda x, y: x + y,

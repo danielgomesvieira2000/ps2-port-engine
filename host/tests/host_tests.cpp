@@ -14,6 +14,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "ps2host/disc.h"
@@ -102,6 +103,118 @@ void Kseg1ReachesDeviceRegisters() {
     m.Write(0xB0001010u, 0x1234u, 4);                 // T1_MODE through kseg1
     Check(m.Read(0x10001010u, 4) == 0x1234u, "kseg1 reaches the EE registers");
     Check(m.Read(0x80100000u, 4) == m.Read(0x00100000u, 4), "kseg0 reaches RDRAM");
+}
+
+// CSR's FIELD is the frame's parity, not toggled per read: Armored Core 2's movie
+// reads it from a vblank handler and from a sceGsSyncV loop each frame, and a
+// per-read toggle showed the loop the same field forever.
+void GsCsrFieldFollowsTheFrame() {
+    ps2host::InstallDevices();
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const u64 first = m.Read(0x12001000u, 8), second = m.Read(0x12001000u, 8);
+    Check((first & (1u << 13)) == (second & (1u << 13)), "CSR's field holds within a frame");
+    Check(((first >> 13) & 1) == (ps2host::FrameNumber() & 1), "CSR's field is the frame's parity");
+    Check((first & (1u << 3)) != 0, "CSR reports a vertical blank");
+}
+
+// Local-to-host transfers (TRXDIR = 1, sceGsExecStoreImage): GS local memory
+// read back across formats, GS FINISH -> CSR bit 1, reverse VIF1 DMA (DIR = 0)
+// to main RAM and scratchpad, VIF1_STAT FQC + VIF1_FIFO remainder reads, and
+// GIF_CTRL reset clearing a stuck PATH3 mask.
+void GsLocalToHostAndStoreImage() {
+    using namespace ps2host::gs;
+    Gs& g = TheGs();
+    // 1. Round-trip every packed pixel format in Gs::LocalToHost().
+    auto check_format = [&](u32 psm, u32 w, u32 h, const std::vector<u8>& src) {
+        const u32 bp = 0x100, bw = 2;
+        g.WriteRegister(0x50, u64(bp) | (u64(bw) << 16) | (u64(psm) << 24) |
+                                  (u64(bp) << 32) | (u64(bw) << 48) | (u64(psm) << 56));
+        g.WriteRegister(0x51, 0);                                       // TRXPOS (0,0) -> (0,0)
+        g.WriteRegister(0x52, u64(w) | (u64(h) << 32));                 // TRXREG
+        g.WriteRegister(0x53, 0);                                       // Host -> Local
+        std::vector<u8> padded = src;
+        while (padded.size() & 15u) padded.push_back(0);
+        g.Image(padded.data(), u32(padded.size() / 16));
+        g.WriteRegister(0x53, 1);                                       // Local -> Host
+        const std::size_t qwords = padded.size() / 16;
+        Check(g.HostReadbackQwords() == qwords, "GS Local->Host buffers the expected quadword count");
+        std::vector<u8> out(padded.size(), 0xCC);
+        const std::size_t got = g.ReadHostQwords(out.data(), qwords);
+        Check(got == qwords && std::memcmp(out.data(), src.data(), src.size()) == 0,
+              "GS Local->Host matches what Host->Local wrote");
+        Check(g.HostReadbackQwords() == 0, "GS Local->Host drains cleanly");
+    };
+    {
+        std::vector<u8> p32(8 * 4 * 4);
+        for (std::size_t i = 0; i < p32.size(); ++i) p32[i] = u8(0x11 + i * 7);
+        check_format(PSMCT32, 8, 4, p32);
+
+        std::vector<u8> p24(8 * 4 * 3);
+        for (std::size_t i = 0; i < p24.size(); ++i) p24[i] = u8(0x23 + i * 5);
+        check_format(PSMCT24, 8, 4, p24);
+
+        std::vector<u8> p16(8 * 4 * 2);
+        for (std::size_t i = 0; i < p16.size(); ++i) p16[i] = u8(0x37 + i * 3);
+        check_format(PSMCT16, 8, 4, p16);
+
+        std::vector<u8> p8(16 * 4);
+        for (std::size_t i = 0; i < p8.size(); ++i) p8[i] = u8(i * 3 + 1);
+        check_format(PSMT8, 16, 4, p8);
+
+        std::vector<u8> p4(16 * 4 / 2);
+        for (std::size_t i = 0; i < p4.size(); ++i) p4[i] = u8((i * 5 + 3) & 0xFF);
+        check_format(PSMT4, 16, 4, p4);
+    }
+
+    // 2. Full sceGsExecStoreImage path via devices.cpp: 10 quadwords (10x4 CT32 = 160 bytes)
+    //    -> 8 quadwords via VIF1 DMA (DIR = 0, into scratchpad via SPR bit 31)
+    //    + 2 quadwords via VIF1_STAT.FQC and VIF1_FIFO reads, plus GS_CSR.FINISH.
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const u32 bp = 0x200, bw = 2, w = 10, h = 4;                        // 160 bytes = 10 qwords
+    std::vector<u8> expect(w * h * 4);
+    for (std::size_t i = 0; i < expect.size(); ++i) expect[i] = u8((i * 13 + 9) & 0xFF);
+    g.WriteRegister(0x50, (u64(bp) << 32) | (u64(bw) << 48) | (u64(PSMCT32) << 56));
+    g.WriteRegister(0x51, 0);
+    g.WriteRegister(0x52, u64(w) | (u64(h) << 32));
+    g.WriteRegister(0x53, 0);
+    g.Image(expect.data(), 10);
+
+    // Clear CSR FINISH (write 1 to clear bit 1), trigger Local->Host + FINISH.
+    m.Write(0x12001000u, 2, 8);
+    Check((m.Read(0x12001000u, 8) & 2u) == 0, "GS_CSR write-1 clears FINISH bit");
+    g.WriteRegister(0x50, u64(bp) | (u64(bw) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x51, 0);
+    g.WriteRegister(0x52, u64(w) | (u64(h) << 32));
+    g.WriteRegister(0x61, 0);                                           // FINISH
+    g.WriteRegister(0x53, 1);                                           // TRXDIR = Local -> Host
+    Check((m.Read(0x12001000u, 8) & 2u) != 0, "GS FINISH sets GS_CSR bit 1");
+
+    // Reverse bus direction and pull 8 quadwords via DMA VIF1 DIR=0 into scratchpad +0x100.
+    m.Write(0x10003C00u, 0x00800000u, 4);                               // VIF1_STAT.FDR = 1
+    m.Write(0x12001040u, 1, 8);                                         // GS_BUSDIR = 1
+    m.Write(0x10009020u, 8, 4);                                         // VIF1 QWC = 8
+    m.Write(0x10009010u, 0x80000100u, 4);                               // MADR = SPR + 0x100
+    m.Write(0x10009000u, 0x100u, 4);                                    // CHCR = DIR=0, STR=1
+    u8 got_spr[160] = {};
+    m.ReadBytes(0x70000100u, got_spr, 128);
+    // Remaining 2 quadwords via VIF1_STAT.FQC + VIF1_FIFO reads.
+    Check(((m.Read(0x10003C00u, 4) >> 24) & 0x1Fu) == 2u, "VIF1_STAT.FQC reports remaining readback quadwords");
+    for (int q = 0; q < 2; ++q) {
+        const u64 lo = m.Read(0x10005000u, 8);
+        const u64 hi = m.Read(0x10005008u, 8);
+        std::memcpy(got_spr + 128 + q * 16, &lo, 8);
+        std::memcpy(got_spr + 128 + q * 16 + 8, &hi, 8);
+    }
+    Check(((m.Read(0x10003C00u, 4) >> 24) & 0x1Fu) == 0u, "VIF1_STAT.FQC reaches 0 after draining FIFO");
+    Check(std::memcmp(got_spr, expect.data(), 160) == 0, "VIF1 DMA DIR=0 (SPR) + VIF1_FIFO readback matches VRAM");
+    m.Write(0x10003C00u, 0, 4);
+    m.Write(0x12001040u, 0, 8);
+
+    // 3. GIF_CTRL reset clears a masked PATH3 state.
+    ps2host::Vif1().Word(0x06008000u);                                  // MSKPATH3 1
+    Check((m.Read(0x10003020u, 4) & 2u) != 0, "MSKPATH3 1 sets GIF_STAT.M3P");
+    m.Write(0x10003000u, 1, 4);                                         // GIF_CTRL = RST
+    Check((m.Read(0x10003020u, 4) & 2u) == 0, "GIF_CTRL reset clears GIF_STAT.M3P");
 }
 
 // A directory record: its length, extent, size, flags and name.
@@ -272,6 +385,22 @@ void DmaChainsAreWalked() {
     PutTag(chain, 0, 2, chain, 0, 0);               // next -> itself
     ps2host::DmaChannelState loop{0x105u, 0, 0, chain, 0, 0};
     Check(!ps2host::SendDma(loop, [](u32) {}, 100).ended, "a looping chain is cut off");
+    // MADR's bit 31 (SPR) names the scratchpad: 0x80002000 is its offset 0x2000.
+    for (u32 i = 0; i < 4; ++i) m.Write(0x70002000u + 4 * i, 0xB0 + i, 4);
+    ps2host::DmaChannelState spr{0x101u, 0x80002000u, 1, 0, 0, 0};          // normal, STR
+    std::vector<u32> spr_words;
+    ps2host::SendDma(spr, [&spr_words](u32 w) { spr_words.push_back(w); });
+    Check(spr_words.size() == 4 && spr_words[0] == 0xB0u && spr_words[3] == 0xB3u,
+          "a transfer from MADR with the SPR bit reads the scratchpad");
+    // Chain mode started with QWC owed and TAG refe (0, a fresh CHCR): that
+    // QWC is the whole transfer - no tag is read at TADR (AC2's UI packets).
+    PutTag(0x00230000u, 1, 2, 0x00230000u, 0, 0);   // a tag that would loop, never read
+    ps2host::DmaChannelState owed{0x105u, 0xF0002000u, 1, 0x00230000u, 0, 0};
+    std::vector<u32> owed_words;
+    const ps2host::DmaOutcome owed_out =
+        ps2host::SendDma(owed, [&owed_words](u32 w) { owed_words.push_back(w); }, 100, false);
+    Check(owed_out.ended && owed_out.tags == 0 && owed_words.size() == 4 && owed_words[0] == 0xB0u,
+          "a chain started with QWC after refe ends with it");
 }
 
 // Every format's layout maps a page's pixels onto distinct bytes (nibbles).
@@ -1499,6 +1628,198 @@ void IopInstructionsMatchTheR5900() {
     Check(failures == 0, "every IOP instruction vector matches");
 }
 
+// An IOP library function as a module calls it; its result ($v0).
+u32 IopCall(const char* library, u32 index, std::vector<u32> args) {
+    using namespace ps2host::iop;
+    const Library function = FindLibrary(library, index);
+    if (!function) {
+        Check(false, (std::string("IOP library bound: ") + library + " " + std::to_string(index)).c_str());
+        return 0xDEADBEEFu;
+    }
+    Context c;
+    for (std::size_t i = 0; i < args.size() && i < 4; ++i) c.r[4 + i] = args[i];
+    function(TheVm(), c);
+    return c.r[2];
+}
+
+// A sound driver's tick (From Software's FSIOPSND): a 16-bit counter on the
+// horizontal blank, interrupting every 0x42 lines; its handler, registered
+// with intrman, counts and keeps its line enabled.
+void IopTimerInterruptsAtItsTarget() {
+    using namespace ps2host::iop;
+    Vm& vm = TheVm();
+    const u32 code = vm.Allocate(64), count = code + 32;
+    const u32 handler[] = {0x8C880000u,    // lw    $t0, 0($a0)
+                           0x25080001u,    // addiu $t0, $t0, 1
+                           0xAC880000u,    // sw    $t0, 0($a0)
+                           0x03E00008u,    // jr    $ra
+                           0x24020001u};   // li    $v0, 1 (keep the line enabled)
+    for (u32 i = 0; i < 5; ++i) vm.Write(code + 4 * i, handler[i], 4);
+    vm.Write(count, 0, 4);
+    auto calls = [&] { return vm.Read(count, 4); };
+
+    const u32 id = IopCall("timrman", 4, {4, 16, 1});                 // AllocHardTimer(HLINE, 16, 1)
+    Check(id == ((2u << 28) | (0xBF801110u >> 4)), "timrman: a 16-bit horizontal-blank timer is counter 1");
+    Check(s32(IopCall("timrman", 4, {4, 16, 1})) == -150, "timrman: no second one (KE_NO_TIMER)");
+    const u32 irq = IopCall("timrman", 16, {id});
+    Check(irq == 5, "timrman: counter 1 interrupts on line 5");
+    Check(IopCall("intrman", 4, {irq, 1, code, count}) == 0, "intrman: a handler registered");
+    Check(s32(IopCall("intrman", 4, {irq, 1, code, count})) == -104, "intrman: one handler a line");
+    IopCall("timrman", 11, {id, 0x42});                                // SetTimerCompare
+    IopCall("timrman", 7, {id, 0x158});                                // HLINE, restart, IRQ on target, repeat
+    IopCall("intrman", 6, {irq});                                      // EnableIntr
+    const HardTimer& t = vm.hard_timers[id];
+    const u64 period = HardTimerPeriodUs(t), start = t.start_us;
+    Check(period == 4194, "timrman: 0x42 lines is 4.19 ms");
+
+    TimerInterrupts(vm, start + period - 1);
+    Check(calls() == 0 && (IopCall("timrman", 8, {id}) & 0x800) == 0, "timer: nothing before its target");
+    TimerInterrupts(vm, start + period);
+    Check(calls() == 1, "timer: its target interrupts");
+    const u32 status = IopCall("timrman", 8, {id});
+    Check((status & 0x800) && (status & 0x158) == 0x158, "timer: status has the mode and the target reached");
+    Check((IopCall("timrman", 8, {id}) & 0x800) == 0, "timer: reading the status clears the target bit");
+
+    // Behind by three more periods: one target a call, until caught up.
+    const u64 later = start + 4 * period + 10;
+    int passes = 0;
+    while (TimerInterrupts(vm, later) && passes < 10) ++passes;
+    Check(calls() == 4 && passes == 2, "timer: every target passed is delivered, one a call");
+
+    // Disabled, a raised interrupt waits for the line to be enabled.
+    vm.Write(count + 4, 0x12345678u, 4);
+    Check(IopCall("intrman", 7, {irq, count + 4}) == 0 && vm.Read(count + 4, 4) == irq,
+          "intrman: DisableIntr gives the line it disabled");
+    Check(s32(IopCall("intrman", 7, {irq, 0})) == -103, "intrman: disabling it again fails (KE_INTRDISABLE)");
+    Check(s32(IopCall("intrman", 7, {0x27, count + 4})) == -101 && s32(vm.Read(count + 4, 4)) == -103,
+          "intrman: an illegal code - KE_ILLEGAL_INTRCODE, *res KE_INTRDISABLE");
+    Check(IopCall("intrman", 7, {9, count + 4}) == 0 && vm.Read(count + 4, 4) == 9,
+          "intrman: a line the host owns (SPU2) reads as enabled when disabled");
+    Check(IopCall("intrman", 4, {0x27, 1, code, count}) == 0 && IopCall("intrman", 5, {0x27}) == 0,
+          "intrman: DMA bus error (0x27) takes a handler");
+    TimerInterrupts(vm, start + 5 * period);
+    Check(calls() == 4, "intrman: a disabled line's handler does not run");
+    IopCall("intrman", 6, {irq});
+    TimerInterrupts(vm, start + 5 * period);
+    Check(calls() == 5, "intrman: it runs once the line is enabled");
+
+    // Without 0x40 (repeat) it interrupts once, though the target comes again.
+    IopCall("timrman", 7, {id, 0x118});
+    const u64 again = vm.hard_timers[id].start_us;
+    TimerInterrupts(vm, again + period);
+    TimerInterrupts(vm, again + 2 * period);
+    Check(calls() == 6 && (IopCall("timrman", 8, {id}) & 0x800), "timer: a one-shot interrupts once");
+
+    Check(IopCall("intrman", 5, {irq}) == 0 && s32(IopCall("intrman", 5, {irq})) == -105,
+          "intrman: a handler released, once");
+    Check(IopCall("timrman", 6, {id}) == 0 && s32(IopCall("timrman", 6, {id})) == -151,
+          "timrman: a timer freed, once");
+    vm.Free(code);
+}
+
+// sceCdSearchFile (0x80000597) in both of libcdvd's request layouts: the newer
+// 0x12C bytes (path at 0x24, the buffer's address at 0x124) and the older 0x124
+// (path at 0x20, address at 0x120).
+void CdSearchFileTakesBothLayouts() {
+    using ps2host::kSectorSize;
+    std::vector<u8> image(24 * kSectorSize, 0);
+    u8* pvd = &image[16 * kSectorSize];
+    pvd[0] = 1;
+    std::memcpy(pvd + 1, "CD001", 5);
+    Record(image, 16 * kSectorSize + 156, 20, kSectorSize, 2, std::string(1, '\0'));
+    u32 at = 20 * kSectorSize;
+    Record(image, at, 20, kSectorSize, 2, std::string(1, '\0')); at += 34;
+    Record(image, at, 20, kSectorSize, 2, std::string(1, '\1')); at += 34;
+    Record(image, at, 21, 777, 0, "DATA.BIN;1");
+    ps2host::GuestDisc().Use(image);
+    ps2host::InstallIopServers();
+    const ps2host::RpcServer search = ps2host::HostRpcServer(0x80000597u);
+    Check(bool(search), "cdvd: the search server is installed");
+    ps2host::Memory& m = ps2host::GuestMemory();
+    auto ask = [&](std::size_t size, std::size_t path_at, std::size_t address_at, const char* path,
+                   u32 record) {
+        std::vector<u8> data(size, 0);
+        std::memcpy(&data[path_at], path, std::strlen(path) + 1);
+        std::memcpy(&data[address_at], &record, 4);
+        for (u32 i = 0; i < 32; ++i) m.Write(record + i, 0xEE, 1);
+        const std::vector<u8> answer = search(0, data);
+        u32 word = 0;
+        if (answer.size() >= 4) std::memcpy(&word, answer.data(), 4);
+        return word;
+    };
+    for (const auto& [size, path_at, address_at] :
+         {std::tuple<std::size_t, std::size_t, std::size_t>{0x12C, 0x24, 0x124}, {0x124, 0x20, 0x120}}) {
+        const std::string layout = " (" + std::to_string(size) + " bytes)";
+        const u32 record = 0x00100000u;
+        Check(ask(size, path_at, address_at, "\\DATA.BIN;1", record) == 1, ("cdvd: a file found" + layout).c_str());
+        Check(m.Read(record, 4) == 21 && m.Read(record + 4, 4) == 777 && m.Read(record + 8, 1) == 'D',
+              ("cdvd: its record written to the buffer" + layout).c_str());
+        Check(ask(size, path_at, address_at, "\\NONE.BIN;1", record) == 0 && m.Read(record, 4) == 0xEEEEEEEE,
+              ("cdvd: a missing file, nothing written" + layout).c_str());
+    }
+    Check(ask(0x40, 0x20, 0x30, "\\DATA.BIN;1", 0x00100000u) == 0, "cdvd: an unknown layout is not found");
+}
+
+// The IOP's own file calls (ioman) on the disc: a sound driver's streams.
+void IopReadsDiscFilesThroughIoman() {
+    using namespace ps2host::iop;
+    using ps2host::kSectorSize;
+    std::vector<u8> image(24 * kSectorSize, 0);
+    u8* pvd = &image[16 * kSectorSize];
+    pvd[0] = 1;
+    std::memcpy(pvd + 1, "CD001", 5);
+    Record(image, 16 * kSectorSize + 156, 20, kSectorSize, 2, std::string(1, '\0'));
+    u32 at = 20 * kSectorSize;
+    Record(image, at, 20, kSectorSize, 2, std::string(1, '\0')); at += 34;
+    Record(image, at, 20, kSectorSize, 2, std::string(1, '\1')); at += 34;
+    Record(image, at, 21, 3000, 0, "SND.ADS;1");
+    for (u32 i = 0; i < 3000; ++i) image[21 * kSectorSize + i] = u8(i % 251);
+    ps2host::GuestDisc().Use(image);
+
+    Vm& vm = TheVm();
+    const u32 strings = vm.Allocate(256), buffer = vm.Allocate(256), status = buffer + 200;
+    auto path = [&](const char* text) {
+        std::memcpy(vm.At(strings, 64), text, std::strlen(text) + 1);
+        return strings;
+    };
+    auto bytes_at = [&](u32 from, u32 n) {
+        for (u32 i = 0; i < n; ++i)
+            if (vm.Read(buffer + i, 1) != (from + i) % 251) return false;
+        return true;
+    };
+
+    const s32 fd = s32(IopCall("ioman", 4, {path("cdrom0:\\SND.ADS;1"), 0x8001}));
+    Check(fd == 2, "ioman: a disc file opens (after the console's 0 and 1)");
+    Check(s32(IopCall("ioman", 4, {path("cdrom0:\\NONE.BIN;1"), 1})) == -2, "ioman: a missing file (ENOENT)");
+    Check(s32(IopCall("ioman", 4, {path("host:x"), 1})) == -19, "ioman: a device it lacks (ENODEV)");
+
+    Check(IopCall("ioman", 8, {u32(fd), 2040, 0}) == 2040, "ioman: lseek from the start");
+    Check(IopCall("ioman", 6, {u32(fd), buffer, 100}) == 100 && bytes_at(2040, 100),
+          "ioman: a read across two sectors");
+    Check(IopCall("ioman", 8, {u32(fd), 0, 1}) == 2140, "ioman: the read moved the position");
+    Check(IopCall("ioman", 8, {u32(fd), 10, 2}) == 2990, "ioman: SEEK_END takes the offset back from the end");
+    Check(IopCall("ioman", 6, {u32(fd), buffer, 100}) == 10 && bytes_at(2990, 10),
+          "ioman: a read stops at the file's end");
+    Check(IopCall("ioman", 8, {u32(fd), 5000, 0}) == 3000, "ioman: lseek stops at the end");
+    Check(s32(IopCall("ioman", 8, {u32(fd), 0, 3})) == -22, "ioman: an unknown whence (EINVAL)");
+
+    vm.Write(status, 7, 4);
+    Check(IopCall("ioman", 9, {u32(fd), 1, status}) == 0 && vm.Read(status, 4) == 0,
+          "ioman: ioctl 1 - the O_NOWAIT read is not executing");
+    Check(s32(IopCall("ioman", 9, {u32(fd), 0x6602, 0})) == -5, "ioman: an ioctl it lacks fails (EIO)");
+
+    Check(IopCall("ioman", 5, {u32(fd)}) == 0, "ioman: close");
+    Check(s32(IopCall("ioman", 6, {u32(fd), buffer, 4})) == -9, "ioman: a closed descriptor (EBADF)");
+    // Drivers open with flags 0 and read (FSIOPSND's adsOpen): it must work.
+    const s32 plain = s32(IopCall("ioman", 4, {path("cdrom0:\\SND.ADS"), 0}));
+    Check(plain == 2 && IopCall("ioman", 6, {u32(plain), buffer, 4}) == 4 && bytes_at(0, 4),
+          "ioman: a file opened with flags 0 reads");
+    IopCall("ioman", 5, {u32(plain)});
+    vm.Free(strings);
+    vm.Free(buffer);
+    ps2host::GuestDisc().Use({});
+}
+
 }  // namespace
 
 // A core's sound-data input (a block transfer's PCM): heard at its BVOL in the
@@ -2183,7 +2504,46 @@ void SettingsReadPastAByteOrderMark() {
     std::filesystem::remove(path, e);
 }
 
+void GsTouchHighByteUses32RowPages() {
+    ps2host::gs::Gs gs;
+    u32 seen_begin = 0, seen_end = 0;
+    gs.on_memory = [&](u32 begin, u32 end, bool) { seen_begin = begin; seen_end = end; };
+    auto start_transfer = [&](u32 dbp, u32 dbw, u32 psm, u32 w, u32 h) {
+        seen_begin = seen_end = 0;
+        gs.WriteRegister(0x50, (u64(dbp) << 32) | (u64(dbw) << 48) | (u64(psm) << 56));
+        gs.WriteRegister(0x51, 0);
+        gs.WriteRegister(0x52, u64(w) | (u64(h) << 32));
+        gs.WriteRegister(0x53, 0);  // host -> local
+    };
+    // PSMT8H, PSMT4HL and PSMT4HH live in the top byte of 64x32 PSMCT32 pages:
+    // a 256x256 upload at bp=0x1580, bw=4 spans 8 page rows * 4 pages * 32 blocks = 0x400 blocks.
+    for (u32 psm : {ps2host::gs::PSMT8H, ps2host::gs::PSMT4HL, ps2host::gs::PSMT4HH}) {
+        start_transfer(0x1580u, 4u, psm, 256u, 256u);
+        Check(seen_begin == 0x1580u && seen_end == 0x1980u,
+              "GS: PSMT8H/4HL/4HH Touch spans 32-row CT32 pages");
+    }
+    // 640x224 PSMT8H at bp=0x1180, bw=10 spans 7 page rows * 10 pages * 32 blocks = 0x8C0 blocks.
+    start_transfer(0x1180u, 10u, ps2host::gs::PSMT8H, 640u, 224u);
+    Check(seen_begin == 0x1180u && seen_end == 0x1A40u,
+          "GS: 640x224 PSMT8H Touch covers all 70 pages");
+}
+
+void EeFloatDivByZeroSaturates() {
+    Check(generated::FloatDiv(0x3F800000u, 0x00000000u) == 0x7F7FFFFFu,
+          "EE FPU: +1.0 / +0.0 saturates to +FLT_MAX");
+    Check(generated::FloatDiv(0xBF800000u, 0x00000000u) == 0xFF7FFFFFu,
+          "EE FPU: -1.0 / +0.0 saturates to -FLT_MAX");
+    Check(generated::FloatDiv(0x3F800000u, 0x80000000u) == 0xFF7FFFFFu,
+          "EE FPU: +1.0 / -0.0 saturates to -FLT_MAX");
+    Check(generated::FloatDiv(0xBF800000u, 0x80000000u) == 0x7F7FFFFFu,
+          "EE FPU: -1.0 / -0.0 saturates to +FLT_MAX");
+    Check(generated::FloatDiv(0x00000000u, 0x00000000u) == 0x7F7FFFFFu,
+          "EE FPU: +0.0 / +0.0 saturates to +FLT_MAX");
+}
+
 int main() {
+    GsTouchHighByteUses32RowPages();
+    EeFloatDivByZeroSaturates();
     SettingsReadPastAByteOrderMark();
     BlanksLockToTheScreen();
     BindingsKeepAndSwap();
@@ -2197,6 +2557,8 @@ int main() {
     ScratchpadAndHooks();
     BiosIsReadOnly();
     Kseg1ReachesDeviceRegisters();
+    GsCsrFieldFollowsTheFrame();
+    GsLocalToHostAndStoreImage();
     DiscFindsFilesByPath();
     WideWritesReachEveryWordsHook();
     VifSkipsDataAndAppliesMaskPath3();
@@ -2229,6 +2591,9 @@ int main() {
     MmiLanesAreScalar();
     IpuDecodesAndRetriesCleanly();
     IopInstructionsMatchTheR5900();
+    IopTimerInterruptsAtItsTarget();
+    IopReadsDiscFilesThroughIoman();
+    CdSearchFileTakesBothLayouts();
     SpuDecodesAdpcmAndPlaysAVoice();
     SpuPlaysItsSoundDataInput();
     SpuInputInterruptsAtEachHalf();

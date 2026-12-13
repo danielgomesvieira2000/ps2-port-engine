@@ -72,6 +72,12 @@ def _files(repository: str) -> list:
     # decides a verdict - liftverify.py, testplan.py - is among the modules above.
     for folder, _dirs, names in os.walk(os.path.join(engine, "runtime")):
         files += [os.path.join(folder, name) for name in names]
+    # The interpreter's native run loop (emu.py's ee_core): its source, not
+    # what it builds to.
+    crate = os.path.join(engine, "native", "ee_core")
+    for folder, dirs, names in os.walk(crate):
+        dirs[:] = [d for d in dirs if d != "target"]
+        files += [os.path.join(folder, name) for name in names]
     return sorted(files)
 
 

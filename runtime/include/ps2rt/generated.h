@@ -160,7 +160,8 @@ inline void Write64(u32 a, u64 v) { if (!RamStore(a, v)) PortWrite(a, v, 8); }
  *    that overflows **saturates** to the largest representable magnitude
  *    (0x7F7FFFFF). Letting it produce an infinity instead will make physics
  *    diverge.
- *  - Division by zero does not trap. It yields zero.
+ *  - Division by zero does not trap. It saturates to ±FLT_MAX (0x7F7FFFFF) with
+ *    sign(a) ^ sign(b), matching the Emotion Engine's COP1 DIV.S.
  */
 /* A double result as the EE's FPU leaves it in single precision: saturated, NaN
    to zero, rounded toward zero, denormals flushed (eefpu.cpp). */

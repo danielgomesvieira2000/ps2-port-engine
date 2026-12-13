@@ -842,6 +842,24 @@ void Drew(Bridge& b, Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
    coordinates inside a triangle are weighted means of its vertices' S/Q and
    T/Q (weights the barycentrics times Q, all positive), so they lie between
    the vertices' least and greatest. */
+/* Highest texel row (exclusive, 1..th) sampled by a draw's vertices and CLAMP. */
+u32 SampledRows(u64 clamp, u32 th, const ps2gpu::GsVertex* v, std::size_t n) {
+    const u32 wmt = u32((clamp >> 2) & 3);
+    if (wmt == 2) return std::min(th, u32((clamp >> 34) & 0x3FF) + 1);
+    if (wmt == 3) return std::min(th, u32(((clamp >> 24) & 0x3FF) | ((clamp >> 34) & 0x3FF)) + 1);
+    if (!n) return th;
+    float t0 = 0, t1 = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(v[i].q > 0)) return th;
+        const float t = v[i].t / v[i].q;
+        if (!std::isfinite(t)) return th;
+        if (i == 0 || t < t0) t0 = t;
+        if (i == 0 || t > t1) t1 = t;
+    }
+    if (wmt == 0 && (t0 < 0.0f || t1 > 1.0f)) return th;
+    return u32(std::clamp(std::ceil(t1 * float(th)), 1.0f, float(th)));
+}
+
 bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVertex* v, std::size_t n, Pages* out) {
     const u32 wms = u32(clamp & 3), wmt = u32(clamp >> 2 & 3);
     if (wms > 1 || wmt > 1 || tw > std::max(1u, o.fbw) * 64 || !n) return false;
@@ -1335,7 +1353,7 @@ void DumpPass(Bridge& s, const std::tuple<u32, u32, u32>& target) {
 /* `across`, when given: a target whole pages across into another too (its
    pixels that many to the right) - Burnout 3's glow draws into the second
    page column of its 128-wide strip buffer (D3 of D2). */
-Owned* Containing(Bridge& b, u32 fbp, u32 fbw, u32 psm, u32* offset, u32* across = nullptr) {
+Owned* Containing(Bridge& b, u32 fbp, u32 fbw, u32 psm, u32* offset, u32* across = nullptr, u32 rows_needed = 0) {
     // PS2HOST_GPU_NO_CONTAINING=1: each buffer an image of its own (comparisons).
     static const bool off = std::getenv("PS2HOST_GPU_NO_CONTAINING") != nullptr;
     if (off) return nullptr;
@@ -1356,7 +1374,7 @@ Owned* Containing(Bridge& b, u32 fbp, u32 fbw, u32 psm, u32* offset, u32* across
         const u32 pages_across = (fbp - o.fbp) % std::max(1u, fbw);
         if (pages_across && !across) continue;
         const u32 rows = (fbp - o.fbp) / std::max(1u, fbw) * (Is16(psm) ? 64 : 32);
-        if (rows >= o.height || (best && o.fbp < best->fbp)) continue;
+        if (rows >= o.height || (rows_needed && rows + rows_needed > o.height) || (best && o.fbp < best->fbp)) continue;
         best = &o;
         *offset = rows;
         if (across) *across = pages_across * 64;
@@ -2147,20 +2165,27 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             const u32 candidates[2] = {tex_format == 2 ? tex_psm : gs::PSMCT32,
                                        tex_format == 2 ? tex_psm : tex_format == 4 ? gs::PSMCT32 : gs::PSMCT24};
             const u32 tex_fbw = Bits(c.tex0, 14, 6);
+            const u32 sampled_v = SampledRows(c.clamp, th, v, n);
             for (u32 psm : candidates) {
                 u32 tex_fbp = tbp_blocks / 32;
-                // Inside another target (Containing): that one, its rows lower.
+                // Inside another target (Containing): that one, its rows lower,
+                // only when the sampled rows fit inside that target's height and
+                // the GPU holds newer drawing there (not a CPU-uploaded image
+                // like a 640x448 FMV placed in memory after a 224-row buffer).
                 if (s.primary && !s.owned.count(std::make_tuple(tex_fbp, tex_fbw, psm, false))) {
                     u32 offset = 0;
-                    if (Owned* base = Containing(s, tex_fbp, tex_fbw, psm, &offset)) {
-                        tex_fbp = base->fbp;
-                        t_offset = offset;
-                        for (std::size_t i = 0; i < n; ++i) v[i].t += float(offset) * v[i].q / float(th);
+                    const auto tex_blocks = Blocks(tex_fbp, tex_fbw, psm, sampled_v);
+                    if (GpuHolds(s, tex_blocks.first, tex_blocks.second)) {
+                        if (Owned* base = Containing(s, tex_fbp, tex_fbw, psm, &offset, nullptr, sampled_v)) {
+                            tex_fbp = base->fbp;
+                            t_offset = offset;
+                            for (std::size_t i = 0; i < n; ++i) v[i].t += float(offset) * v[i].q / float(th);
+                        }
                     }
                 }
                 const bool known = s.primary ? s.owned.count(std::make_tuple(tex_fbp, tex_fbw, psm, false)) != 0
                                              : s.renderer->HasTarget(tex_fbp, tex_fbw, psm);
-                if (!known) {
+                if (!known || (s.primary && t_offset + sampled_v > s.owned[std::make_tuple(tex_fbp, tex_fbw, psm, false)].height)) {
                     if (t_offset)
                         for (std::size_t i = 0; i < n; ++i) v[i].t -= float(t_offset) * v[i].q / float(th);
                     t_offset = 0;
@@ -2168,6 +2193,8 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                 }
                 if (s.primary) {
                     Owned& source = s.owned[std::make_tuple(tex_fbp, tex_fbw, psm, false)];
+                    const u32 sample_rows = std::min(source.height, std::max(1u, t_offset + sampled_v));
+                    const bool past_end = Blocks(tex_fbp, tex_fbw, psm, sample_rows).second > source.end;
                     Pages sampled;
                     if (g_native) {
                         // (a native draw's coordinates are its mesh's, not the stand-in's: the whole texture, as
@@ -2177,10 +2204,12 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                             Sample(s, source, PagesOf(source, 0, tw, 0, std::max(1u, th)));
                         else
                             Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);
-                    } else if (SampledPages(source, c.clamp, tw, th, v, n, &sampled)) {
+                    } else if (!(source.stale_beyond && past_end) &&
+                               SampledPages(source, c.clamp, tw, th, v, n, &sampled)) {
                         Sample(s, source, sampled);
                     } else {
-                        Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);   // sampling grows nothing
+                        Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height,
+                            source.stale_beyond && past_end ? sample_rows : 1u);
                     }
                     tex_source = &source;
                 }

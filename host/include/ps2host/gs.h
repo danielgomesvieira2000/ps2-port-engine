@@ -273,6 +273,15 @@ public:
     /* A transfer into local memory that Touch announced is done: its last
        pixel written (the GPU bridge patches what it holds newer then). */
     std::function<void()> on_transfer_done;
+    /* GS FINISH register (0x61) written: drawing/transfers before it are done
+       (sets GS_CSR bit 1 in devices.cpp). */
+    std::function<void()> on_finish;
+    /* Local-to-host transfer readback (TRXDIR = 1, sceGsExecStoreImage):
+       quadwords buffered by LocalToHost, read out via VIF1 DMA (DIR = 0) or
+       VIF1_FIFO reads once the GS is synced. */
+    std::size_t HostReadbackQwords() const;
+    std::size_t ReadHostQwords(u8* dst, std::size_t qwords);
+    void ClearHostReadback();
     /* PC effects: A+D writes to GS register addresses 0x70-0x7F, which no
        GS has (the console's, PCSX2's and the software GS ignore them). A
        game's port writes them into its own packet stream, so that an effect
@@ -365,6 +374,9 @@ public:
     mutable TouchSeen last_transfer{};
 private:
     void LocalToLocal();
+    void LocalToHost();
+    std::vector<u8> host_readback_;
+    std::size_t host_readback_pos_ = 0;
 
     std::FILE* record_ = nullptr;               // BeginRecord's stream
     GsPicture* keep_ = nullptr;                 // KeepInput's

@@ -8,7 +8,8 @@
  *  - There are no infinities or NaNs. A result too large to represent saturates
  *    to the largest finite magnitude (bit pattern 0x7F7FFFFF), and a NaN - which
  *    can only enter as a bit pattern loaded from memory - becomes zero.
- *  - Division by zero does not trap and yields zero.
+ *  - Division by zero does not trap and saturates to ±FLT_MAX (0x7F7FFFFF) with
+ *    sign(a) ^ sign(b), matching the Emotion Engine's COP1 DIV.S.
  *
  * These definitions are the reference: they reproduce the R5900 interpreter in
  * tools/ps2decomp/emu.py exactly, and the compiled-code check (tools/ps2decomp/cppcheck.py)
@@ -88,7 +89,7 @@ u32 FloatMulSub(u32 acc, u32 a, u32 b) {
 u32 FloatDiv(u32 a, u32 b) {
     const double divisor = FromBits(b);
     if (divisor == 0.0) {
-        return ToBits(0.0);
+        return ((a ^ b) & 0x80000000u) | 0x7F7FFFFFu;
     }
     return ToBits(double(FromBits(a)) / divisor);
 }

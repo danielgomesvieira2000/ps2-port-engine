@@ -474,10 +474,16 @@ class TestFloatModelling(unittest.TestCase):
         self.assertEqual(self.to_float(result.evaluate((0, 0, 0, 0), self._read)),
                          -FLOAT_MAX)
 
-    def test_division_by_zero_yields_zero(self):
-        """The FPU flags this rather than trapping."""
-        result = self.FloatOp("div", Const(self.to_bits(1.0)), Const(self.to_bits(0.0)))
-        self.assertEqual(self.to_float(result.evaluate((0, 0, 0, 0), self._read)), 0.0)
+    def test_division_by_zero_saturates(self):
+        """EE COP1 DIV.S saturates division by zero to ±FLT_MAX with sign(a) ^ sign(b)."""
+        pos = self.FloatOp("div", Const(self.to_bits(1.0)), Const(self.to_bits(0.0)))
+        self.assertEqual(pos.evaluate((0, 0, 0, 0), self._read), 0x7F7FFFFF)
+        neg = self.FloatOp("div", Const(self.to_bits(-1.0)), Const(self.to_bits(0.0)))
+        self.assertEqual(neg.evaluate((0, 0, 0, 0), self._read), 0xFF7FFFFF)
+        neg_zero = self.FloatOp("div", Const(self.to_bits(1.0)), Const(0x80000000))
+        self.assertEqual(neg_zero.evaluate((0, 0, 0, 0), self._read), 0xFF7FFFFF)
+        zero_zero = self.FloatOp("div", Const(self.to_bits(0.0)), Const(self.to_bits(0.0)))
+        self.assertEqual(zero_zero.evaluate((0, 0, 0, 0), self._read), 0x7F7FFFFF)
 
     def test_conversions(self):
         to_float = self.IntToFloat(Const(7)).evaluate((0, 0, 0, 0), self._read)

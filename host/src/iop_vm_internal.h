@@ -85,17 +85,42 @@ struct MessageBox {
     std::deque<std::pair<u32, u32>> waiting;     // (thread, where its message goes)
 };
 
-// A hardware timer a module took (timrman): its handler runs as an interrupt
-// every `compare` counts of its clock, and returns the next compare value (0:
-// the timer stops).
+// A hardware timer a module took (timrman), one of the IOP's six counters
+// (`index`). Two ways to drive it:
+//  - SetTimerHandler/StartHardTimer: `handler` runs as an interrupt every
+//    `compare` counts of its clock, and returns the next compare value (0:
+//    the timer stops);
+//  - its registers (SetTimerMode, SetTimerCompare, GetTimerStatus): `mode` as
+//    written, the counter counting from `start_us`; reaching the target sets
+//    status bit 0x800 and, with 0x10 in the mode, raises the counter's
+//    interrupt for the handler intrman has for it (Vm::interrupts).
 struct HardTimer {
     u32 source = 1, prescale = 1, compare = 0, handler = 0, common = 0;
     bool running = false;
     u64 due_us = 0;
+    u32 index = 0, size = 16;
+    u32 mode = 0;                   // 0: not driven through its registers
+    u32 flags = 0;                  // 0x800 target / 0x1000 overflow reached, until read
+    bool interrupted = false;       // a one-shot (no 0x40) has raised its interrupt
+    u64 start_us = 0;               // when the counter was last 0
 };
 
-/* The time between a hardware timer's interrupts. */
+/* The time between a hardware timer's interrupts; `ticks` of its clock. */
 u64 HardTimerPeriodUs(const HardTimer& t);
+u64 HardTimerTicksUs(const HardTimer& t, u64 ticks);
+
+// An interrupt line as intrman keeps it: the handler registered for it (its
+// return: nonzero, the line is enabled again; 0, it stays disabled), whether
+// it is enabled (I_MASK) and raised but not yet handled (I_STAT).
+struct Interrupt {
+    u32 handler = 0, arg = 0;
+    bool enabled = false, pending = false;
+};
+
+// A file the IOP's ioman opened on the disc.
+struct IoFile {
+    u32 lsn = 0, size = 0, position = 0, mode = 0;
+};
 
 struct Alarm {
     u64 due_us = 0;
@@ -136,6 +161,8 @@ struct Vm {
     std::map<u32, Alarm> alarms;
     std::map<u32, MessageBox> mailboxes;
     std::map<u32, HardTimer> hard_timers;
+    std::map<u32, Interrupt> interrupts;          // by interrupt code
+    std::map<s32, IoFile> files;                  // ioman's, by descriptor
     std::vector<std::pair<u32, u32>> completions;  // (function, data): DMA-done callbacks due
     std::map<u32, std::pair<u32, u32>> command_handlers;   // command -> (function, data)
     std::map<u32, RpcServerEntry> rpc_servers;            // server address -> entry
@@ -213,6 +240,13 @@ inline void Return(Context& c, u32 value) { c.r[2] = value; }
 Library FindLibrary(const std::string& library, u32 index);
 /* Its documented name, for messages. */
 std::string ExportName(const std::string& library, u32 index);
+
+/* Hardware timers driven through their registers (HardTimer): each target
+   due by `now` reached, its interrupt raised, then every raised interrupt
+   that is enabled and has a handler run (iop_libs.cpp). One target a timer a
+   call, so the threads its handler wakes run before the next. True while a
+   timer is still behind `now`. */
+bool TimerInterrupts(Vm& vm, u64 now);
 
 /* Starts the next waiting request of a server thread in sceSifRpcLoop. */
 void ServeNext(Vm& vm, Thread& t);

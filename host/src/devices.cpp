@@ -11,8 +11,8 @@
  *      (16 quadwords deep), and GIF_STAT's FQC counts it - code handing PATH3
  *      over to VIF1 waits for the GIF to have taken its data before letting VIF1
  *      go. Unmasking drains it.
- * GS:  CSR reports a vertical blank on every read, its field bit alternating, so
- *      a wait for the next frame ends.
+ * GS:  CSR reports a vertical blank on every read, its field bit the frame's
+ *      parity, so a wait for the next frame ends.
  * Timers: in host time, with their interrupts (timers.cpp).
  * VIF1: quadwords stored to its FIFO are decoded as VIFcodes (vif.cpp);
  *      MSKPATH3 shows in GIF_STAT's M3P bit, which code that hands PATH3 over
@@ -89,9 +89,20 @@ void SetDStat(u32 value) {
     *reinterpret_cast<u32*>(GuestMemory().Translate(kDStat, 4)) = value;
 }
 constexpr u32 kGsCsr = 0x12001000u;
+constexpr u32 kGsBusdir = 0x12001040u;
+constexpr u32 kGifCtrl = 0x10003000u;
 constexpr u32 kGifStat = 0x10003020u;
+constexpr u32 kVif1Stat = 0x10003C00u;
 constexpr u32 kGifStatM3P = 1u << 1;
 constexpr u32 kGifStatFqcShift = 24, kGifStatFqc = 0x1Fu << kGifStatFqcShift;
+
+// GS FINISH (register 0x61 -> GS_CSR bit 1) and GS Local->Host readback via
+// VIF1 (TRXDIR = 1, GS_BUSDIR = 1, VIF1_STAT.FDR = 1: sceGsExecStoreImage).
+std::atomic<bool> g_gs_finish{false};
+std::atomic<bool> g_gs_finish_cleared{false};
+std::atomic<u32> g_gs_busdir{0};
+std::atomic<u32> g_vif1_fdr{0};
+u8 g_vif1_fifo_latch[16] = {};
 
 // PATH3: GIF DMA data to the GS, held while VIF1 has PATH3 masked - it goes
 // after the PATH2 data VIF1 sends meanwhile, as the GIF arbitrates.
@@ -275,11 +286,47 @@ std::shared_ptr<ChainCopy> NewChainCopy() {
 u64 g_chain_words = 0;
 std::function<void(Vif1Chain&)> g_vif1_filter;     // SetVif1ChainFilter
 
+// VIF1 DMA from VIF1 to memory (DIR = 0): GS Local->Host readback
+// (sceGsExecStoreImage). Transfers QWC quadwords buffered by Gs::LocalToHost
+// into main RAM or the scratchpad (when MADR bit 31 / SPR is set).
+std::string Vif1FromGs(const Channel& ch, u32 chcr, bool describe) {
+    JoinVif1();
+    SyncGs();
+    Memory& m = GuestMemory();
+    const u32 madr = u32(m.Read(ch.base + kMadr, 4));
+    const u32 qwc = u32(m.Read(ch.base + kQwc, 4));
+    const bool spr = (madr >> 31) != 0;
+    std::vector<u8> buf(std::size_t(qwc) * 16);
+    const std::size_t got = qwc ? gs::TheGs().ReadHostQwords(buf.data(), qwc) : 0;
+    if (qwc) {
+        if (spr) {
+            u32 at = madr & 0x3FF0u;
+            for (std::size_t off = 0; off < buf.size();) {
+                const std::size_t n = std::min<std::size_t>(buf.size() - off, 0x4000u - at);
+                m.WriteBytes(kScratchpadBase + at, buf.data() + off, n);
+                off += n;
+                at = (at + u32(n)) & 0x3FFFu;
+            }
+        } else {
+            m.WriteBytes(madr & 0x1FFFFFFFu, buf.data(), buf.size());
+        }
+    }
+    *Register(ch.base + kMadr) = (madr & 0x80000000u) | ((madr + 16u * qwc) & 0x7FFFFFFFu);
+    *Register(ch.base + kQwc) = 0;
+    *Register(ch.base) = chcr;
+    if (!describe) return {};
+    char text[160];
+    std::snprintf(text, sizeof text, "%zu/%u quadwords from GS to %s0x%08X", got, unsigned(qwc),
+                  spr ? "SPR " : "", unsigned(spr ? (madr & 0x3FF0u) : (madr & 0x1FFFFFFFu)));
+    return text;
+}
+
 // Walks a started transfer and leaves the registers as it would; returns a
 // note (when `describe`: a transfer is noted only the first time).
 std::string Walk(const Channel& ch, u32 chcr, bool describe) {
     Memory& m = GuestMemory();
     if (ch.base == 0x1000D000u || ch.base == 0x1000D400u) return Scratchpad(ch, chcr, describe);
+    if (ch.base == 0x10009000u && (chcr & 1u) == 0) return Vif1FromGs(ch, chcr, describe);
     DmaChannelState state{chcr, u32(m.Read(ch.base + kMadr, 4)), u32(m.Read(ch.base + kQwc, 4)),
                           u32(m.Read(ch.base + kTadr, 4)), u32(m.Read(ch.base + kAsr0, 4)),
                           u32(m.Read(ch.base + kAsr1, 4))};
@@ -837,6 +884,19 @@ void InstallDevices() {
         g_path3_masked = masked;
         if (!masked) ReleasePath3(false);
     };
+    m.OnWrite(kGifCtrl, [](u32, u64 value) {
+        if (!(value & 1u)) return;                  // RST: reset GIF and clear PATH3 mask
+        if (Shadowing()) {
+            GifShadowFromMemory();
+            g_guessed_last = 0;
+            ShadowMask(false);
+        }
+        Vif1Run([] {
+            g_path3_masked = false;
+            *Register(kGifStat) &= ~(kGifStatM3P | kGifStatFqc);
+            ReleasePath3(true);
+        });
+    });
     Vif1().on_direct = [](u32 word) { GsWord(2, word); };
     Vif1().on_direct_block = [](const u32* words, u32 count, u32 from) {
         if (!g_path2_filter || from == gs::Gs::kNoSource) return GsWords(2, words, count, from);
@@ -888,10 +948,89 @@ void InstallDevices() {
             for (u32 word : words) Vif1().Word(word);
         });
     });
+    gs::TheGs().on_finish = [] { g_gs_finish.store(true, std::memory_order_release); };
+    m.OnWrite(kGsBusdir, [](u32, u64 value) {
+        const u32 dir = u32(value) & 1u;
+        g_gs_busdir.store(dir, std::memory_order_release);
+        if (dir == 0) {
+            JoinVif1();
+            SyncGs();
+            gs::TheGs().ClearHostReadback();
+        }
+    });
+    m.OnWrite(kVif1Stat, [](u32, u64 value) {
+        g_vif1_fdr.store((u32(value) >> 23) & 1u, std::memory_order_release);
+    });
+    m.OnRead(kVif1Stat, [](u32, u64 stored) {
+        u32 v = u32(stored) & ~0x1F800000u;
+        if (g_vif1_fdr.load(std::memory_order_acquire)) {
+            v |= 0x00800000u;
+            if (g_gs_busdir.load(std::memory_order_acquire)) {
+                JoinVif1();
+                SyncGs();
+                const std::size_t rem = gs::TheGs().HostReadbackQwords();
+                v |= u32(std::min<std::size_t>(rem, 16)) << 24;
+            }
+        }
+        return u64(v);
+    });
+    m.OnRead(kVif1Fifo + 0, [](u32, u64 stored) {
+        if (g_vif1_fdr.load(std::memory_order_acquire) && g_gs_busdir.load(std::memory_order_acquire)) {
+            JoinVif1();
+            SyncGs();
+            gs::TheGs().ReadHostQwords(g_vif1_fifo_latch, 1);
+            u64 lo = 0;
+            std::memcpy(&lo, g_vif1_fifo_latch, 8);
+            return lo;
+        }
+        return stored;
+    });
+    m.OnRead(kVif1Fifo + 4, [](u32, u64 stored) {
+        if (g_vif1_fdr.load(std::memory_order_acquire) && g_gs_busdir.load(std::memory_order_acquire)) {
+            u32 w = 0;
+            std::memcpy(&w, g_vif1_fifo_latch + 4, 4);
+            return u64(w);
+        }
+        return stored;
+    });
+    m.OnRead(kVif1Fifo + 8, [](u32, u64 stored) {
+        if (g_vif1_fdr.load(std::memory_order_acquire) && g_gs_busdir.load(std::memory_order_acquire)) {
+            u64 hi = 0;
+            std::memcpy(&hi, g_vif1_fifo_latch + 8, 8);
+            return hi;
+        }
+        return stored;
+    });
+    m.OnRead(kVif1Fifo + 12, [](u32, u64 stored) {
+        if (g_vif1_fdr.load(std::memory_order_acquire) && g_gs_busdir.load(std::memory_order_acquire)) {
+            u32 w = 0;
+            std::memcpy(&w, g_vif1_fifo_latch + 12, 4);
+            return u64(w);
+        }
+        return stored;
+    });
+    m.OnWrite(kGsCsr, [](u32, u64 value) {
+        if (value & 2u) {
+            g_gs_finish.store(false, std::memory_order_release);
+            g_gs_finish_cleared.store(true, std::memory_order_release);
+        }
+        if (value & 0x200u) {                       // RESET
+            g_gs_finish.store(false, std::memory_order_release);
+            g_gs_finish_cleared.store(false, std::memory_order_release);
+        }
+    });
     m.OnRead(kGsCsr, [](u32, u64 stored) {
-        static u64 field = 0;
-        field ^= 1u << 13;                          // FIELD alternates each frame
-        return (stored & ~u64(1u << 13)) | field | (1u << 3);   // VSINT pending
+        // FIELD by the frame's parity, not toggled per read: a vblank handler that reads
+        // CSR each frame (Armored Core 2's movie player) would otherwise cancel the toggle
+        // and a sceGsSyncV loop waiting for the other field would never see it.
+        if (g_gs_finish_cleared.load(std::memory_order_acquire) && !g_gs_finish.load(std::memory_order_acquire)) {
+            JoinVif1();
+            SyncGs();
+        }
+        const bool finish = g_gs_finish.load(std::memory_order_acquire);
+        if (finish) g_gs_finish_cleared.store(false, std::memory_order_release);
+        const u64 field = u64(FrameNumber() & 1) << 13;
+        return (stored & ~(u64(1u << 13) | u64(1u << 1))) | field | (1u << 3) | (finish ? 2ull : 0ull);
     });
     m.OnRead(0x1000F000u, [](u32, u64) { return u64(IntcStat()); });     // INTC_STAT
     m.OnWrite(0x1000F000u, [](u32, u64 value) { ClearIntcStat(u32(value) & 0x7FFFu); });

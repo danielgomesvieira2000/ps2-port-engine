@@ -248,6 +248,10 @@ def _build(paths, work: str) -> str:
                                  ("eefpu.cpp", "eeint.cpp", "lifted_support.cpp", "vu0.cpp")]
     cppcheck._BUILDS += 1
     dll = os.path.join(work, "equivalence_%d_%d.dll" % (os.getpid(), cppcheck._BUILDS))
+    if os.name != "nt":
+        cppcheck.compile_shared(all_sources, [os.path.join(cppcheck.RUNTIME, "include")], dll,
+                                os.path.join(work, "build.log"))
+        return dll
     # The sources go in a response file: a hundred and more paths are longer than
     # the 8,191 characters a cmd command line may be.
     response = os.path.join(work, "sources.rsp")

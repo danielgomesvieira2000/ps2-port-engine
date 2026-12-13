@@ -523,6 +523,8 @@ std::vector<u8> Padman(u32 /*procedure*/, const std::vector<u8>& request) {
             std::snprintf(text, sizeof text, "PAD: padman command 0x%X (answered done)", unsigned(command));
             Note("padman " + std::to_string(command), text);
             Put(answer, 0xC, 1);
+            if (command == 6 || command == 7 || command == 8) Put(answer, 0x14, 1);
+            if (command == 0xA) Put(answer, 0x10, 1);
             return answer;
         }
     }

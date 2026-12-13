@@ -18,11 +18,24 @@ operations sign-extend their result into the destination register.
 
 from __future__ import annotations
 
+import os
 import struct
 import sys
 
 from . import layout, vu0
 from .r5900 import DISASM, GPR
+
+# The run loop in Rust (engine/native/ee_core, built by tools/build_native.py):
+# the same results as the loop below - tools/emucheck.py checks that - many
+# times faster. Used when built, unless PS2_EMU=python; PS2_EMU=rust requires it.
+_THIS = sys.modules[__name__]
+_ee_core = None
+if os.environ.get("PS2_EMU", "") != "python":
+    try:
+        from . import ee_core as _ee_core
+    except ImportError:
+        if os.environ.get("PS2_EMU", "") == "rust":
+            raise
 
 MASK64 = (1 << 64) - 1
 MASK32 = 0xFFFFFFFF
@@ -356,6 +369,8 @@ class Machine:
     # information everywhere except in a differential test.
     map_faults = False
     FAULT_RETRIES = 16
+    # Whether calls run in ee_core; per machine, so emucheck can run both.
+    use_rust = _ee_core is not None
 
     def call(self, addr: int, args=(), max_instructions: int = 2_000_000,
              stack_top: int = None) -> int:
@@ -415,6 +430,9 @@ class Machine:
             return 0
 
         budget = max_instructions
+        if self.use_rust and not self.count_visits:
+            _ee_core.run(self, _THIS, 0, budget, 0, 0)
+            return _sign32(self.get32(2))
         while True:
             if self.pc == RETURN_SENTINEL:
                 break
@@ -447,6 +465,9 @@ class Machine:
         if entry_sp is None:
             entry_sp = self.get32(29)
         self.pc = addr
+        if self.use_rust and not self.count_visits:
+            _ee_core.run(self, _THIS, 1, max_instructions, return_address, entry_sp)
+            return
         executed = 0
         while not (self.pc == return_address and self.get32(29) >= entry_sp):
             self.step()
@@ -960,12 +981,13 @@ def _op_cvt_s_w(m: Machine, ins) -> None:
 
 
 def _op_div_s(m: Machine, ins) -> None:
-    divisor = _fp_from_bits(m.fpr[_ft(ins)])
+    a, b = m.fpr[_fs(ins)], m.fpr[_ft(ins)]
+    divisor = _fp_from_bits(b)
     if divisor == 0.0:
-        # The FPU flags this rather than trapping, so yield zero instead of raising.
-        m.fpr[_fd(ins)] = _fp_bits(0.0)
+        # The EE's COP1 DIV.S does not trap; divide-by-zero saturates to ±FLT_MAX with sign(fs) ^ sign(ft).
+        m.fpr[_fd(ins)] = ((a ^ b) & 0x80000000) | 0x7F7FFFFF
         return
-    m.fpr[_fd(ins)] = _fp_bits(_f32(_fp_from_bits(m.fpr[_fs(ins)]) / divisor))
+    m.fpr[_fd(ins)] = _fp_bits(_f32(_fp_from_bits(a) / divisor))
 
 
 

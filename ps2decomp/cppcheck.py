@@ -92,6 +92,66 @@ def find_vcvars() -> str:
     return vcvars
 
 
+def require_compiler() -> None:
+    """Raise CompilerUnavailable unless the C++ check can build here: MSVC on
+    Windows, clang++ (or g++, or $CXX) elsewhere."""
+    import shutil
+
+    if os.name == "nt":
+        find_vcvars()
+    elif not (os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")):
+        raise CompilerUnavailable("no clang++ or g++ found")
+
+
+def compile_shared(sources, include_dirs, library: str, log_path: str, parallel: int = 4) -> None:
+    """Off Windows: the sources into a shared library with clang++ (or $CXX),
+    as the MSVC builds do it - optimised, C++17, no fused multiply-add, no
+    strict aliasing (MSVC assumes none). Errors are raised as CompileError in
+    MSVC's `file(line): error ...` shape, which the callers parse to find the
+    functions to drop."""
+    import concurrent.futures
+    import shutil
+
+    compiler = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
+    if not compiler:
+        raise CompilerUnavailable("no clang++ or g++ found")
+    work_dir = os.path.dirname(library)
+    flags = ["-std=c++17", "-O2", "-fPIC", "-w", "-ffp-contract=off", "-fno-strict-aliasing",
+             "-D__declspec(x)="] + ["-I" + os.path.abspath(path) for path in include_dirs]
+    # Every error in one build: the callers drop each function named, and a
+    # compiler stopping at its first 20 turns that into a round per handful.
+    flags.append("-ferror-limit=0" if "clang" in os.path.basename(compiler) else "-fmax-errors=0")
+    stem = os.path.splitext(os.path.basename(library))[0]
+
+    def compile_one(item):
+        index, source = item
+        obj = os.path.join(work_dir, "%s_%d_%s.o" % (stem, index, os.path.basename(source)))
+        result = subprocess.run([compiler] + flags + ["-c", source, "-o", obj],
+                                capture_output=True, text=True)
+        return obj, result.returncode, result.stdout + result.stderr
+
+    with concurrent.futures.ThreadPoolExecutor(max(1, parallel)) as pool:
+        compiled = list(pool.map(compile_one, enumerate(os.path.abspath(s) for s in sources)))
+    log = "".join(output for _obj, _code, output in compiled)
+    if not any(code for _obj, code, _output in compiled):
+        result = subprocess.run([compiler, "-shared", "-o", library]
+                                + [obj for obj, _code, _output in compiled],
+                                capture_output=True, text=True)
+        log += result.stdout + result.stderr
+        failed = result.returncode != 0
+    else:
+        failed = True
+    with open(log_path, "w", encoding="utf-8") as handle:
+        handle.write(log)
+    for obj, _code, _output in compiled:
+        if os.path.exists(obj):
+            os.remove(obj)
+    if failed:
+        errors = ["%s(%s): error %s" % match.groups() for match in
+                  re.finditer(r"^(.*?):(\d+):\d+: (?:fatal )?error: (.*)$", log, re.M)]
+        raise CompileError("\n".join(errors) or log[-2000:] or "the build did not run")
+
+
 def functions_in(source: str) -> list:
     """(address, name, return type, parameter indices) for every emitted function."""
     found = []
@@ -217,7 +277,7 @@ def harness_source(functions, typed: bool, externs=()) -> str:
 
 def build(generated_path: str, runtime_sources, include_dir: str, work_dir: str) -> tuple:
     """Compile the generated file into a DLL; returns (dll path, functions)."""
-    vcvars = find_vcvars()
+    vcvars = find_vcvars() if os.name == "nt" else None
     # Absolute: the build script changes into work_dir before compiling, so a
     # relative path (a relative --game) would name a file that is not there.
     work_dir = os.path.abspath(work_dir)
@@ -243,6 +303,10 @@ def build(generated_path: str, runtime_sources, include_dir: str, work_dir: str)
     # /O2 on purpose: an optimiser is what turns undefined behaviour into wrong
     # answers, so checking an unoptimised build would hide exactly the problems
     # this exists to find.
+    if vcvars is None:
+        compile_shared(sources, [include_dir, generated_dir], dll,
+                       os.path.join(work_dir, "build.log"))
+        return dll, functions
     script = os.path.join(work_dir, "build.bat")
     with open(script, "w", encoding="utf-8") as handle:
         handle.write("@echo off\n")

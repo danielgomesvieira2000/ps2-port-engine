@@ -131,6 +131,8 @@ void RequestDelivery();
 void QueueRpcEnd(const std::vector<u8>& request, u32 server, u32 buffer, u32 cbuffer);
 /* The IOP services the engine implements: CD/DVD (cdvd.cpp), ... */
 void InstallIopServers();
+/* The host's server for `sid`, or an empty function: for tests. */
+RpcServer HostRpcServer(u32 sid);
 void InstallFileIo();
 void InstallLoadFile();
 /* The release of the IOP's SDK modules ("2800"): the ROM's, or the replacement

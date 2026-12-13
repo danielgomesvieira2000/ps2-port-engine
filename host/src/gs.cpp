@@ -302,12 +302,17 @@ void Gs::Apply(u32 address, u64 value) {
                     Touch(Bits(bitbltbuf_, 0, 14), Bits(bitbltbuf_, 16, 6), Bits(bitbltbuf_, 24, 6),
                           Bits(trxpos_, 0, 11), Bits(trxpos_, 16, 11), w, h, false);
             }
+            if (trxdir_ == 1) LocalToHost();
             if (trxdir_ == 2) {
                 LocalToLocal();
                 if (on_transfer_done) on_transfer_done();
             }
             break;
         case 0x54: Transfer(value, 0); break;          // HWREG: 64 bits
+        case 0x61:                                     // FINISH
+            Finish();
+            if (on_finish) on_finish();
+            break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76:
         case 0x77: case 0x78: case 0x79: case 0x7A: case 0x7B: case 0x7C: case 0x7D:
             effect_params_[address - 0x70] = value;
@@ -406,6 +411,102 @@ void Gs::LocalToLocal() {
         for (u32 x = 0; x < w; ++x) copy[y * w + x] = memory.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm);
     for (u32 y = 0; y < h; ++y)
         for (u32 x = 0; x < w; ++x) memory.Write(dbp, dbw, (dx + x) % 2048, (dy + y) % 2048, dpsm, copy[y * w + x]);
+}
+
+void Gs::LocalToHost() {
+    Finish();
+    host_readback_.clear();
+    host_readback_pos_ = 0;
+    const u32 sbp = Bits(bitbltbuf_, 0, 14), sbw = Bits(bitbltbuf_, 16, 6), spsm = Bits(bitbltbuf_, 24, 6);
+    const u32 sx = Bits(trxpos_, 0, 11), sy = Bits(trxpos_, 16, 11);
+    const u32 w = Bits(trxreg_, 0, 12), h = Bits(trxreg_, 32, 12);
+    if (!w || !h) return;
+    const std::size_t pixels = std::size_t(w) * h;
+    auto push_bytes = [&](std::size_t expected) { host_readback_.reserve((expected + 15) & ~std::size_t(15)); };
+    switch (spsm) {
+        case PSMCT32: case PSMZ32:
+            push_bytes(pixels * 4);
+            for (u32 y = 0; y < h; ++y)
+                for (u32 x = 0; x < w; ++x) {
+                    const u32 p = memory.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm);
+                    host_readback_.push_back(u8(p));
+                    host_readback_.push_back(u8(p >> 8));
+                    host_readback_.push_back(u8(p >> 16));
+                    host_readback_.push_back(u8(p >> 24));
+                }
+            break;
+        case PSMCT24: case PSMZ24:
+            push_bytes(pixels * 3);
+            for (u32 y = 0; y < h; ++y)
+                for (u32 x = 0; x < w; ++x) {
+                    const u32 p = memory.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm);
+                    host_readback_.push_back(u8(p));
+                    host_readback_.push_back(u8(p >> 8));
+                    host_readback_.push_back(u8(p >> 16));
+                }
+            break;
+        case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S:
+            push_bytes(pixels * 2);
+            for (u32 y = 0; y < h; ++y)
+                for (u32 x = 0; x < w; ++x) {
+                    const u32 p = memory.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm);
+                    host_readback_.push_back(u8(p));
+                    host_readback_.push_back(u8(p >> 8));
+                }
+            break;
+        case PSMT8: case PSMT8H:
+            push_bytes(pixels);
+            for (u32 y = 0; y < h; ++y)
+                for (u32 x = 0; x < w; ++x) {
+                    const u32 p = memory.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm);
+                    host_readback_.push_back(u8(p));
+                }
+            break;
+        case PSMT4: case PSMT4HL: case PSMT4HH: {
+            push_bytes((pixels + 1) / 2);
+            bool high = false;
+            u8 byte = 0;
+            for (u32 y = 0; y < h; ++y)
+                for (u32 x = 0; x < w; ++x) {
+                    const u8 nib = u8(memory.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm) & 15u);
+                    if (!high) {
+                        byte = nib;
+                        high = true;
+                    } else {
+                        host_readback_.push_back(u8(byte | (nib << 4)));
+                        high = false;
+                    }
+                }
+            if (high) host_readback_.push_back(byte);
+            break;
+        }
+        default: break;
+    }
+    while (host_readback_.size() & 15u) host_readback_.push_back(0);
+}
+
+std::size_t Gs::HostReadbackQwords() const {
+    return host_readback_pos_ < host_readback_.size() ? (host_readback_.size() - host_readback_pos_) / 16 : 0;
+}
+
+std::size_t Gs::ReadHostQwords(u8* dst, std::size_t qwords) {
+    const std::size_t avail = HostReadbackQwords();
+    const std::size_t take = std::min(avail, qwords);
+    if (take) {
+        std::memcpy(dst, host_readback_.data() + host_readback_pos_, take * 16);
+        host_readback_pos_ += take * 16;
+    }
+    if (take < qwords) std::memset(dst + take * 16, 0, (qwords - take) * 16);
+    if (host_readback_pos_ >= host_readback_.size()) {
+        host_readback_.clear();
+        host_readback_pos_ = 0;
+    }
+    return take;
+}
+
+void Gs::ClearHostReadback() {
+    host_readback_.clear();
+    host_readback_pos_ = 0;
 }
 
 // ---------------------------------------------------------------- CLUT
@@ -539,7 +640,8 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
     (void)x;
     // Whole rows of pages: buffers are laid out a page (8 KB, 32 blocks) at a
     // time, rows of FBW pages, 32 to 128 pixels tall by format.
-    const u32 page_rows = (psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24) ? 32
+    const u32 page_rows = (psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24 ||
+                           psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH) ? 32
                         : (psm == PSMT4) ? 128 : 64;
     const u32 pages_wide = std::max(1u, (psm == PSMT8 || psm == PSMT4) ? bw / 2 : bw);
     const u32 rows = (y + h + page_rows - 1) / page_rows;

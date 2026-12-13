@@ -59,6 +59,7 @@ import sys
 # it is stuck.
 HOST_TIMEOUT_SECONDS = 30
 HOST_GRACE_SECONDS = 90
+EXE = ".exe" if sys.platform == "win32" else ""
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
 
@@ -324,7 +325,12 @@ def _build_jobs() -> int:
     if os.environ.get("PS2_BUILD_JOBS", "").isdigit():
         return max(1, int(os.environ["PS2_BUILD_JOBS"]))
     jobs = os.cpu_count() or 4
-    if sys.platform == "win32":
+    if sys.platform.startswith("linux"):
+        # (the same 2.5 GB a compiler, from /proc/meminfo's MemTotal and MemAvailable, in kB)
+        info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+        kb = lambda key: int(info[key].split()[0]) * 1024
+        jobs = min(jobs, int(kb("MemTotal") / (2.5 * 2 ** 30)), int((kb("MemAvailable") + 2 ** 30) / (2.5 * 2 ** 30)))
+    elif sys.platform == "win32":
         import ctypes
 
         class MemoryStatus(ctypes.Structure):
@@ -377,6 +383,8 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
     folder = "cmake-pgo-generate" if pgo == "generate" else "cmake-sse4" if sse4 else "cmake"
     binary = game.path(os.path.join(game.build, "port", folder))
     os.makedirs(binary, exist_ok=True)
+    if sys.platform != "win32":
+        return _build_posix(game, source, binary, generated, sse4)
     cmake = _visual_studio_tool("CMake", "bin", "cmake.exe")
     ninja = _visual_studio_tool("Ninja", "ninja.exe")
     clang = _clang_cl()
@@ -428,6 +436,39 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
         executable = beside
     print("built %s (%s%s%s)" % (executable, "clang-cl" if clang else "MSVC",
                                  ", profile-guided" if profile else "", ", ThinLTO" if lto == "ON" else ""))
+    return executable
+
+
+def _build_posix(game, source: str, binary: str, generated: str, sse4: bool) -> str:
+    """build() off Windows: the system's CMake, Ninja and clang, configured as
+    linux.py's container does (no PGO: the host's CMake has it for clang-cl
+    and Android alone). ThinLTO as game.json's "lto" / PS2_LTO says."""
+    wanted = os.environ.get("PS2_LTO", "").lower()
+    lto = "ON" if wanted == "on" or (wanted != "off" and _game_json(game).get("lto")) else "OFF"
+    jobs = _build_jobs()
+    for cmd in (["cmake", "-S", source, "-B", binary, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                 "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
+                 "-DPS2_GENERATED_DIR=" + os.path.abspath(generated),
+                 "-DPS2HOST_AVX2=" + ("OFF" if sse4 else "ON"),
+                 "-DPS2HOST_LTO=" + lto, "-DPS2HOST_LTO_JOBS=%d" % jobs],
+                ["cmake", "--build", binary, "-j", str(jobs)]):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode:
+            output = result.stdout + result.stderr
+            errors = [line for line in output.splitlines() if "error" in line.lower()]
+            raise SystemExit("port build failed:\n" + "\n".join(errors[:40] or output[-4000:].splitlines()))
+    target = os.path.basename(os.path.normpath(game.directory))
+    executable = os.path.join(binary, target)
+    result = subprocess.run([os.path.join(binary, "ps2host", "ps2host_tests")], capture_output=True, text=True)
+    print(result.stdout.strip())
+    if result.returncode:
+        raise SystemExit("the host's own tests failed")
+    if sse4:
+        beside = game.path(os.path.join(game.build, "port", "cmake", target + "-sse4"))
+        os.makedirs(os.path.dirname(beside), exist_ok=True)
+        shutil.copy2(executable, beside)
+        executable = beside
+    print("built %s (clang%s)" % (executable, ", ThinLTO" if lto == "ON" else ""))
     return executable
 
 
@@ -545,7 +586,7 @@ def main(argv=None) -> int:
     extra = unknown + argv[split + 1:]
     if args.action == "run":
         target = os.path.basename(os.path.normpath(game.directory))
-        executable = game.path(os.path.join(game.build, "port", "cmake", target + ".exe"))
+        executable = game.path(os.path.join(game.build, "port", "cmake", target + EXE))
         return run(game, executable, extra)
     if args.action == "build":
         build(game, generate(game), sse4=args.sse4, pgo="off" if args.no_pgo else "")

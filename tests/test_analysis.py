@@ -97,6 +97,51 @@ class TestSwitches(unittest.TestCase):
         a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
         self.assertEqual(a.jump_table(BASE + 0x20, 2), [BASE + 0x28, BASE + 0x34])
 
+    def test_the_table_may_be_in_another_section(self):
+        # The table in .rodata, apart from the code (Armored Core 2's): lui $v1, 0x0050.
+        code = list(self.CODE)
+        code[3] = 0x3C030050
+        words = code + [NOP] * (0x40 - len(code))
+        a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
+        self.assertIsNone(a.jump_table(BASE + 0x20, 2))
+        a.sections = [(struct.pack("<2I", BASE + 0x28, BASE + 0x34), 0x00500100)]
+        self.assertEqual(a.jump_table(BASE + 0x20, 2), [BASE + 0x28, BASE + 0x34])
+
+    def test_the_bound_tests_the_case_number(self):
+        # Another sltiu on the way back, in the branch's delay slot (Armored Core 2's
+        # 0x001AE5F8: sltiu $a2, $v0, 1), is not the bound.
+        code = list(self.CODE)
+        code[2] = 0x2C460001
+        words = code + [NOP] * (0x40 - len(code)) + [BASE + 0x28, BASE + 0x34] + [NOP] * 32
+        a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
+        self.assertEqual(a.jump_table(BASE + 0x20, 2), [BASE + 0x28, BASE + 0x34])
+
+    def test_the_bound_may_be_in_a_branch_to_the_block(self):
+        # Nothing falls into the jump's block: it is reached by a bne whose delay slot
+        # bounds the case (Armored Core 2's 0x001A88EC). A call between stops a plain walk.
+        code = [
+            0x14A00005,     # 00 bne $a1, $zero, 0x18
+            0x2C810002,     # 04 sltiu $at, $a0, 2
+            0x0C04000E,     # 08 jal 0x38
+            NOP,            # 0C
+            0x1000000D,     # 10 b 0x48
+            NOP,            # 14
+            0x1020000B,     # 18 beq $at, $zero, 0x48
+            0x3C030010,     # 1C lui $v1, 0x0010
+            0x00042080,     # 20 sll $a0, $a0, 2
+            0x24630100,     # 24 addiu $v1, $v1, 0x0100
+            0x00832021,     # 28 addu $a0, $a0, $v1
+            0x8C820000,     # 2C lw $v0, 0($a0)
+            0x00400008,     # 30 jr $v0
+            NOP,            # 34
+            JR_RA, NOP,     # 38 case 0
+            JR_RA, NOP,     # 40 case 1
+            JR_RA, NOP,     # 48 default
+        ]
+        words = code + [NOP] * (0x40 - len(code)) + [BASE + 0x38, BASE + 0x40] + [NOP] * 32
+        a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
+        self.assertEqual(a.jump_table(BASE + 0x30, 2), [BASE + 0x38, BASE + 0x40])
+
     def test_cases_are_labels_of_the_switch(self):
         a = self.image()
         a.run()

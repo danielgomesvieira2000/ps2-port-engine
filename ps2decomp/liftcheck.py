@@ -154,7 +154,7 @@ def build(sources, work_dir: str, parallel: int = 8) -> str:
 
 
 def _build(sources, work_dir: str, parallel: int) -> str:
-    vcvars = cppcheck.find_vcvars()
+    vcvars = cppcheck.find_vcvars() if os.name == "nt" else None
     # Absolute: the build script changes into it, and a relative path (from a
     # relative --game) would then name a directory inside itself.
     work_dir = os.path.abspath(work_dir)
@@ -172,6 +172,10 @@ def _build(sources, work_dir: str, parallel: int) -> str:
         os.path.join(runtime, "vu0.cpp")]
     cppcheck._BUILDS += 1
     dll = os.path.join(work_dir, "lifted_%d_%d.dll" % (os.getpid(), cppcheck._BUILDS))
+    if vcvars is None:
+        cppcheck.compile_shared(all_sources, [os.path.join(cppcheck.RUNTIME, "include")], dll,
+                                os.path.join(work_dir, "lift_build.log"), parallel)
+        return dll
     script = os.path.join(work_dir, "lift_build.bat")
     with open(script, "w", encoding="utf-8") as handle:
         handle.write("@echo off\n")

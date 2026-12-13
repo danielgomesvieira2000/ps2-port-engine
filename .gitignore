@@ -20,3 +20,8 @@ venv/
 *.swp
 .DS_Store
 Thumbs.db
+
+# The native interpreter loop (tools/build_native.py): build products
+native/*/target/
+ps2decomp/ee_core*.so
+ps2decomp/ee_core*.pyd

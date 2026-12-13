@@ -23,8 +23,14 @@ std::uint32_t Address(std::uint64_t tag) {
     return (tag >> 63) ? kScratchpad | (address & 0x3FF0u) : address;
 }
 
+// MADR's and TADR's bit 31 (SPR): the address is in the scratchpad.
+std::uint32_t Dmac(std::uint32_t address) {
+    return (address >> 31) ? kScratchpad | (address & 0x3FF0u) : address;
+}
+
 void Send(std::uint32_t from, std::uint32_t quadwords, DmaOutcome& outcome, const DmaBlockSink& words) {
     Memory& m = GuestMemory();
+    from = Dmac(from);
     // Main RAM or the scratchpad, as DMA reads them: one pointer for the lot
     // (a word at a time through Read cost a tenth of a frame). Anything with
     // register hooks goes word by word.
@@ -59,12 +65,15 @@ DmaOutcome SendDmaBlocks(DmaChannelState& ch, const DmaBlockSink& word, std::uin
     DmaOutcome outcome;
     const std::uint32_t mode = (ch.chcr >> 2) & 3;
     // Normal mode, or a chain resumed with QWC still owed: data from MADR first.
+    const bool started_with_qwc = ch.qwc != 0;
     if (ch.qwc) {
         Send(ch.madr, ch.qwc, outcome, word);
         ch.madr += 16 * ch.qwc;
         ch.qwc = 0;
     }
-    if (mode != 1) {
+    // A chain's QWC sent after a refe or end tag (CHCR's TAG; 0 on a fresh start) ends it.
+    const std::uint32_t last_id = (ch.chcr >> 28) & 7;
+    if (mode != 1 || (started_with_qwc && (last_id == 0 || last_id == 7))) {
         outcome.ended = true;
         return outcome;
     }
@@ -77,11 +86,11 @@ DmaOutcome SendDmaBlocks(DmaChannelState& ch, const DmaBlockSink& word, std::uin
     std::uint32_t depth = (ch.chcr >> 4) & 3;       // ASP: call stack depth
     Memory& m = GuestMemory();
     while (outcome.tags < max_tags) {
-        const std::uint64_t tag = m.Read(ch.tadr, 8);
+        const std::uint64_t tag = m.Read(Dmac(ch.tadr), 8);
         ++outcome.tags;
         ch.chcr = (ch.chcr & 0xFFFFu) | (std::uint32_t(tag) & 0xFFFF0000u);     // TAG
         if (transfer_tags) {
-            const std::uint32_t high[2] = {std::uint32_t(m.Read(ch.tadr + 8, 4)), std::uint32_t(m.Read(ch.tadr + 12, 4))};
+            const std::uint32_t high[2] = {std::uint32_t(m.Read(Dmac(ch.tadr) + 8, 4)), std::uint32_t(m.Read(Dmac(ch.tadr) + 12, 4))};
             word(high, 2, ch.tadr + 8);
         }
         const std::uint32_t qwc = std::uint32_t(tag) & 0xFFFFu;

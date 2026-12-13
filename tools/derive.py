@@ -1717,13 +1717,17 @@ def check_signatures(text: str) -> None:
 
 def _functions_at_errors(source: str, errors: str) -> set:
     """Addresses of the emitted functions that contain the given compiler errors."""
+    from ps2decomp import cppcheck
+
     lines = [int(n) for n in re.findall(r"accessors\.cpp\((\d+)\)", errors)]
     if not lines:
         return set()
     with open(source, encoding="utf-8") as handle:
         text = handle.read().splitlines()
-    starts = [(number + 1, int(match.group(1), 16)) for number, line in enumerate(text)
-              for match in [re.match(r"^(?:s32|void) func_([0-9A-F]{8})\(.*\) \{$", line)]
+    starts = [(number + 1, int(match.group(3), 16)) for number, line in enumerate(text)
+              # cppcheck's: a function returning a float is emitted u32, and a
+              # pattern without it blamed the function before it.
+              for match in [cppcheck.SIGNATURE.match(line)]
               if match]
     found = set()
     for line in lines:

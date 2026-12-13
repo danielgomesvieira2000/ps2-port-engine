@@ -49,15 +49,23 @@ std::vector<u8> DiskReady(u32 /*procedure*/, const std::vector<u8>& /*data*/) {
 //   0x124  the EE address of this buffer, where the answer's file record goes
 // The answer word is 1 when the file was found, 0 when not; the library then
 // copies the record from the buffer to its caller.
+// Older libraries (libcdvd 1.6, with cdvdfsv 0.1.1 - Armored Core 2's) send 0x124
+// bytes: the 32-byte record, the path at 0x020 and the buffer's address at 0x120.
 std::vector<u8> SearchFile(u32 /*procedure*/, const std::vector<u8>& data) {
-    if (data.size() < 0x128) return Word(0);
-    const char* begin = reinterpret_cast<const char*>(&data[0x24]);
+    const bool old_layout = data.size() >= 0x124 && data.size() < 0x128;
+    if (data.size() < 0x124) {
+        Note("cd search size", "CD: search request of " + std::to_string(data.size()) +
+                                   " bytes, a layout the host does not know: answered not found");
+        return Word(0);
+    }
+    const std::size_t path_at = old_layout ? 0x20 : 0x24, address_at = old_layout ? 0x120 : 0x124;
+    const char* begin = reinterpret_cast<const char*>(&data[path_at]);
     const std::string path(begin, strnlen(begin, 256));
     Disc::File file;
     const bool found = GuestDisc().IsOpen() && GuestDisc().Find(path, &file);
     Note("cd search " + path, "CD: search " + path + (found ? "" : " (not found)"));
     if (!found) return Word(0);
-    const u32 record = At(data, 0x124);
+    const u32 record = At(data, address_at);
     Memory& m = GuestMemory();
     m.Write(record, file.lsn, 4);
     m.Write(record + 4, file.size, 4);

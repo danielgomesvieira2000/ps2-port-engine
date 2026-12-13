@@ -48,6 +48,8 @@ def build_database(elf_path: str, verbose: bool = True, keep=()) -> dict:
 
     log("discovering functions...")
     analyzer = ImageAnalyzer(data, section.addr, elf.e_entry)
+    analyzer.sections = [(elf.section_data(s), s.addr) for s in elf.sections
+                         if s.is_alloc and s.size and s is not section and s.type != 8]   # 8: NOBITS
     analyzer.run()
     log("  %s functions, %.1f%% of the image proven to be code"
         % (format(len(analyzer.functions), ","), analyzer.coverage()))

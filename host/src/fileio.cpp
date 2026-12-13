@@ -117,6 +117,27 @@ std::vector<u8> FileIo(u32 procedure, const std::vector<u8>& data) {
         std::memcpy(answer.data(), IopRelease(), 4);
         return answer;
     }
+    // Older libraries (Armored Core 2's): no semaphore/result header, the
+    // arguments from +0 (open: mode, then the path at +4), the result answered.
+    static int old = -1;   // shortcut: decided once, on the first open; a game mixing layouts would need it per call
+    if (old < 0 && procedure == 0 && data.size() > 8)
+        old = std::memchr(&data[4], ':', std::min<std::size_t>(16, data.size() - 4)) != nullptr;
+    if (old == 1) {
+        std::vector<u8> shifted(0x0C, 0);
+        shifted.insert(shifted.end(), data.begin(), data.end());
+        if (procedure == 0) shifted.insert(shifted.begin() + 0x10, 4, 0);  // path to 0x14
+        s32 r = -1;
+        switch (procedure) {
+            case 0: r = Open(shifted); break;
+            case 1: r = Files().erase(s32(At(shifted, 0x0C))) ? 0 : kBadDescriptor; break;
+            case 2: r = Read(shifted); break;
+            case 4: r = Seek(shifted); break;
+            default: Note("fileio " + std::to_string(procedure), "file I/O: procedure " + std::to_string(procedure) + " (not implemented: fails)");
+        }
+        std::vector<u8> answer(4);
+        std::memcpy(answer.data(), &r, 4);
+        return answer;
+    }
     s32 result;
     switch (procedure) {
         case 0: result = Open(data); break;

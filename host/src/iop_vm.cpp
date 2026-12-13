@@ -372,13 +372,15 @@ u32 Vm::Call(u32 function, std::vector<u32> args) {
 
 // ---------------------------------------------------------------- scheduling
 
-// `compare` counts of the timer's clock - the system clock (36.864 MHz), the
+// `ticks` counts of the timer's clock - the system clock (36.864 MHz), the
 // pixel clock (13.5 MHz) or the horizontal blank (15,734 Hz, NTSC) - after its
 // prescaler.
-u64 HardTimerPeriodUs(const HardTimer& t) {
+u64 HardTimerTicksUs(const HardTimer& t, u64 ticks) {
     const double hz = t.source & 4 ? 15734.25 : t.source & 2 ? 13500000.0 : 36864000.0;
-    return std::max<u64>(1, u64(double(t.compare) * t.prescale * 1e6 / hz));
+    return std::max<u64>(1, u64(double(ticks) * t.prescale * 1e6 / hz));
 }
+
+u64 HardTimerPeriodUs(const HardTimer& t) { return HardTimerTicksUs(t, t.compare); }
 
 // The last Run ended with threads still to run (its slice spent): the IOP
 // was held, not idle, until this one - its sound waits for its work.
@@ -393,7 +395,7 @@ void Run(u64 slice) {
     const u64 start = vm.instructions;
     bool idle = !g_iop_held;        // nothing to run since the last Run: the sound may catch up
     for (;;) {
-        const bool behind = SoundInterrupts(vm, idle);
+        bool behind = SoundInterrupts(vm, idle);
         idle = false;
         // Completion callbacks of finished SIF DMA (sceSifSetDmaIntr), as interrupts.
         while (!vm.completions.empty()) {
@@ -421,6 +423,9 @@ void Run(u64 slice) {
             timer.compare = next;
             timer.due_us = std::max(timer.due_us + HardTimerPeriodUs(timer), now);
         }
+        // The IOP runs in bursts: every target the time since the last burst
+        // passed is delivered, one a pass, before it is idle.
+        if (TimerInterrupts(vm, now)) behind = true;
         Thread* best = nullptr;
         for (auto& [id, t] : vm.threads)
             if (t.ready && (!best || t.priority < best->priority ||

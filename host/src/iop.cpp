@@ -211,6 +211,11 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
 
 void RegisterRpcServer(u32 sid, RpcServer server) { Servers()[sid] = std::move(server); }
 
+RpcServer HostRpcServer(u32 sid) {
+    auto found = Servers().find(sid);
+    return found == Servers().end() ? RpcServer() : found->second;
+}
+
 // SifSetDma: the transfers the EE queues for the IOP. A command packet is the
 // one that starts with a header naming a SIF command; a transfer before it in
 // the same list is the command's extra data (an RPC call's arguments).
