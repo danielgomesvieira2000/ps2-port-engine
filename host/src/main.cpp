@@ -83,16 +83,19 @@ std::string g_log;     // the log a run started without arguments writes
 std::filesystem::path g_here;      // ...beside the game, with the player's files
 
 #ifdef PS2HOST_GAME_EXECUTABLE
+#ifndef PS2HOST_GAME_EXECUTABLE_SHA256
+#define PS2HOST_GAME_EXECUTABLE_SHA256 ""
+#endif
 /* Whether `path` is an image of the game's disc: the executable it boots is
-   the one the port was translated from (game.json's). */
-bool IsGameDisc(const std::string& path) {
+   the one the port was translated from (game.json's), and when configured,
+   its SHA-256 matches `executable_sha256`. */
+bool IsGameDisc(const std::string& path, std::string* problem = nullptr) {
     ps2host::Disc disc;
-    if (!disc.Open(path)) return false;
-    std::string boot = disc.BootPath();
-    const std::size_t semicolon = boot.find(';');
-    if (semicolon != std::string::npos) boot.resize(semicolon);
-    while (!boot.empty() && (boot[0] == '\\' || boot[0] == '/')) boot.erase(0, 1);
-    return _stricmp(boot.c_str(), PS2HOST_GAME_EXECUTABLE) == 0;
+    if (!disc.Open(path)) {
+        if (problem) *problem = "cannot be read as a disc image";
+        return false;
+    }
+    return disc.VerifyBootExecutable(PS2HOST_GAME_EXECUTABLE, PS2HOST_GAME_EXECUTABLE_SHA256, problem);
 }
 
 #ifdef __ANDROID__
@@ -228,9 +231,10 @@ std::vector<std::string> AndroidPlayArguments(const char* self, const std::strin
     g_log = std::string(PS2HOST_GAME_TARGET) + ".log";
     LogTo((here / g_log).string());
     std::string disc = PickDisc("");
-    while (!disc.empty() && !IsGameDisc(disc)) {
-        std::fprintf(stderr, "[port] %s is not an image of the game's disc (%s)\n", disc.c_str(),
-                     ps2host::Disc().Open(disc) ? "another disc" : "cannot be read");
+    std::string problem;
+    while (!disc.empty() && !IsGameDisc(disc, &problem)) {
+        std::fprintf(stderr, "[port] %s is not a valid image of the game's disc (%s)\n", disc.c_str(),
+                     problem.empty() ? "cannot be read" : problem.c_str());
         disc = PickDisc(disc);
     }
     if (disc.empty()) return {};
@@ -283,7 +287,8 @@ std::vector<std::string> PlayArguments(const char* self) {
             }
         }
     }
-    while (!IsGameDisc(disc)) {
+    std::string problem;
+    while (!IsGameDisc(disc, &problem)) {
 #ifdef _WIN32
         const bool there = !disc.empty() && GetFileAttributesA(disc.c_str()) != INVALID_FILE_ATTRIBUTES;
 #else
@@ -291,8 +296,10 @@ std::vector<std::string> PlayArguments(const char* self) {
         const bool there = !disc.empty() && std::filesystem::exists(disc, missing);
 #endif
         if (there) {
-            const std::string text = "This is not an image of the " PS2HOST_GAME_NAME " disc "
-                                     "(" PS2HOST_GAME_EXECUTABLE "):\n\n" + disc;
+            std::string text = "This disc image cannot be used for " PS2HOST_GAME_NAME
+                               " (" PS2HOST_GAME_EXECUTABLE ")";
+            if (!problem.empty()) text += ":\n" + problem;
+            text += "\n\n" + disc;
 #ifdef _WIN32
             MessageBoxA(nullptr, text.c_str(), PS2HOST_GAME_NAME, MB_OK | MB_ICONWARNING);
 #else

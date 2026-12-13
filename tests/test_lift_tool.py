@@ -62,5 +62,67 @@ class TestWithoutACompiler(unittest.TestCase):
         self.assertEqual((cache.told, cache.saved), ([], False))
 
 
+class TestNoVerify(unittest.TestCase):
+    def test_refuses_structure_and_csv(self):
+        for bad in (["--no-verify", "--structure"], ["--no-verify", "--csv"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    lift_tool.main(bad)
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_emits_plain_lifted_without_compiling_or_interpreting(self):
+        import struct
+
+        class FakeSection:
+            addr = 0x00100000
+            size = 8
+            is_alloc = True
+            type = 1
+
+        class FakeElf:
+            exec_sections = [FakeSection()]
+            sections = exec_sections
+
+            @staticmethod
+            def section_data(_sec):
+                # jr $ra; nop
+                return struct.pack("<II", 0x03E00008, 0x00000000)
+
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "config"))
+            os.makedirs(os.path.join(root, "src"))
+
+            class FakeGame:
+                directory = root
+                status = "config/functions.csv"
+                generated = "src/generated"
+                build = "build"
+
+                def path(self, rel):
+                    return os.path.join(root, rel)
+
+                def load_database(self):
+                    return {"functions": [{"addr": 0x00100000, "end": 0x00100008, "size": 8}]}
+
+                def load_elf(self):
+                    return FakeElf()
+
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed), \
+                    mock.patch.object(lift_tool.game_config, "from_args", return_value=FakeGame()), \
+                    mock.patch.object(lift_tool, "verify_texts", side_effect=AssertionError("should not verify")), \
+                    mock.patch.object(lift_tool.testplan, "prepare_test_memory",
+                                      side_effect=AssertionError("should not prepare test memory")):
+                rc = lift_tool.main(["--no-verify", "--emit"])
+            self.assertEqual(rc, 0)
+            self.assertIn("verification SKIPPED (--no-verify)", printed.getvalue())
+            out = os.path.join(root, "src", "lifted", "lifted_000.cpp")
+            self.assertTrue(os.path.isfile(out))
+            with open(out, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("void F_00100000(lifted::Context& c)", text)
+            self.assertIn("NOT VERIFIED: verification skipped (--no-verify)", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -460,7 +460,15 @@ def main(argv=None) -> int:
     parser.add_argument("--no-cache", action="store_true",
                         help="verify every function afresh instead of reusing the verdicts "
                              "of unchanged ones (the remembered verdicts are refreshed)")
+    parser.add_argument("--no-verify", action="store_true",
+                        help="skip differential verification and emit plain lifted C++ directly "
+                             "(for fast builds on an already-verified binary; cannot be combined "
+                             "with --structure or --csv)")
     args = parser.parse_args(argv)
+    if args.no_verify and args.structure:
+        parser.error("--no-verify cannot be combined with --structure (structuring requires equivalence checks)")
+    if args.no_verify and args.csv:
+        parser.error("--no-verify cannot be combined with --csv (unverified functions cannot be marked lifted)")
 
     game = game_config.from_args(args)
     database = game.load_database()
@@ -469,7 +477,6 @@ def main(argv=None) -> int:
     image = elf.section_data(section)
     lift.use_sections(_other_sections(elf, section))
     lift.use_function_starts(f["addr"] for f in database["functions"])
-    machine = Machine.from_elf(elf)
     # Every function, including those with no return of their own - thunks that
     # end in a jump: a port reaches them like any other, and the original runs to
     # its caller's return through them, so they verify like any other.
@@ -479,14 +486,30 @@ def main(argv=None) -> int:
     if args.limit:
         functions = functions[:args.limit]
     started = time.time()
-    seeds = testplan.prepare_test_memory(machine, database, image, section.addr, functions,
-                                       verbose=True)
 
     lifted, refused = lift_all(functions, image, section.addr)
     print("lifted %d of %d functions; refused %d" % (len(lifted), len(functions),
                                                      sum(refused.values())))
     for reason, count in refused.most_common(10):
         print("  %5d  %s" % (count, reason))
+
+    if args.no_verify:
+        unverified = {a: "verification skipped (--no-verify)" for a in lifted}
+        chosen = dict(lifted)
+        print("verification SKIPPED (--no-verify): emitting %d plain lifted functions" % len(chosen))
+        from ps2decomp import naming
+        names = naming.load(game.path(os.path.join(os.path.dirname(game.status), "names.csv")))
+        if args.emit:
+            out = game.path(os.path.join(os.path.dirname(game.generated), "lifted"))
+            paths = write_chunks(chosen, out, "lifted", unverified, names)
+            print("wrote %d files to %s (%d functions, %d not verified)"
+                  % (len(paths), out, len(chosen), len(unverified)))
+        print("  elapsed %.1fs" % (time.time() - started))
+        return 0
+
+    machine = Machine.from_elf(elf)
+    seeds = testplan.prepare_test_memory(machine, database, image, section.addr, functions,
+                                       verbose=True)
 
     # A verdict holds while the function's text and everything it is tested
     # against stay the same: the image, its analysis and the test memory's seeds

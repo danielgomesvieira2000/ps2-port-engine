@@ -331,6 +331,10 @@ function(ps2_add_port target)
         file(READ ${game_dir}/game.json game_json)
         string(JSON game_name GET ${game_json} name)
         string(JSON game_executable GET ${game_json} executable)
+        string(JSON game_executable_sha256 ERROR_VARIABLE no_sha256 GET ${game_json} executable_sha256)
+        if(no_sha256)
+            set(game_executable_sha256 "")
+        endif()
         string(JSON game_title ERROR_VARIABLE no_title GET ${game_json} title)
         if(no_title)
             set(game_title ${game_name})
@@ -358,6 +362,7 @@ function(ps2_add_port target)
                                                      PS2HOST_GAME_TITLE="${game_title}"
                                                      PS2HOST_GAME_VERSION="${game_version}"
                                                      PS2HOST_GAME_EXECUTABLE="${game_executable}"
+                                                     PS2HOST_GAME_EXECUTABLE_SHA256="${game_executable_sha256}"
                                                      PS2HOST_GAME_TARGET="${target}")
         if(WIN32)
             target_link_libraries(${target} PRIVATE comdlg32)

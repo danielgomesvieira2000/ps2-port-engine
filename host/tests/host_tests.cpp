@@ -2692,7 +2692,52 @@ void EeFloatDivByZeroSaturates() {
           "EE FPU: +0.0 / +0.0 saturates to +FLT_MAX");
 }
 
+void DiscSha256AndVerifyBoot() {
+    Check(ps2host::Sha256Hex(nullptr, 0) ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "SHA-256 of empty buffer");
+    const u8 abc[] = {'a', 'b', 'c'};
+    Check(ps2host::Sha256Hex(abc, sizeof abc) ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 of abc");
+    const std::string two_blocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    Check(ps2host::Sha256Hex(reinterpret_cast<const u8*>(two_blocks.data()), two_blocks.size()) ==
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+          "SHA-256 across 56-byte boundary");
+
+    using ps2host::kSectorSize;
+    std::vector<u8> image(24 * kSectorSize, 0);
+    u8* pvd = &image[16 * kSectorSize];
+    pvd[0] = 1;
+    std::memcpy(pvd + 1, "CD001", 5);
+    Record(image, 16 * kSectorSize + 156, 20, kSectorSize, 2, std::string(1, '\0'));
+    u32 at = 20 * kSectorSize;
+    Record(image, at, 20, kSectorSize, 2, std::string(1, '\0')); at += 34;
+    Record(image, at, 20, kSectorSize, 2, std::string(1, '\1'));
+    ps2host::Disc disc;
+    disc.Use(image);
+    const std::string cnf = "BOOT2 = cdrom0:\\SLUS_200.14;1\r\n";
+    disc.AddFile("SYSTEM.CNF", std::vector<u8>(cnf.begin(), cnf.end()));
+    disc.AddFile("SLUS_200.14", std::vector<u8>(abc, abc + sizeof abc));
+
+    std::string problem;
+    Check(disc.VerifyBootExecutable("SLUS_200.14", "", &problem), "boot name matches without hash");
+    Check(disc.VerifyBootExecutable("slus_200.14",
+                                    "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                                    &problem),
+          "boot name and hash match case-insensitively");
+    Check(!disc.VerifyBootExecutable("SLES_500.00", "", &problem) && problem.find("SLUS_200.14") != std::string::npos,
+          "wrong game boot executable rejected");
+    problem.clear();
+    Check(!disc.VerifyBootExecutable("SLUS_200.14",
+                                     "0000000000000000000000000000000000000000000000000000000000000000",
+                                     &problem) &&
+              problem.find("checksum mismatch") != std::string::npos,
+          "bad boot executable checksum rejected");
+}
+
 int main() {
+    DiscSha256AndVerifyBoot();
     GsTouchHighByteUses32RowPages();
     EeFloatDivByZeroSaturates();
     SettingsReadPastAByteOrderMark();

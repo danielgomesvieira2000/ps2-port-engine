@@ -57,6 +57,13 @@ public:
     /* The executable the console boots: SYSTEM.CNF's BOOT2 line, as a path on
        the disc ("\\SLUS_210.50;1"); "" when the image has none (not a PS2 disc). */
     std::string BootPath();
+    /* Verify that this disc boots `expected_name` (case-insensitive, ignoring
+       leading slashes and version suffix) and, when `expected_sha256` is non-empty,
+       that the boot executable's SHA-256 matches it. On failure, writes a short
+       human-readable reason into `problem` if provided. */
+    bool VerifyBootExecutable(const std::string& expected_name,
+                              const std::string& expected_sha256,
+                              std::string* problem = nullptr);
 
     /* A file laid over the disc's (a port's own, made from the disc's files):
        the disc's file of that path replaced, or one added to its directory
@@ -94,6 +101,9 @@ private:
     u32 data_offset_ = 0;       // within a raw sector: 16 (Mode 1), 24 (Mode 2); 0 for an .iso
     u32 sectors_ = 0;
 };
+
+/* Lowercase hex SHA-256 digest of `data` (64 hex chars). */
+std::string Sha256Hex(const u8* data, std::size_t size);
 
 /* The disc the running game reads. */
 Disc& GuestDisc();
