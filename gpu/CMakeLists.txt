@@ -13,19 +13,21 @@ project(ps2gpu CXX C)
 
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)     # (the archive's files dated when extracted)
+endif()
+# Each from its release archive, pinned by its digest like libchdr's: a git
+# clone of the tag fetched every branch's tip and crawled on GitHub's git server.
 
 FetchContent_Declare(vulkan_headers
-    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
-    GIT_TAG v1.4.363
-    GIT_SHALLOW TRUE)
+    URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.tar.gz
+    URL_HASH SHA256=cbaf687d3c59b9666fe080e7f8396b6b4f4d344a768ee6b337c59852f4526b68)
 FetchContent_Declare(volk
-    GIT_REPOSITORY https://github.com/zeux/volk.git
-    GIT_TAG vulkan-sdk-1.4.363.0
-    GIT_SHALLOW TRUE)
+    URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
+    URL_HASH SHA256=1547d8d74395d4048fb3f4a6313da56db626e89b55db238d0d7e8944c8a645f3)
 FetchContent_Declare(sdl3
-    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG release-3.4.18
-    GIT_SHALLOW TRUE)
+    URL https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.18.tar.gz
+    URL_HASH SHA256=c4b08b950bd29d83caae0ab8d884298d27046a9d30700fb42841c50992665c90)
 
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
@@ -47,9 +49,8 @@ if(PS2_HOST_GLSLANG)
 else()
     set(GLSLANG glslang-standalone)
 FetchContent_Declare(glslang
-    GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
-    GIT_TAG vulkan-sdk-1.4.363.0
-    GIT_SHALLOW TRUE)
+    URL https://github.com/KhronosGroup/glslang/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
+    URL_HASH SHA256=cda24ec765e6d2845d106b7caa593f34127195a88524cf87821ff0088fb6edec)
 set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
 set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
 set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
@@ -213,9 +214,8 @@ if(WIN32 AND NOT PS2_HOST_GLSLANG)
 endif()
 if(PS2GPU_D3D11)
     FetchContent_Declare(spirv_cross
-        GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
-        GIT_TAG vulkan-sdk-1.4.363.0
-        GIT_SHALLOW TRUE)
+        URL https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
+        URL_HASH SHA256=f708982e88b763ef5b0394ed468fc2c3628f68cdab89f2e7a946cd628c04e721)
     set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
     set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
     set(SPIRV_CROSS_ENABLE_MSL OFF CACHE BOOL "" FORCE)

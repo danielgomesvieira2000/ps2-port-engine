@@ -44,12 +44,12 @@ XWIN_ASSETS = {
     "x86_64": (
         f"https://github.com/Jake-Shadle/xwin/releases/download/{XWIN_VERSION}/"
         f"xwin-{XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz",
-        "28e642264586a265c29058511622a3a7262997f268be3b419b0b50d84f8446c8",
+        "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88",
     ),
     "aarch64": (
         f"https://github.com/Jake-Shadle/xwin/releases/download/{XWIN_VERSION}/"
         f"xwin-{XWIN_VERSION}-aarch64-unknown-linux-musl.tar.gz",
-        None,
+        "6d56d28537a86f37aa3d041318898f25ee3100c6b6ec332ad873c28faf37be23",
     ),
 }
 
