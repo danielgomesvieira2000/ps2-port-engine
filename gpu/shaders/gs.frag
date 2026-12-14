@@ -286,6 +286,10 @@ vec4 ReplacedSample(vec2 r, vec2 dx, vec2 dy) {
     if (forced == 0u) {
         const bool linear = (m & 2u) == 0u ? (m & 1u) != 0u : ((m >> 8) & 1u) != 0u || ((m >> 5) & 7u) >= 4u;
         if (linear && by_sampler) return floor(textureGrad(texture_image, r / size0, dx / size0, dy / size0) * 255.0 + 0.5);
+        // For nearest-filtered replacements with no mipmapping (e.g. 1x HUD
+        // sprites), stay on mip 0 so thin alpha-tested strokes aren't dropped
+        // and adjacent zero-gap atlas glyphs don't bleed across mip blocks.
+        if (!linear && (m & 2u) == 0u) return floor(ReplacedLevel(r, 0, false) + 0.5);
         const float lod = clamp(log2(max(max(lx, ly), 1e-6)), 0.0, float(last));
         const int n = int(floor(lod));
         const vec4 c0 = ReplacedLevel(r, n, linear);
@@ -569,22 +573,60 @@ void main() {
         // another), and - REPEAT, the sprite within one copy of the texture -
         // not wrapping round to its far side (a tile's edge: seams).
         const uint snap = (p.blend_ops >> 8) & 255u;
-        if (Has(kSnap) && snap > 1u) {
+        const bool snapped = Has(kSnap) && snap > 1u;
+        vec2 lo_norm = vec2(-1e9), hi_norm = vec2(1e9);
+        if (snapped) {
             const vec2 size = vec2(TextureSize());
-            const vec2 lo = min(range.xy, range.zw), hi = max(range.xy, range.zw);
-            uv = clamp(uv, lo * size, hi * size);
-            const float inset = p.bilinear != 0u ? 0.5 : 0.001;
-            if (p.wms == 0u && lo.x >= 0.0 && hi.x <= 1.0) uv.x = clamp(uv.x, inset, size.x - inset);
-            if (p.wmt == 0u && lo.y >= 0.0 && hi.y <= 1.0) uv.y = clamp(uv.y, inset, size.y - inset);
+            lo_norm = min(range.xy, range.zw);
+            hi_norm = max(range.xy, range.zw);
+            uv = clamp(uv, lo_norm * size, hi_norm * size);
+            const float inset = Replaced() ? 0.001 : (p.bilinear != 0u ? 0.5 : 0.001);
+            if (p.wms == 0u && lo_norm.x >= 0.0 && hi_norm.x <= 1.0) uv.x = clamp(uv.x, inset, size.x - inset);
+            if (p.wmt == 0u && lo_norm.y >= 0.0 && hi_norm.y <= 1.0) uv.y = clamp(uv.y, inset, size.y - inset);
         }
         // The footprint in a replacement's texels, from the coordinates before
         // the sprite's clamp above (whose edges would read as a large one).
         vec4 t;
         if (Replaced()) {
-            const vec2 k = vec2(ReplacedSize(0)) / vec2(TextureSize());
-            const vec2 r = coordinate.xy / coordinate.z * vec2(TextureSize()) * k;
-            const vec2 dx = dFdx(r), dy = dFdy(r);
-            t = ReplacedSample(uv * k, dx, dy);
+            const vec2 size0 = vec2(ReplacedSize(0));
+            const vec2 k = size0 / vec2(TextureSize());
+            const vec2 r_raw = coordinate.xy / coordinate.z * vec2(TextureSize()) * k;
+            const vec2 dx = dFdx(r_raw), dy = dFdy(r_raw);
+            const float lx = length(dx), ly = length(dy);
+            const float major = max(lx, ly);
+            if (snapped && ((p.blend_ops >> 25) & 3u) == 0u && major <= 4.5) {
+                // 2D UI/HUD sprite with HD replacement or built-in upscaler:
+                // filter bilinearly at mip 0 strictly inside the sprite's clamped
+                // HD bounds (supersampling along a minified axis such as 640x224
+                // field-mode Y) so adjacent atlas glyphs never bleed and horizontal
+                // sharpness is never crushed by vertical minification.
+                const vec2 lo_r = lo_norm * size0;
+                const vec2 hi_r = hi_norm * size0;
+                const bool by_sampler = p.wms <= 1u && p.wmt <= 1u;
+                const bool clamp_x = p.wms == 0u && lo_norm.x >= 0.0 && hi_norm.x <= 1.0;
+                const bool clamp_y = p.wmt == 0u && lo_norm.y >= 0.0 && hi_norm.y <= 1.0;
+                if (major <= 1.25) {
+                    vec2 at = clamp(r_raw, lo_r, hi_r);
+                    if (clamp_x) at.x = clamp(at.x, 0.5, size0.x - 0.5);
+                    if (clamp_y) at.y = clamp(at.y, 0.5, size0.y - 0.5);
+                    t = by_sampler ? floor(textureLod(texture_image, at / size0, 0.0) * 255.0 + 0.5)
+                                   : floor(ReplacedLevel(at, 0, true) + 0.5);
+                } else {
+                    const int taps = int(clamp(ceil(major), 2.0, 4.0));
+                    const vec2 axis = lx > ly ? dx : dy;
+                    vec4 sum = vec4(0.0);
+                    for (int i = 0; i < taps; ++i) {
+                        vec2 at = clamp(r_raw + axis * ((float(i) + 0.5) / float(taps) - 0.5), lo_r, hi_r);
+                        if (clamp_x) at.x = clamp(at.x, 0.5, size0.x - 0.5);
+                        if (clamp_y) at.y = clamp(at.y, 0.5, size0.y - 0.5);
+                        sum += by_sampler ? textureLod(texture_image, at / size0, 0.0) * 255.0
+                                          : ReplacedLevel(at, 0, true);
+                    }
+                    t = floor(sum / float(taps) + 0.5);
+                }
+            } else {
+                t = ReplacedSample(uv * k, dx, dy);
+            }
         } else if (Has(kMip) && ((p.blend_ops >> 20) & 1u) != 0u && (p.bilinear & 2u) != 0u) {
             const vec2 r = coordinate.xy / coordinate.z * vec2(TextureSize());
             t = SampleModern(uv, dFdx(r), dFdy(r), int((p.bilinear >> 2) & 7u),

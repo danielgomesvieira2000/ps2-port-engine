@@ -690,6 +690,76 @@ void TextureUpscaling(ps2gpu::GsRenderer& renderer) {
     renderer.ReleaseTexture(950);
 }
 
+// A non-target sprite minified onto a high-res target (e.g. an 8x8 HUD glyph
+// drawn into 6x4 GS pixels at 4x internal scale, as in 16:9 224-line field
+// mode) must keep its top, bottom, and right glyph strokes without bleeding
+// from adjacent zero-gap atlas texels.
+void MinifiedSpriteRange(ps2gpu::GsRenderer& renderer) {
+    std::vector<std::uint32_t> tex(16 * 16, Rgba(0xFF, 0x00, 0x00, 0x80));  // red outside [0..8)x[0..8)
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            std::uint32_t c = Rgba(0x00, 0x00, 0x00, 0x80);
+            if (y == 0) c = Rgba(0x00, 0xFF, 0x00, 0x80);             // top bar: green
+            else if (y == 7) c = Rgba(0x00, 0x00, 0xFF, 0x80);        // bottom bar: blue
+            else if (x == 7) c = Rgba(0x00, 0xFF, 0xFF, 0x80);        // right edge: cyan
+            tex[std::size_t(y) * 16 + x] = c;
+        }
+    }
+    renderer.SetScale(4);
+    renderer.SetScaleRule(0x280, 0x281, 1);
+    renderer.UploadTexture(951, tex.data(), 16, 16);
+
+    ps2gpu::GsDrawState clear = Target(0x280);
+    Rect(renderer, clear, 0, 0, 64, 64, Rgba(0x00, 0x00, 0x00, 0x80));
+
+    ps2gpu::GsDrawState st = Target(0x280);
+    st.textured = true;
+    st.sprite = true;
+    st.texture = 951;
+    st.tw = 16;
+    st.th = 16;
+    st.bilinear = false;
+    st.wms = st.wmt = 1;
+    st.tfx = ps2gpu::TextureFunction::Decal;
+    const float x0 = 10.25f, y0 = 10.0f, x1 = 16.25f, y1 = 14.0f;
+    const ps2gpu::GsVertex v[6] = {
+        {x0, y0, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.0f, 1.0f},
+        {x1, y0, 0, 0x80, 0x80, 0x80, 0x80, 0.5f, 0.0f, 1.0f},
+        {x0, y1, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.5f, 1.0f},
+        {x1, y0, 0, 0x80, 0x80, 0x80, 0x80, 0.5f, 0.0f, 1.0f},
+        {x1, y1, 0, 0x80, 0x80, 0x80, 0x80, 0.5f, 0.5f, 1.0f},
+        {x0, y1, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.5f, 1.0f},
+    };
+    renderer.DrawTriangles(st, v, 6);
+
+    std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    Check(renderer.ReadTargetFull(0x280, 1, 0, &px, &w, &h) && w == 256 && h == 256,
+          "minified sprite target readback at 4x scale");
+    if (px.size() == 256 * 256) {
+        // gs.vert shifts GS coordinates by +0.5 GS pixels (+2 scaled pixels at 4x):
+        // x in [43, 67), y in [42, 58).
+        bool saw_top_green = false, saw_bottom_blue = false, saw_right_cyan = false, saw_red_bleed = false;
+        for (int y = 42; y < 58; ++y) {
+            for (int x = 43; x < 67; ++x) {
+                const std::uint32_t p = px[std::size_t(y) * w + x];
+                const int r = int(p & 0xFF), g = int((p >> 8) & 0xFF), b = int((p >> 16) & 0xFF);
+                if (r > 0x20) saw_red_bleed = true;
+                if (y <= 43 && g > 0xC0 && b < 0x20) saw_top_green = true;
+                if (y >= 56 && b > 0xC0 && g < 0x20) saw_bottom_blue = true;
+                if (x >= 64 && y >= 45 && y <= 54 && g > 0xC0 && b > 0xC0) saw_right_cyan = true;
+            }
+        }
+        Check(saw_top_green, "minified sprite keeps top glyph row");
+        Check(saw_bottom_blue, "minified sprite keeps bottom glyph row (not clipped by 1x span)");
+        Check(saw_right_cyan, "minified sprite keeps right glyph column (not clipped by 1x span)");
+        Check(!saw_red_bleed, "minified sprite does not bleed adjacent atlas texels");
+    }
+    renderer.ReleaseTexture(951);
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+}
+
 void HdrColorMath() {
     using namespace ps2gpu::hdr;
     auto near = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
@@ -777,6 +847,7 @@ int main() {
     Multisampled(*renderer);
     TallerThanDepth(*renderer);
     TextureUpscaling(*renderer);
+    MinifiedSpriteRange(*renderer);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -4777,22 +4777,86 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             if (v[i].y <= sp.y0) sp.y0 = v[i].y, sp.t0 = v[i].t / q;
             if (v[i].y >= sp.y1) sp.y1 = v[i].y, sp.t1 = v[i].t / q;
         }
-        // The coordinate at a's position along an axis: its first or last
-        // pixel's, `out` pixels further out.
-        auto at = [](float a0, float a1, float c0, float c1, bool last_end, float out) {
-            const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
-            const float per = a1 > a0 ? (c1 - c0) / (a1 - a0) : 0.0f;
-            return last_end ? c0 + (last + out - a0) * per : c0 + (first - out - a0) * per;
-        };
-        range[0] = at(sp.x0, sp.x1, sp.s0, sp.s1, false, 0.0f);
-        range[2] = at(sp.x0, sp.x1, sp.s0, sp.s1, true, 0.0f);
-        range[1] = at(sp.y0, sp.y1, sp.t0, sp.t1, false, 0.0f);
-        range[3] = at(sp.y0, sp.y1, sp.t0, sp.t1, true, 0.0f);
-        {
-            // (A target's strips too: the frame's copy to the display buffer in
-            // 32-pixel strips - a faint line through text at each. The race's
-            // glow, over strips of a buffer cut up in memory, comes a strip a
-            // batch: those keep to the GS's reach.)
+        if (!state.texture_target) {
+            // Non-target sprite (HUD, fonts, icons, UI): clamp in texel space
+            // strictly inside the sprite's own [s0..s1] x [t0..t1] bounds rather
+            // than the 1x GS pixel span [ceil(a0), ceil(a1) - 1]. In 224-line
+            // field mode (2 texels per GS pixel vertically) or widescreen
+            // (fractional/minified X), 1x pixel clamping chopped 25-50% off small
+            // HUD glyphs (e.g. turning 24/24 into C4 with a dot for '/').
+            float eff_w = float(state.tw ? state.tw : 2048);
+            float eff_h = float(state.th ? state.th : 2048);
+            bool replaced = false;
+            if (state.textured) {
+                auto found = textures_.find(state.texture);
+                if (found != textures_.end()) {
+                    const Texture* tex = &found->second;
+                    const bool external_pack = tex->replacement != 0;
+                    if (external_pack) {
+                        auto rep = replacements_.find(tex->replacement);
+                        if (rep != replacements_.end()) tex = &rep->second;
+                    }
+                    if (tex->replaced & 0x100u) {
+                        replaced = true;
+                        // External texture packs have clean hand-authored edges at
+                        // full HD resolution; built-in GPU upscaling (upscale.comp)
+                        // convolves across zero-gap atlas seams, so keep the inset
+                        // at 0.5 native texels (the outermost native texel centers).
+                        if (external_pack) {
+                            if (tex->image.width) eff_w = float(tex->image.width);
+                            if (tex->image.height) eff_h = float(tex->image.height);
+                        }
+                    }
+                }
+            }
+            const float in_x = ((state.bilinear || replaced) ? 0.5f : 0.01f) / eff_w;
+            const float in_y = ((state.bilinear || replaced) ? 0.5f : 0.01f) / eff_h;
+            auto inset = [](float c0, float c1, float amt, bool high_end) {
+                const float span = std::fabs(c1 - c0);
+                const float d = std::min(amt, 0.5f * span);
+                if (c1 >= c0) return high_end ? c1 - d : c0 + d;
+                return high_end ? c1 + d : c0 - d;
+            };
+            range[0] = inset(sp.s0, sp.s1, in_x, false);
+            range[2] = inset(sp.s0, sp.s1, in_x, true);
+            range[1] = inset(sp.t0, sp.t1, in_y, false);
+            range[3] = inset(sp.t0, sp.t1, in_y, true);
+            auto same = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(a)); };
+            const std::size_t first_vertex = pending_.size();
+            for (std::size_t n = sprites_.size(); n-- > 0 && sprites_.size() - n <= 256;) {
+                SpriteSpan& o = sprites_[n];
+                auto widen = [&](int mine, int theirs, float value_mine, float value_theirs) {
+                    range[mine] = value_mine;
+                    for (int k = 0; k < 6 && o.vertex + k < ranges_.size(); ++k)
+                        ranges_[o.vertex + k].range[theirs] = value_theirs;
+                };
+                if (same(o.y0, sp.y0) && same(o.y1, sp.y1) && same(o.t0, sp.t0) && same(o.t1, sp.t1)) {
+                    if (same(o.x1, sp.x0) && same(o.s1, sp.s0))
+                        widen(0, 2, sp.s0, o.s1);
+                    else if (same(o.x0, sp.x1) && same(o.s0, sp.s1))
+                        widen(2, 0, sp.s1, o.s0);
+                }
+                if (same(o.x0, sp.x0) && same(o.x1, sp.x1) && same(o.s0, sp.s0) && same(o.s1, sp.s1)) {
+                    if (same(o.y1, sp.y0) && same(o.t1, sp.t0))
+                        widen(1, 3, sp.t0, o.t1);
+                    else if (same(o.y0, sp.y1) && same(o.t0, sp.t1))
+                        widen(3, 1, sp.t1, o.t0);
+                }
+            }
+            sp.vertex = first_vertex;
+            sprites_.push_back(sp);
+        } else {
+            // Render-target sprite strips (display copy, glow, post effects):
+            // stay within the GS's 1x pixel span, widening across abutting strips.
+            auto at = [](float a0, float a1, float c0, float c1, bool last_end, float out) {
+                const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
+                const float per = a1 > a0 ? (c1 - c0) / (a1 - a0) : 0.0f;
+                return last_end ? c0 + (last + out - a0) * per : c0 + (first - out - a0) * per;
+            };
+            range[0] = at(sp.x0, sp.x1, sp.s0, sp.s1, false, 0.0f);
+            range[2] = at(sp.x0, sp.x1, sp.s0, sp.s1, true, 0.0f);
+            range[1] = at(sp.y0, sp.y1, sp.t0, sp.t1, false, 0.0f);
+            range[3] = at(sp.y0, sp.y1, sp.t0, sp.t1, true, 0.0f);
             auto same = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(a)); };
             const std::size_t first_vertex = pending_.size();
             for (std::size_t n = sprites_.size(); n-- > 0 && sprites_.size() - n <= 256;) {
@@ -4923,7 +4987,26 @@ void VulkanGsRenderer::Append(const GsDrawState& state, const GsVertex* v, std::
 }
 
 void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
-    const float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
+    float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
+    bool replaced = false;
+    if (state.textured) {
+        auto found = textures_.find(state.texture);
+        if (found != textures_.end()) {
+            const Texture* tex = &found->second;
+            const bool external_pack = tex->replacement != 0;
+            if (external_pack) {
+                auto rep = replacements_.find(tex->replacement);
+                if (rep != replacements_.end()) tex = &rep->second;
+            }
+            if (tex->replaced & 0x100u) {
+                replaced = true;
+                if (external_pack) {
+                    if (tex->image.width) tw = float(tex->image.width);
+                    if (tex->image.height) th = float(tex->image.height);
+                }
+            }
+        }
+    }
     for (int a = 0; a < 2; ++a) {
         q.lo[a] = 1e30f;
         q.hi[a] = -1e30f;
@@ -4936,7 +5019,8 @@ void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
         q.hi[1] = std::max(q.hi[1], p.t / w);
     }
     // Half a texel in (bilinear reads a texel either side of the coordinate).
-    const float in[2] = {(state.bilinear ? 0.5f : 0.01f) / tw, (state.bilinear ? 0.5f : 0.01f) / th};
+    const float in[2] = {((state.bilinear || replaced) ? 0.5f : 0.01f) / tw,
+                         ((state.bilinear || replaced) ? 0.5f : 0.01f) / th};
     bool open_lo[2] = {false, false}, open_hi[2] = {false, false};
     // An edge shared with another quad of the batch (both its corners, in
     // place and texture): that side not kept, on either.

@@ -350,6 +350,11 @@ struct Bridge {
     // 256-byte block, which copy is current.
     enum : u8 { kSame = 0, kCpuNewer = 1, kGpuNewer = 2 };
     std::vector<u8> blocks = std::vector<u8>(16384, kSame);
+    // Blocks whose upper byte (bits 24-31) was written on the GPU and is newer
+    // than CPU memory: 24-bit write-backs (PSMCT24/PSMZ24) preserve the upper
+    // byte, so PSMT8H/PSMT4HL/PSMT4HH textures stored there remain CPU-authored
+    // and eligible for texture packs and built-in HD upscaling.
+    std::bitset<16384> high_byte_gpu;
     u64 downloads = 0, uploads = 0;  // blocks copied GPU -> CPU, CPU -> GPU
     // Why blocks came back to the CPU (PS2HOST_GPU_LOG): 0 a texture decoded,
     // 1 the GS model reading, 2 the GS model writing.
@@ -448,7 +453,10 @@ void Coherent(Bridge& b, u32 begin, u32 end, bool to_gpu) {
         if (!found) break;
         i = u32(static_cast<const u8*>(found) - blocks);
         u32 j = i;
-        while (j < end && b.blocks[j] == behind) b.blocks[j++] = Bridge::kSame;
+        while (j < end && b.blocks[j] == behind) {
+            if (!to_gpu) b.high_byte_gpu.reset(j);
+            b.blocks[j++] = Bridge::kSame;
+        }
         if (to_gpu) {
             b.renderer->MemoryWrite(i, j, bytes + std::size_t(i) * 256);
             b.uploads += j - i;
@@ -572,8 +580,11 @@ void WriteBack(Bridge& b, Owned& o) {
     if (!done && gs::TheGs().trace) std::fprintf(gs::TheGs().trace_out, "[gpu]   (nothing to write back)\n");
     if (done) {
         ++b.write_backs;
-        std::fill(b.blocks.begin() + std::min(o.dirty_begin, 16384u),
-                  b.blocks.begin() + std::min(o.dirty_end, 16384u), Bridge::kGpuNewer);
+        const u32 b0 = std::min(o.dirty_begin, 16384u), b1 = std::min(o.dirty_end, 16384u);
+        std::fill(b.blocks.begin() + b0, b.blocks.begin() + b1, Bridge::kGpuNewer);
+        if (o.psm != gs::PSMCT24 && o.psm != gs::PSMZ24) {
+            for (u32 k = b0; k < b1; ++k) b.high_byte_gpu.set(k);
+        }
     }
     o.dirty_begin = ~0u;
     o.dirty_end = 0;
@@ -582,18 +593,25 @@ void WriteBack(Bridge& b, Owned& o) {
 /* Before the CPU reads or writes local memory [begin, end): what the GPU drew
    there comes back to it; written, the GPU images there must reload. */
 void ApplyPatch(Bridge& b);
+bool HighBitsOf24(u32 texture_psm, u32 image_psm);
 
-void Sync(Bridge& b, u32 begin, u32 end, bool write, const Owned* except = nullptr) {
+void Sync(Bridge& b, u32 begin, u32 end, bool write, const Owned* except = nullptr, u32 read_psm = ~0u) {
     ++g_mutations;
     ApplyPatch(b);
     for (auto& [key, o] : b.owned)
-        if (&o != except && o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end) WriteBack(b, o);
+        if (&o != except && o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end &&
+            (write || !HighBitsOf24(read_psm, o.psm)))
+            WriteBack(b, o);
     {
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: memory for the CPU");
         Coherent(b, begin, end, false);
     }
-    if (write) std::fill(b.blocks.begin() + begin, b.blocks.begin() + std::min(end, 16384u), Bridge::kCpuNewer);
+    if (write) {
+        const u32 b1 = std::min(end, 16384u);
+        std::fill(b.blocks.begin() + begin, b.blocks.begin() + b1, Bridge::kCpuNewer);
+        for (u32 k = begin; k < b1; ++k) b.high_byte_gpu.reset(k);
+    }
     for (auto& [key, o] : b.owned) {
         if (&o == except) continue;
         if (!write || end <= o.begin || o.full_end <= begin) continue;
@@ -631,7 +649,10 @@ void SyncWrite(Bridge& b, u32 begin, u32 end, const u8* cover) {
     for (u32 i = first; i < last; ++i)
         if (cover[i - begin] == 1 && b.blocks[i] == Bridge::kGpuNewer) b.patch.blocks.push_back(i);
     for (u32 i = first; i < last; ++i)
-        if (cover[i - begin] && !(cover[i - begin] == 1 && b.blocks[i] == Bridge::kGpuNewer)) b.blocks[i] = Bridge::kCpuNewer;
+        if (cover[i - begin] && !(cover[i - begin] == 1 && b.blocks[i] == Bridge::kGpuNewer)) {
+            b.blocks[i] = Bridge::kCpuNewer;
+            b.high_byte_gpu.reset(i);
+        }
     for (auto& [key, o] : b.owned) {
         if (last <= o.begin || o.full_end <= first) continue;
         if (first < o.end) MarkStale(o, 1, first, last);
@@ -921,7 +942,7 @@ u64 Hash(const unsigned char* data, std::size_t size) {
     return XXH3_64bits(data, size);
 }
 
-bool GpuHolds(const Bridge& b, u32 begin, u32 end);
+bool GpuHolds(const Bridge& b, u32 begin, u32 end, u32 psm = ~0u);
 
 /* A texture of the top byte of each 32-bit word (PSMT8H) or a nibble of it
    (PSMT4HL, PSMT4HH) over a 24-bit image (PSMCT24, PSMZ24): the image's
@@ -1013,12 +1034,13 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
    need be (--gpu). */
 /* Whether the GPU holds blocks [begin, end) newer than the CPU: an image drawn
    over them and not yet swizzled into GPU memory, or GPU memory newer. */
-bool GpuHolds(const Bridge& b, u32 begin, u32 end) {
+bool GpuHolds(const Bridge& b, u32 begin, u32 end, u32 psm) {
     for (const auto& [key, o] : b.owned)
-        if (o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end) return true;
+        if (o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end && !HighBitsOf24(psm, o.psm)) return true;
     end = std::min(end, 16384u);
+    const bool high_only = psm == gs::PSMT8H || psm == gs::PSMT4HL || psm == gs::PSMT4HH;
     for (u32 i = begin; i < end; ++i)
-        if (b.blocks[i] == Bridge::kGpuNewer) return true;
+        if (b.blocks[i] == Bridge::kGpuNewer && (!high_only || b.high_byte_gpu.test(i))) return true;
     return false;
 }
 
@@ -1207,7 +1229,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     };
     // The GPU has newer blocks, or the CLUT rows it reads are only there:
     // decoded there without a look at the CPU's copy.
-    if (!t.valid && (GpuHolds(b, t.begin, t.end) || (clut_rows & ~b.clut_cpu))) {
+    if (!t.valid && (GpuHolds(b, t.begin, t.end, psm) || (clut_rows & ~b.clut_cpu))) {
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: a texture decoded on the GPU");
         gpu_holds_now = true;
@@ -1221,7 +1243,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         const TimelineStep step("sync: a texture from the CPU");
         b.cause = 0;
         const u64 before = b.downloads;
-        Sync(b, t.begin, t.end, false);
+        Sync(b, t.begin, t.end, false, nullptr, psm);
         if (b.downloads != before) b.texture_downloads[psm << 16 | tbw] += b.downloads - before;
         // Games send the same texels again and again (Burnout 3 its textures
         // every frame, through PATH3): decoded again only if its blocks hold
@@ -3047,6 +3069,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     }
     // every block the CPU's to send, the CLUT's rows too,
     std::fill(b.blocks.begin(), b.blocks.end(), Bridge::kCpuNewer);
+    b.high_byte_gpu.reset();
     b.patch.blocks.clear();
     b.clut_cpu = 0xFFFF;
     b.clut_gpu = 0;
