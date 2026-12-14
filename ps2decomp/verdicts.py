@@ -95,6 +95,21 @@ def fingerprint(repository: str, inputs=()) -> str:
     return digest.hexdigest()
 
 
+
+# What analyze.py writes that changes with every run of it, not with the image.
+VOLATILE_META = ("generated", "analysis_seconds")
+
+
+def analysis(path: str) -> bytes:
+    """The game's analysis (functions.json) as a fingerprint input: its content
+    less VOLATILE_META, so analysing the same image again keeps every verdict."""
+    with open(path, encoding="utf-8") as handle:
+        database = json.load(handle)
+    meta = database.get("meta")
+    if isinstance(meta, dict):
+        database["meta"] = {k: v for k, v in meta.items() if k not in VOLATILE_META}
+    return json.dumps(database, sort_keys=True).encode()
+
 # Verdicts of this many environments are kept: the current one, and a few before
 # it - a full run and a subset run seed test memory differently, so they are
 # different environments, and switching between them should not lose either.

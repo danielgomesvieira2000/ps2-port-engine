@@ -514,10 +514,9 @@ def main(argv=None) -> int:
     # A verdict holds while the function's text and everything it is tested
     # against stay the same: the image, its analysis and the test memory's seeds
     # are part of that, with the code (verdicts.fingerprint).
-    with open(game.database_path, "rb") as handle:
-        analysis = handle.read()
     environment = verdicts.fingerprint(os.path.dirname(os.path.dirname(HERE)),
-                                       (bytes(image), analysis, sorted(seeds)))
+                                       (bytes(image), verdicts.analysis(game.database_path),
+                                        sorted(seeds)))
     cache = verdicts.Verdicts(game.path(os.path.join(game.build, "verdicts.json")),
                               environment, use=not args.no_cache)
 

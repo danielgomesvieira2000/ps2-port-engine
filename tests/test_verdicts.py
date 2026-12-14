@@ -1,5 +1,6 @@
 """Remembered verification verdicts: a verdict is reused only for the same text,
 form and environment."""
+import json
 import os
 import sys
 import tempfile
@@ -53,6 +54,18 @@ class TestVerdicts(unittest.TestCase):
         self.assertEqual(verdicts.Verdicts(self.path, "env%d" % (last - 1)).get("t", False),
                          str(last - 1))
         self.assertIsNone(verdicts.Verdicts(self.path, "env0").get("t", False))
+
+    def test_analysis_ignores_its_time_stamp_and_duration(self):
+        def write(name, generated, seconds, functions):
+            path = os.path.join(self.folder, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"meta": {"source": "X", "generated": generated,
+                                    "analysis_seconds": seconds},
+                           "functions": functions}, handle)
+            return verdicts.analysis(path)
+        first = write("a.json", "2026-12-13T23:57:47", 5.33, [{"addr": 1}])
+        self.assertEqual(first, write("b.json", "2026-12-14T04:06:55", 5.19, [{"addr": 1}]))
+        self.assertNotEqual(first, write("c.json", "2026-12-13T23:57:47", 5.33, [{"addr": 2}]))
 
     def test_fingerprint_follows_inputs_not_text_only_modules(self):
         base = verdicts.fingerprint(REPOSITORY, (b"image",))
