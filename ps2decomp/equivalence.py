@@ -33,22 +33,29 @@ import re
 from . import cppcheck
 
 CASES = 2000
-# A function whose cases take longer than this stops early with what it has run.
-SECONDS_PER_FUNCTION = 1.0
+# A function whose cases have done this much work - memory accesses, loop
+# iterations and calls, counted by the harness - stops early with what it has
+# run. Work, not time: how many cases ran then depends on the code alone, never
+# on the machine or how many threads share it, so a verdict means the same
+# wherever it was reached (lift.py remembers them). On AC2's 3,725 folded
+# forms, every difference all 2000 cases find is found within 4.3e7; 85
+# functions stop early here, where a second of time stopped 109-128 on a 7800X3D.
+WORK_PER_FUNCTION = 100_000_000
 BATCH = 500
 
 HARNESS = r'''
-#include <chrono>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
 #include "ps2rt/lifted.h"
 
+// A case's state is the running thread's own: check() runs functions on
+// several threads at once.
 namespace {
-std::unordered_map<u32, u8> g_written;
-std::vector<u64> g_calls;           // each call: its target, then its argument registers
-u64 g_seed = 0;
-bool g_small = false;               // memory reads as small words (see above)
+thread_local std::unordered_map<u32, u8> g_written;
+thread_local std::vector<u64> g_calls;  // each call: its target, then its argument registers
+thread_local u64 g_seed = 0;
+thread_local bool g_small = false;      // memory reads as small words (see above)
 
 u8 Byte(u32 a) {
     auto f = g_written.find(a);
@@ -66,7 +73,7 @@ struct Runaway {};
 // that stopped on budget instead of passing as "both stopped".
 struct Unbounded {};
 constexpr u64 kMaxSteps = 4000000;
-u64 g_steps = 0;
+thread_local u64 g_steps = 0;
 constexpr std::size_t kMaxWritten = 1 << 16, kMaxCalls = 4096 * 17;
 
 u64 Load(u32 a, u32 n) { if (++g_steps > kMaxSteps) throw Unbounded{}; u64 v = 0; for (u32 i = 0; i < n; ++i) v |= u64(Byte(a + i)) << (8 * i); return v; }
@@ -134,14 +141,16 @@ struct Outcome {
     lifted::Context c;
     std::unordered_map<u32, u8> written;
     std::vector<u64> calls;
+    u64 work;                        // memory accesses, loop iterations and calls
 };
 
 Outcome Run(Fn f, const lifted::Context& start, u64 seed) {
-    Outcome o{0, start, {}, {}};
+    Outcome o{0, start, {}, {}, 0};
     g_written.clear(); g_calls.clear(); g_seed = seed; g_steps = 0;
     o.c.budget = 4000;
     try { f(o.c); } catch (const Unbounded&) { o.status = 2; } catch (...) { o.status = 1; }
     o.written = g_written; o.calls = g_calls;
+    o.work = 1 + g_steps + u64(4000 - o.c.budget) + g_calls.size();
     return o;
 }
 
@@ -177,18 +186,16 @@ int Differ(const Outcome& a, const Outcome& b, int abi, u32 sp) {
 
 /* For each pair, the first case that differs and what differs (case * 1000 +
    Differ's code), or -1 if none did; and how many cases ran - fewer than asked
-   when a pair's cases took longer than `seconds`. */
-extern "C" __declspec(dllexport) int equiv_run(int cases, double seconds, long long* first_difference,
+   when a pair's cases did more than `work` (see Outcome). */
+extern "C" __declspec(dllexport) int equiv_run(int cases, long long work, long long* first_difference,
                                                int* ran, int first, int last) {
     const int count = int(sizeof kPairs / sizeof kPairs[0]);
     for (int i = first; i < last && i < count; ++i) {
         first_difference[i] = -1;
         ran[i] = 0;
-        const auto started = std::chrono::steady_clock::now();
+        u64 spent = 0;
         for (int k = 0; k < cases; ++k) {
-            if ((k & 63) == 0 && std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - started).count() > seconds)
-                break;
+            if (spent > u64(work)) break;
             ran[i] = k + 1;
             const u64 seed = Mix(u64(kPairs[i].address) * 7919 + u64(k));
             lifted::Context start{};
@@ -206,6 +213,7 @@ extern "C" __declspec(dllexport) int equiv_run(int cases, double seconds, long l
             start.hi = Mix(seed + 200); start.lo = Mix(seed + 201);
             const Outcome a = Run(kPairs[i].plain, start, seed);
             const Outcome b = Run(kPairs[i].structured, start, seed);
+            spent += a.work + b.work;
             if (const int what = Differ(a, b, kPairs[i].abi, u32(start.r[29]))) {
                 first_difference[i] = (long long)k * 1000 + what;
                 break;
@@ -290,21 +298,29 @@ def check(pairs: dict, work: str, cases: int = CASES) -> dict:
     library = ctypes.CDLL(_build(paths, work))
     built = time.time()
     library.equiv_run.restype = ctypes.c_int
-    library.equiv_run.argtypes = [ctypes.c_int, ctypes.c_double,
+    library.equiv_run.argtypes = [ctypes.c_int, ctypes.c_longlong,
                                   ctypes.POINTER(ctypes.c_longlong), ctypes.POINTER(ctypes.c_int),
                                   ctypes.c_int, ctypes.c_int]
     ordered = sorted(pairs)
     results = (ctypes.c_longlong * len(ordered))()
     ran = (ctypes.c_int * len(ordered))()
-    # In batches, each followed by a heartbeat (tools/watchdog.py takes long
-    # silence for a hang).
-    for first in range(0, len(ordered), BATCH):
-        library.equiv_run(cases, SECONDS_PER_FUNCTION, results, ran, first, first + BATCH)
-        print("    equivalence: %d of %d checked" % (min(first + BATCH, len(ordered)), len(ordered)),
-              flush=True)
+    # A function per task on threads (ctypes lets go of the GIL for the call, and
+    # each writes only its own slots; the slow functions sit together, so larger
+    # shares left one thread running them in turn), with a heartbeat every BATCH
+    # functions (tools/watchdog.py takes long silence for a hang).
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    threads = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    with ThreadPoolExecutor(threads) as pool:
+        tasks = [pool.submit(library.equiv_run, cases, WORK_PER_FUNCTION, results, ran, i, i + 1)
+                 for i in range(len(ordered))]
+        for number, task in enumerate(as_completed(tasks), 1):
+            task.result()
+            if number % BATCH == 0 or number == len(tasks):
+                print("    equivalence: %d of %d checked" % (number, len(ordered)), flush=True)
     short = sum(1 for i in range(len(ordered)) if results[i] < 0 and ran[i] < cases)
     print("  equivalence: %d functions, built in %.0fs, run in %.0fs%s"
           % (len(ordered), built - started, time.time() - built,
-             (", %d stopped early on time" % short) if short else ""))
+             (", %d stopped early on work" % short) if short else ""))
     return {address: (None if results[i] < 0 else divmod(int(results[i]), 1000))
             for i, address in enumerate(ordered)}

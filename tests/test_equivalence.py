@@ -20,6 +20,27 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(len(bodies), 1)
         self.assertIn("void P_00100000", bodies[0])
 
+    def test_shares_on_threads_keep_their_own_cases(self):
+        """Every pair agrees with itself and a store's changed value is caught,
+        while the shares run on threads at once (the case state is per thread)."""
+        import tempfile
+
+        from ps2decomp import cppcheck
+
+        try:
+            cppcheck.require_compiler()
+        except cppcheck.CompilerUnavailable as exc:
+            self.skipTest(str(exc))
+        store = ("void F_%08X(lifted::Context& c) {"
+                 " for (int i = 0; i < 64; ++i) generated::PortWrite(u32(c.r[4]) + 4 * i, c.r[5] + %d, 4); }")
+        pairs = {0x00100000 + 0x100 * n: (store % (0x00100000 + 0x100 * n, 0),
+                                          store % (0x00100000 + 0x100 * n, n == 37), 0)
+                 for n in range(64)}
+        with tempfile.TemporaryDirectory() as work:
+            outcome = equivalence.check(pairs, work, cases=200)
+        self.assertIsNotNone(outcome.pop(0x00100000 + 0x100 * 37))
+        self.assertEqual(set(outcome.values()), {None})
+
 
 if __name__ == "__main__":
     unittest.main()
