@@ -253,6 +253,9 @@ struct Cached {
     u64 decoded_serial = 0;         // Bridge::serial when decoded
     u64 content = 0;                // a hash of its blocks when decoded
     bool decoded = false;
+    u64 switch_frame = ~0ull;       // Bridge::frame of the last content switch on this slot
+    u32 frame_switches = 0;         // distinct content switches within switch_frame
+    u64 streaming_until = 0;        // treat as streaming/scratch slot (1x decode) until this frame
     // The images whose blocks it can share (all they could ever cover), as of
     // `owned_seen` images: images are only ever added, and live as long as
     // the bridge.
@@ -292,6 +295,46 @@ struct Bridge {
     std::list<u64> texture_lru;     // most recent first
     u64 texture_bytes = 0;          // the cached textures' images, in all (Cached::bytes)
     u64 texture_budget = 0;         // the renderer's TextureBudget, asked once
+    // Secondary content-addressed cache for streaming/scratch VRAM slots (e.g.
+    // per-glyph font uploads to a single TBP): when a CPU texture's content
+    // changes, the previous decoded GPU image is stashed by (layout, content)
+    // so repeating glyphs/tiles reuse their GPU texture with zero decodes,
+    // zero upscales, and zero render-pass breaks.
+    struct ContentKey {
+        u64 layout = 0;
+        u64 content = 0;
+        bool operator==(const ContentKey& o) const { return layout == o.layout && content == o.content; }
+    };
+    struct ContentKeyHash {
+        std::size_t operator()(const ContentKey& k) const {
+            u64 h = k.layout ^ (k.content * 0x9E3779B97F4A7C15ull);
+            h ^= h >> 30;
+            h *= 0xBF58476D1CE4E5B9ull;
+            h ^= h >> 27;
+            h *= 0x94D049BB133111EBull;
+            return std::size_t(h ^ (h >> 31));
+        }
+    };
+    struct ContentCached {
+        u64 renderer_key = 0;
+        u64 bytes = 0;
+        u32 upscaled = 1;
+        bool replaced = false, pack_pending = false;
+        u64 replacement = 0;
+        texture_pack::Name pack_name;
+        std::list<ContentKey>::iterator lru;
+    };
+    std::unordered_map<ContentKey, ContentCached, ContentKeyHash> content_textures;
+    std::list<ContentKey> content_lru;
+    u64 content_bytes = 0;
+    u64 content_pack_generation = 0;
+    void ClearContentCache() {
+        for (const auto& [ck, entry] : content_textures)
+            if (entry.renderer_key && renderer) renderer->ReleaseTexture(entry.renderer_key);
+        content_textures.clear();
+        content_lru.clear();
+        content_bytes = 0;
+    }
     // The textures over each page (32 blocks) of local memory, for what a
     // write there invalidates: scanning all 2,048 on every write was 3% of a
     // race. Elements of `textures` stay put until erased. Each with its
@@ -1217,6 +1260,10 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     // every texture comes back once, replaced or as the game has it.
     const bool pack = texture_pack::Active() && texture_pack::Wanted(Bits(c.tex0, 20, 14));
     const u32 active_upscale = texture_pack::ActiveUpscale();
+    if (b.content_pack_generation != texture_pack::Generation()) {
+        b.ClearContentCache();
+        b.content_pack_generation = texture_pack::Generation();
+    }
     if (t.pack_generation != texture_pack::Generation()) {
         t.pack_generation = texture_pack::Generation();
         if (pack || t.replaced || active_upscale > 1 || t.upscaled > 1) t.valid = t.decoded = false;
@@ -1224,6 +1271,13 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     if (t.valid && t.pack_pending && pack) Replace(b, t);       // its file read since
     // Its replacement gone from the GPU (not drawn for a while): again.
     if (t.replaced && !b.renderer->HasReplacement(t.replacement)) t.valid = t.decoded = false;
+    auto effective_upscale = [&](u32 requested) -> u32 {
+        if (requested > 1 && b.renderer->CanUpscaleTextures() && tw >= 8 && th >= 8) {
+            if (requested >= 4 && tw <= 512 && th <= 512) return 4u;
+            if (tw <= 1024 && th <= 1024) return 2u;
+        }
+        return 1u;
+    };
     // Decoded on the GPU, from its copy of local memory and its CLUT, the
     // CPU's newer blocks and CLUT rows sent over first.
     bool gpu_holds_now = false;
@@ -1255,11 +1309,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
             d.level_tbw[n] = mips.tbw[n];
         }
         // Track effective GPU VRAM size for the texture cache budget.
-        u32 eff_up = 1;
-        if (upscale > 1 && b.renderer->CanUpscaleTextures() && tw >= 8 && th >= 8) {
-            if (upscale >= 4 && tw <= 512 && th <= 512) eff_up = 4;
-            else if (tw <= 1024 && th <= 1024) eff_up = 2;
-        }
+        const u32 eff_up = effective_upscale(upscale);
         t.upscaled = eff_up;
         u64 rows = 0;
         for (u32 n = 0; n < std::max(mips.count, auto_levels); ++n) rows += std::max(1u, th >> n);
@@ -1333,23 +1383,111 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         // the CPU, the race's streamed textures were a twelfth of the GS
         // thread), the hash kept to compare the next time.
         if (!t.decoded || content != t.content) {
-            t.replaced = t.pack_pending = false;
-            // PS2HOST_TEXTURE_DUMP=<folder>: each texture the first time it
-            // is decoded, named as a pack's replacement for it would be
-            // (<name>.bmp; a pack wants it as .png or .dds) - to make one.
             static const char* dump_dir = std::getenv("PS2HOST_TEXTURE_DUMP");
-            if (pack || dump_dir)
-                t.pack_name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, texa,
-                                                   gs::TheGs().Clut().data());
-            if (!pack || !Replace(b, t)) gpu_decode(dump_dir ? 1u : active_upscale);
-            static std::set<std::string> dumped;
-            std::vector<u32> pixels;
-            u32 w = 0, h = 0;
-            if (dump_dir && !t.replaced && dumped.insert(t.pack_name.Text()).second &&
-                b.renderer->ReadTexture(t.renderer_key, &pixels, &w, &h))
-                WriteBmp(std::string(dump_dir) + "/" + t.pack_name.Text() + ".bmp", pixels, w, w, h, true);
-            t.content = content;
-            ++b.decodes;
+            // Track how many times this VRAM slot changes content within a single
+            // frame. Slots overwritten 4+ times per frame (e.g. per-glyph font
+            // scratch slots) stay at native 1x resolution so hundreds of cached
+            // glyphs neither stall the first frame nor consume hundreds of MB of VRAM.
+            if (t.switch_frame != b.frame) {
+                t.switch_frame = b.frame;
+                t.frame_switches = 0;
+            }
+            if (t.decoded) {
+                ++t.frame_switches;
+                if (t.frame_switches >= 4u) t.streaming_until = b.frame + 60u;
+            }
+            const bool streaming = t.streaming_until != 0 && b.frame <= t.streaming_until;
+            const u32 decode_upscale = (dump_dir || streaming) ? 1u : active_upscale;
+            const u32 wanted_eff_up = effective_upscale(decode_upscale);
+
+            // Stash the previous CPU-decoded image under (layout, content) so
+            // repeating glyphs/tiles in a scratch slot reuse it directly without
+            // re-decoding, re-upscaling, or breaking the active render pass.
+            if (t.decoded && t.renderer_key && !dump_dir) {
+                const Bridge::ContentKey old_ckey{key, t.content};
+                auto prev = b.content_textures.find(old_ckey);
+                if (prev != b.content_textures.end()) {
+                    b.renderer->ReleaseTexture(prev->second.renderer_key);
+                    b.content_bytes -= std::min(b.content_bytes, prev->second.bytes);
+                    b.content_lru.erase(prev->second.lru);
+                    b.content_textures.erase(prev);
+                }
+                b.content_lru.push_front(old_ckey);
+                Bridge::ContentCached stashed;
+                stashed.renderer_key = t.renderer_key;
+                stashed.bytes = t.bytes;
+                stashed.upscaled = t.upscaled;
+                stashed.replaced = t.replaced;
+                stashed.pack_pending = t.pack_pending;
+                stashed.replacement = t.replacement;
+                stashed.pack_name = std::move(t.pack_name);
+                stashed.lru = b.content_lru.begin();
+                b.texture_bytes -= std::min(b.texture_bytes, t.bytes);
+                b.content_bytes += stashed.bytes;
+                b.content_textures.emplace(old_ckey, std::move(stashed));
+                t.renderer_key = 0;
+                t.bytes = 0;
+                t.upscaled = 1;
+                t.replaced = t.pack_pending = false;
+                t.replacement = 0;
+            }
+
+            bool reused = false;
+            if (!dump_dir) {
+                const Bridge::ContentKey new_ckey{key, content};
+                auto hit = b.content_textures.find(new_ckey);
+                if (hit != b.content_textures.end()) {
+                    const bool replacement_ok = !hit->second.replaced || b.renderer->HasReplacement(hit->second.replacement);
+                    const bool upscale_ok = hit->second.replaced || hit->second.upscaled == wanted_eff_up;
+                    if (replacement_ok && upscale_ok) {
+                        if (t.renderer_key) {
+                            b.renderer->ReleaseTexture(t.renderer_key);
+                            b.texture_bytes -= std::min(b.texture_bytes, t.bytes);
+                        }
+                        t.renderer_key = hit->second.renderer_key;
+                        t.bytes = hit->second.bytes;
+                        t.upscaled = hit->second.upscaled;
+                        t.replaced = hit->second.replaced;
+                        t.pack_pending = hit->second.pack_pending;
+                        t.replacement = hit->second.replacement;
+                        t.pack_name = std::move(hit->second.pack_name);
+                        b.content_bytes -= std::min(b.content_bytes, hit->second.bytes);
+                        b.texture_bytes += t.bytes;
+                        b.content_lru.erase(hit->second.lru);
+                        b.content_textures.erase(hit);
+                        if (t.pack_pending && pack) Replace(b, t);
+                        t.content = content;
+                        t.decoded_serial = b.serial;
+                        ++b.unchanged;
+                        reused = true;
+                    } else {
+                        b.renderer->ReleaseTexture(hit->second.renderer_key);
+                        b.content_bytes -= std::min(b.content_bytes, hit->second.bytes);
+                        b.content_lru.erase(hit->second.lru);
+                        b.content_textures.erase(hit);
+                    }
+                }
+            }
+
+            if (!reused) {
+                if (!t.renderer_key) t.renderer_key = b.next_texture++;
+                t.replaced = t.pack_pending = false;
+                // PS2HOST_TEXTURE_DUMP=<folder>: each texture the first time it
+                // is decoded, named as a pack's replacement for it would be
+                // (<name>.bmp; a pack wants it as .png or .dds) - to make one.
+                if (pack || dump_dir)
+                    t.pack_name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, texa,
+                                                       gs::TheGs().Clut().data());
+                if (!pack || !Replace(b, t)) gpu_decode(decode_upscale);
+                static std::set<std::string> dumped;
+                std::vector<u32> pixels;
+                u32 w = 0, h = 0;
+                if (dump_dir && !t.replaced && dumped.insert(t.pack_name.Text()).second &&
+                    b.renderer->ReadTexture(t.renderer_key, &pixels, &w, &h))
+                    WriteBmp(std::string(dump_dir) + "/" + t.pack_name.Text() + ".bmp", pixels, w, w, h, true);
+                t.content = content;
+                ++b.decodes;
+            }
         } else {
             ++b.unchanged;
             t.decoded_serial = b.serial;
@@ -1367,7 +1505,21 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         b.texture_budget = std::max<u64>(b.renderer->TextureBudget(), u64(1) << 20);
         std::fprintf(stderr, "[gpu] textures kept on the GPU: up to %llu MB\n", (unsigned long long)(b.texture_budget >> 20));
     }
-    while (b.textures.size() > 1 && (b.textures.size() > 4096 || b.texture_bytes > b.texture_budget)) {
+    const u64 content_budget = std::max<u64>(b.texture_budget / 2, u64(1) << 20);
+    while (!b.content_textures.empty() &&
+           (b.content_textures.size() > 512 || b.content_bytes > content_budget ||
+            b.texture_bytes + b.content_bytes > b.texture_budget)) {
+        const Bridge::ContentKey old_ckey = b.content_lru.back();
+        b.content_lru.pop_back();
+        auto found = b.content_textures.find(old_ckey);
+        if (found != b.content_textures.end()) {
+            ++g_mutations;
+            b.renderer->ReleaseTexture(found->second.renderer_key);
+            b.content_bytes -= std::min(b.content_bytes, found->second.bytes);
+            b.content_textures.erase(found);
+        }
+    }
+    while (b.textures.size() > 1 && (b.textures.size() > 4096 || b.texture_bytes + b.content_bytes > b.texture_budget)) {
         const u64 old = b.texture_lru.back();
         if (old == key) break;
         b.texture_lru.pop_back();
@@ -3408,6 +3560,9 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     // no texture decoded,
     b.textures.clear();
     b.texture_lru.clear();
+    b.content_textures.clear();
+    b.content_lru.clear();
+    b.content_bytes = 0;
     for (auto& page : b.texture_pages) page.clear();
     b.texture_bytes = 0;
     b.texture_budget = 0;
