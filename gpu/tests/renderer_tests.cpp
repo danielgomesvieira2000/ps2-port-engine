@@ -980,6 +980,44 @@ void HdrColorMath() {
           "HDR overlay scRGB encodes 200-nit white as 2.5 in RGBA16F");
 }
 
+void VideoYuv420Shader(ps2gpu::Gpu& gpu) {
+    if (gpu.api() != ps2gpu::Gpu::Api::kVulkan) return;
+    // 16x8 planar YCbCr 4:2:0: left half neutral gray (Y=128, Cb=128, Cr=128),
+    // top-right studio black (Y=16, Cb=128, Cr=128), bottom-right studio white (Y=235, Cb=128, Cr=128).
+    const std::uint32_t w = 16, h = 8, cw = w / 2, ch = h / 2;
+    std::vector<std::uint8_t> y(w * h, 128), cb(cw * ch, 128), cr(cw * ch, 128);
+    for (std::uint32_t r = 0; r < h; ++r) {
+        for (std::uint32_t c = 8; c < w; ++c) y[r * w + c] = (r < 4) ? 16 : 235;
+    }
+    // Tint bottom-left quadrant red-ish (Cr = 200, Cb = 100) to verify chroma coefficients.
+    for (std::uint32_t r = 2; r < ch; ++r) {
+        for (std::uint32_t c = 0; c < 4; ++c) {
+            cb[r * cw + c] = 100;
+            cr[r * cw + c] = 200;
+        }
+    }
+    std::vector<std::uint32_t> rgba;
+    Check(ps2gpu::ConvertYuv420OnGpu(gpu, y.data(), w, cb.data(), cr.data(), cw, w, h, true, &rgba) &&
+              rgba.size() == std::size_t(w) * h,
+          "video_yuv.comp converts planar YUV420 to RGBA8 on GPU");
+    if (rgba.size() == std::size_t(w) * h) {
+        // Studio black -> (0,0,0,255), studio white -> (255,255,255,255), Y=128 neutral -> (~130,130,130,255).
+        Check(Near(rgba[1 * w + 12], Rgba(0, 0, 0, 255), 1), "video_yuv.comp maps studio black (Y=16) to RGB(0,0,0)");
+        Check(Near(rgba[6 * w + 12], Rgba(255, 255, 255, 255), 1),
+              "video_yuv.comp maps studio white (Y=235) to RGB(255,255,255)");
+        Check(Near(rgba[1 * w + 2], Rgba(130, 130, 130, 255), 1),
+              "video_yuv.comp maps neutral gray (Y=128,Cb=128,Cr=128) to RGB(130,130,130)");
+        // Bottom-left tinted pixel: luma=130.375, cb=-28, cr=+72 -> R=245, G=83, B=74.
+        Check(Near(rgba[6 * w + 2], Rgba(245, 83, 74, 255), 2),
+              "video_yuv.comp chroma coefficients match PS2 IPU BT.601");
+    }
+    // Also exercise smooth bilinear chroma path.
+    std::vector<std::uint32_t> smooth;
+    Check(ps2gpu::ConvertYuv420OnGpu(gpu, y.data(), w, cb.data(), cr.data(), cw, w, h, false, &smooth) &&
+              smooth.size() == std::size_t(w) * h && Near(smooth[1 * w + 12], Rgba(0, 0, 0, 255), 1),
+          "video_yuv.comp smooth bilinear chroma path runs cleanly");
+}
+
 int main() {
     HdrColorMath();
     std::string error;
@@ -1018,6 +1056,7 @@ int main() {
     DrawTriangleRunAtScale(*renderer);
     GenericNativeMesh(*renderer);
     ScissoredDateSetup(*renderer);
+    VideoYuv420Shader(*gpu);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

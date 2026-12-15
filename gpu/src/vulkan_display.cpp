@@ -28,6 +28,7 @@
 #include "smaa_blend_comp.h"
 #include "smaa_edges_comp.h"
 #include "smaa_weights_comp.h"
+#include "video_yuv_comp.h"
 
 #include <algorithm>
 #ifdef _WIN32
@@ -62,6 +63,9 @@ public:
     ~VulkanDisplay() override;
     bool Init(const char* title, int width, int height);
     bool Present(const std::uint32_t* pixels, std::uint32_t width, std::uint32_t height) override;
+    bool PresentYuv420(const std::uint8_t* y, std::uint32_t y_stride,
+                       const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                       std::uint32_t width, std::uint32_t height, bool nearest_chroma = false) override;
     bool PresentImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) override;
     bool PresentImageAt(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height,
                         std::uint64_t due_ns) override;
@@ -234,6 +238,30 @@ private:
     VkImage picture_ = VK_NULL_HANDLE;
     VkDeviceMemory picture_memory_ = VK_NULL_HANDLE;
     std::uint32_t picture_width_ = 0, picture_height_ = 0;
+
+    // Native MPEG-2 YUV420 -> RGBA8 compute pass (video_yuv.comp):
+    // three R8_UNORM plane images (Y, Cb, Cr) + one R8G8B8A8_UNORM output image.
+    VkBuffer video_staging_ = VK_NULL_HANDLE;
+    VkDeviceMemory video_staging_memory_ = VK_NULL_HANDLE;
+    void* video_mapped_ = nullptr;
+    VkDeviceSize video_staging_size_ = 0;
+    VkImage video_planes_[3] = {};
+    VkDeviceMemory video_plane_memory_[3] = {};
+    VkImageView video_plane_views_[3] = {};
+    VkImage video_out_ = VK_NULL_HANDLE;
+    VkDeviceMemory video_out_memory_ = VK_NULL_HANDLE;
+    VkImageView video_out_view_ = VK_NULL_HANDLE;
+    VkSampler video_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout video_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool video_descriptors_ = VK_NULL_HANDLE;
+    VkDescriptorSet video_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout video_layout_ = VK_NULL_HANDLE;
+    VkPipeline video_pipeline_ = VK_NULL_HANDLE;
+    std::uint32_t video_width_ = 0, video_height_ = 0;
+    bool video_failed_ = false;
+    bool EnsureVideoYuv(std::uint32_t width, std::uint32_t height);
+    void DestroyVideoYuvImages();
+    void DestroyVideoYuv();
 
     /* Acquires the next swapchain image and begins the command buffer:
        false (with *ok) when there is nothing to present into. */
@@ -1774,6 +1802,271 @@ bool VulkanDisplay::Present(const std::uint32_t* pixels, std::uint32_t width, st
     return Submit(index);
 }
 
+void VulkanDisplay::DestroyVideoYuvImages() {
+    if (!device_) return;
+    for (int i = 0; i < 3; ++i) {
+        if (video_plane_views_[i]) vkDestroyImageView(device_, video_plane_views_[i], nullptr);
+        if (video_planes_[i]) vkDestroyImage(device_, video_planes_[i], nullptr);
+        if (video_plane_memory_[i]) vkFreeMemory(device_, video_plane_memory_[i], nullptr);
+        video_plane_views_[i] = VK_NULL_HANDLE;
+        video_planes_[i] = VK_NULL_HANDLE;
+        video_plane_memory_[i] = VK_NULL_HANDLE;
+    }
+    if (video_out_view_) vkDestroyImageView(device_, video_out_view_, nullptr);
+    if (video_out_) vkDestroyImage(device_, video_out_, nullptr);
+    if (video_out_memory_) vkFreeMemory(device_, video_out_memory_, nullptr);
+    if (video_staging_) vkDestroyBuffer(device_, video_staging_, nullptr);
+    if (video_staging_memory_) vkFreeMemory(device_, video_staging_memory_, nullptr);
+    video_out_view_ = VK_NULL_HANDLE;
+    video_out_ = VK_NULL_HANDLE;
+    video_out_memory_ = VK_NULL_HANDLE;
+    video_staging_ = VK_NULL_HANDLE;
+    video_staging_memory_ = VK_NULL_HANDLE;
+    video_mapped_ = nullptr;
+    video_staging_size_ = 0;
+    video_width_ = video_height_ = 0;
+}
+
+void VulkanDisplay::DestroyVideoYuv() {
+    if (!device_) return;
+    DestroyVideoYuvImages();
+    if (video_pipeline_) vkDestroyPipeline(device_, video_pipeline_, nullptr);
+    if (video_layout_) vkDestroyPipelineLayout(device_, video_layout_, nullptr);
+    if (video_descriptors_) vkDestroyDescriptorPool(device_, video_descriptors_, nullptr);
+    if (video_set_layout_) vkDestroyDescriptorSetLayout(device_, video_set_layout_, nullptr);
+    if (video_sampler_) vkDestroySampler(device_, video_sampler_, nullptr);
+    video_pipeline_ = VK_NULL_HANDLE;
+    video_layout_ = VK_NULL_HANDLE;
+    video_descriptors_ = VK_NULL_HANDLE;
+    video_set_layout_ = VK_NULL_HANDLE;
+    video_sampler_ = VK_NULL_HANDLE;
+    video_set_ = VK_NULL_HANDLE;
+}
+
+bool VulkanDisplay::EnsureVideoYuv(std::uint32_t width, std::uint32_t height) {
+    if (video_failed_ || width < 2 || height < 2) return false;
+    if (video_width_ == width && video_height_ == height && video_out_ && video_pipeline_) return true;
+    video_failed_ = true;
+    if (!video_pipeline_) {
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (!Check(vkCreateSampler(device_, &sci, nullptr, &video_sampler_), "vkCreateSampler (video YUV)"))
+            return false;
+        VkDescriptorSetLayoutBinding bindings[4] = {};
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        bindings[3].binding = 3;
+        bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        bindings[3].descriptorCount = 1;
+        bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        lci.bindingCount = 4;
+        lci.pBindings = bindings;
+        if (!Check(vkCreateDescriptorSetLayout(device_, &lci, nullptr, &video_set_layout_), "video YUV set layout"))
+            return false;
+        const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+                                               {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 2;
+        dpi.pPoolSizes = sizes;
+        if (!Check(vkCreateDescriptorPool(device_, &dpi, nullptr, &video_descriptors_), "video YUV descriptor pool"))
+            return false;
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = video_descriptors_;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &video_set_layout_;
+        if (!Check(vkAllocateDescriptorSets(device_, &dai, &video_set_), "video YUV descriptor set")) return false;
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &video_set_layout_;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &range;
+        if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &video_layout_), "video YUV pipeline layout"))
+            return false;
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = sizeof spirv_video_yuv_comp;
+        smi.pCode = spirv_video_yuv_comp;
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (!Check(vkCreateShaderModule(device_, &smi, nullptr, &module), "video YUV shader")) return false;
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = module;
+        cpi.stage.pName = "main";
+        cpi.layout = video_layout_;
+        const VkResult made = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &video_pipeline_);
+        vkDestroyShaderModule(device_, module, nullptr);
+        if (!Check(made, "video YUV pipeline")) return false;
+    }
+    {
+        std::lock_guard<std::mutex> hold(g_queue_lock);
+        WaitIdle(device_);
+    }
+    DestroyVideoYuvImages();
+    const std::uint32_t cw = (width + 1u) / 2u, ch = (height + 1u) / 2u;
+    const VkDeviceSize y_bytes = VkDeviceSize(width) * height;
+    const VkDeviceSize c_bytes = VkDeviceSize(cw) * ch;
+    const VkDeviceSize total_bytes = y_bytes + c_bytes * 2;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = total_bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (!Check(vkCreateBuffer(device_, &bci, nullptr, &video_staging_), "vkCreateBuffer (video YUV)")) return false;
+    VkMemoryRequirements breq;
+    vkGetBufferMemoryRequirements(device_, video_staging_, &breq);
+    VkMemoryAllocateInfo bmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    bmai.allocationSize = breq.size;
+    bmai.memoryTypeIndex = FindMemory(breq.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!Check(vkAllocateMemory(device_, &bmai, nullptr, &video_staging_memory_), "vkAllocateMemory (video YUV)"))
+        return false;
+    vkBindBufferMemory(device_, video_staging_, video_staging_memory_, 0);
+    if (!Check(vkMapMemory(device_, video_staging_memory_, 0, total_bytes, 0, &video_mapped_),
+               "vkMapMemory (video YUV)"))
+        return false;
+    video_staging_size_ = total_bytes;
+
+    auto make_img = [&](VkImage* img, VkDeviceMemory* mem, VkImageView* view, VkFormat fmt,
+                        VkImageUsageFlags usage, std::uint32_t w, std::uint32_t h) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmt;
+        ici.extent = {w, h, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = usage;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!Check(vkCreateImage(device_, &ici, nullptr, img), "vkCreateImage (video YUV)")) return false;
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device_, *img, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (!Check(vkAllocateMemory(device_, &mai, nullptr, mem), "vkAllocateMemory (video YUV img)")) return false;
+        vkBindImageMemory(device_, *img, *mem, 0);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = *img;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return Check(vkCreateImageView(device_, &vci, nullptr, view), "vkCreateImageView (video YUV)");
+    };
+
+    const VkImageUsageFlags plane_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!make_img(&video_planes_[0], &video_plane_memory_[0], &video_plane_views_[0], VK_FORMAT_R8_UNORM, plane_usage,
+                  width, height) ||
+        !make_img(&video_planes_[1], &video_plane_memory_[1], &video_plane_views_[1], VK_FORMAT_R8_UNORM, plane_usage,
+                  cw, ch) ||
+        !make_img(&video_planes_[2], &video_plane_memory_[2], &video_plane_views_[2], VK_FORMAT_R8_UNORM, plane_usage,
+                  cw, ch) ||
+        !make_img(&video_out_, &video_out_memory_, &video_out_view_, VK_FORMAT_R8G8B8A8_UNORM,
+                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, width, height)) {
+        DestroyVideoYuvImages();
+        return false;
+    }
+
+    VkDescriptorImageInfo infos[4] = {};
+    for (int i = 0; i < 3; ++i)
+        infos[i] = {video_sampler_, video_plane_views_[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    infos[3] = {VK_NULL_HANDLE, video_out_view_, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[4] = {};
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = video_set_;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType =
+            i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
+    video_width_ = width;
+    video_height_ = height;
+    video_failed_ = false;
+    return true;
+}
+
+bool VulkanDisplay::PresentYuv420(const std::uint8_t* y, std::uint32_t y_stride,
+                                  const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                                  std::uint32_t width, std::uint32_t height, bool nearest_chroma) {
+    if (!y || !cb || !cr || width < 2 || height < 2) return !closed_;
+    std::lock_guard<std::mutex> hold(present_lock_);
+    std::uint32_t index = 0;
+    bool ok = true;
+    if (!BeginPresent(&index, &ok)) return ok;
+    if (!EnsureVideoYuv(width, height)) {
+        vkEndCommandBuffer(cmd_);
+        return false;
+    }
+    for (int i = 0; i < kInFlight; ++i)
+        if (i != slot_ && WaitForFence(device_, fences_[i], "an earlier present") != VK_SUCCESS) {
+            vkEndCommandBuffer(cmd_);
+            return Lost();
+        }
+    const std::uint32_t cw = (width + 1u) / 2u, ch = (height + 1u) / 2u;
+    const VkDeviceSize y_bytes = VkDeviceSize(width) * height;
+    const VkDeviceSize c_bytes = VkDeviceSize(cw) * ch;
+    auto* dst = static_cast<std::uint8_t*>(video_mapped_);
+    if (y_stride == width) {
+        std::memcpy(dst, y, y_bytes);
+    } else {
+        for (std::uint32_t r = 0; r < height; ++r)
+            std::memcpy(dst + std::size_t(r) * width, y + std::size_t(r) * y_stride, width);
+    }
+    auto* dst_cb = dst + y_bytes;
+    auto* dst_cr = dst_cb + c_bytes;
+    if (c_stride == cw) {
+        std::memcpy(dst_cb, cb, c_bytes);
+        std::memcpy(dst_cr, cr, c_bytes);
+    } else {
+        for (std::uint32_t r = 0; r < ch; ++r) {
+            std::memcpy(dst_cb + std::size_t(r) * cw, cb + std::size_t(r) * c_stride, cw);
+            std::memcpy(dst_cr + std::size_t(r) * cw, cr + std::size_t(r) * c_stride, cw);
+        }
+    }
+
+    const VkDeviceSize offsets[3] = {0, y_bytes, y_bytes + c_bytes};
+    const std::uint32_t pw[3] = {width, cw, cw};
+    const std::uint32_t ph[3] = {height, ch, ch};
+    for (int i = 0; i < 3; ++i) {
+        Barrier(cmd_, video_planes_[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = offsets[i];
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {pw[i], ph[i], 1};
+        vkCmdCopyBufferToImage(cmd_, video_staging_, video_planes_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        Barrier(cmd_, video_planes_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+    Barrier(cmd_, video_out_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, video_pipeline_);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, video_layout_, 0, 1, &video_set_, 0, nullptr);
+    const struct {
+        std::int32_t size[2];
+        std::uint32_t flags;
+        std::uint32_t pad;
+    } params{{std::int32_t(width), std::int32_t(height)}, nearest_chroma ? 1u : 0u, 0u};
+    vkCmdPushConstants(cmd_, video_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+    vkCmdDispatch(cmd_, (width + 7) / 8, (height + 7) / 8, 1);
+    Barrier(cmd_, video_out_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    FinishPresent(index, video_out_, width, height);
+    return Submit(index);
+}
+
 bool VulkanDisplay::PresentImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) {
     if (!width || !height || !image) return !closed_;
     std::lock_guard<std::mutex> hold(present_lock_);
@@ -2359,6 +2652,8 @@ bool VulkanDisplay::ResetDevice() {
     if (copy_pool_) vkDestroyCommandPool(device_, copy_pool_, nullptr);
     copy_pool_ = VK_NULL_HANDLE;
     DestroyPicture();
+    DestroyVideoYuv();
+    video_failed_ = false;
     DestroyPostImages();
     DestroySmaa();
     DestroyHdr();
@@ -2446,6 +2741,7 @@ VulkanDisplay::~VulkanDisplay() {
     DestroyPaced();
     if (copy_pool_) vkDestroyCommandPool(device_, copy_pool_, nullptr);
     DestroyPicture();
+    DestroyVideoYuv();
     DestroyPostImages();
     DestroySmaa();
     DestroyHdr();

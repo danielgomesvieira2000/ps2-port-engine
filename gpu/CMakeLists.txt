@@ -66,7 +66,7 @@ file(GLOB PS2GPU_GENERATED_GLSL ${CMAKE_CURRENT_LIST_DIR}/shaders/generated/*.gl
 file(MAKE_DIRECTORY ${PS2GPU_SHADER_DIR})
 set(PS2GPU_SHADER_HEADERS)
 foreach(shader gs.vert gs_mesh.vert gs_mesh_chars.vert gs_mesh_rw.vert gs_mesh_generic.vert gs.frag date.vert date.frag swizzle.comp decode.comp local_copy.comp mipgen.comp upscale.comp msaa_expand.vert msaa_expand.frag depth_load.frag patch.comp shuffle.comp fxaa.comp downsample.comp
-               smaa_edges.comp smaa_weights.comp smaa_blend.comp)
+               smaa_edges.comp smaa_weights.comp smaa_blend.comp video_yuv.comp)
     string(REPLACE "." "_" name ${shader})
     set(out ${PS2GPU_SHADER_DIR}/${name}.h)
     add_custom_command(OUTPUT ${out}
@@ -286,6 +286,7 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_smaa_edges smaa_edges.comp cs_5_0)
     ps2gpu_hlsl(d3d_smaa_weights smaa_weights.comp cs_5_0)
     ps2gpu_hlsl(d3d_smaa_blend smaa_blend.comp cs_5_0)
+    ps2gpu_hlsl(d3d_video_yuv video_yuv.comp cs_5_0)
     foreach(pass RANGE 0 15)
         ps2gpu_hlsl(d3d_effects_${pass} effects.comp cs_5_0 -DPASS=${pass})
     endforeach()

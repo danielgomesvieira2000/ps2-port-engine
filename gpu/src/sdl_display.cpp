@@ -31,6 +31,7 @@ class SdlDisplay final : public SdlWindowDisplay {
 public:
     ~SdlDisplay() override {
         if (overlay_texture_) SDL_DestroyTexture(overlay_texture_);
+        if (video_texture_) SDL_DestroyTexture(video_texture_);
         if (picture_) SDL_DestroyTexture(picture_);
         if (renderer_) SDL_DestroyRenderer(renderer_);
     }
@@ -81,6 +82,46 @@ public:
         SDL_RenderClear(renderer_);
         const SDL_FRect place{float(x0), float(y0), float(dw), float(dh)};
         SDL_RenderTexture(renderer_, picture_, nullptr, &place);
+        DrawOverlay();
+        SDL_RenderPresent(renderer_);
+        CountPresent();
+        return !closed_;
+    }
+    bool PresentYuv420(const std::uint8_t* y, std::uint32_t y_stride,
+                       const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                       std::uint32_t width, std::uint32_t height, bool nearest_chroma = false) override {
+        if (closed_) return false;
+        if (!y || !cb || !cr || width < 2 || height < 2 || Minimized()) return true;
+        if (vsync_ != vsync_set_) {
+            SDL_SetRenderVSync(renderer_, vsync_ ? 1 : SDL_RENDERER_VSYNC_DISABLED);
+            vsync_set_ = vsync_;
+        }
+        if (!video_texture_ || video_width_ != width || video_height_ != height) {
+            if (video_texture_) SDL_DestroyTexture(video_texture_);
+            video_texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING,
+                                               int(width), int(height));
+            if (!video_texture_) return false;
+            SDL_SetTextureBlendMode(video_texture_, SDL_BLENDMODE_NONE);
+            video_width_ = width;
+            video_height_ = height;
+        }
+        SDL_SetTextureScaleMode(video_texture_, nearest_chroma ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+        if (!SDL_UpdateYUVTexture(video_texture_, nullptr, y, int(y_stride), cb, int(c_stride), cr, int(c_stride)))
+            return false;
+        int w = 0, h = 0;
+        SDL_GetCurrentRenderOutputSize(renderer_, &w, &h);
+        int dw = w, dh = h;
+        const float aspect = aspect_.load();
+        if (aspect > 0.0f) {
+            if (float(w) > float(h) * aspect) dw = int(float(h) * aspect + 0.5f);
+            else dh = int(float(w) / aspect + 0.5f);
+        }
+        const int x0 = (w - dw) / 2, y0 = (h - dh) / 2;
+        SetShownRect(x0, y0, std::max(dw, 1), std::max(dh, 1));
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+        SDL_RenderClear(renderer_);
+        const SDL_FRect place{float(x0), float(y0), float(dw), float(dh)};
+        SDL_RenderTexture(renderer_, video_texture_, nullptr, &place);
         DrawOverlay();
         SDL_RenderPresent(renderer_);
         CountPresent();
@@ -140,6 +181,8 @@ private:
     SDL_Renderer* renderer_ = nullptr;
     SDL_Texture* picture_ = nullptr;
     std::uint32_t picture_width_ = 0, picture_height_ = 0;
+    SDL_Texture* video_texture_ = nullptr;
+    std::uint32_t video_width_ = 0, video_height_ = 0;
     SDL_Texture* overlay_texture_ = nullptr;
     std::uint32_t overlay_texture_width_ = 0, overlay_texture_height_ = 0;
     std::uint64_t overlay_uploaded_ = 0;

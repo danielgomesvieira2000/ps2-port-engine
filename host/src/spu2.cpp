@@ -592,6 +592,7 @@ void Spu2::SetInput(u32 core, const u8* data, u32 size) {
     c.input = size >= 0x400 ? data : nullptr;
     c.input_size = size;
     c.input_sample = 0;
+    c.input_played_samples = 0;
     c.input_hash[0] = c.input_hash[1] = 0;
 }
 
@@ -777,6 +778,7 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                 }
                 const u32 frames = InputFrames(c.input_size);
                 c.input_sample = (at + 1) % frames;
+                ++c.input_played_samples;
                 if (frames >= 2 && c.input_sample % (frames / 2) == 0) {
                     InputHalfBegun(c);
                     if (input_half) {

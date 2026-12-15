@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "ps2host/gs.h"
+#include "ps2host/native_video.h"
 #include "ps2host/timeline.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
@@ -1426,6 +1427,7 @@ void PresentFrame() {
         std::vector<u32> pixels;
         u32 w = 0, h = 0;
         bool got = LoadingScreen(&pixels);          // a port's loading screen in the game's place
+        if (!got && PresentNativeVideoFrame(*g_display)) return;
         if (got) w = 640, h = 448;
         else got = (g_picture_source && g_picture_source(&pixels, &w, &h)) || gs::TheGs().Picture(&pixels, &w, &h);
         // (A lost device is no closed window: made again at the frame's start, gpu_bridge's RecoverLostGpu.)

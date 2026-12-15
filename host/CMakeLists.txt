@@ -23,6 +23,10 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/kernel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/devices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/ipu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/mpeg2_decoder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/pss_demux.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/native_video.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/sce_mpeg.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vif1_worker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/fiber.cpp

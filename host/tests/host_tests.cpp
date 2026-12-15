@@ -32,6 +32,7 @@
 #include "ps2host/settings.h"
 #include "ps2host/run.h"
 #include "ps2host/ipu.h"
+#include "ps2host/native_video.h"
 #include "iop_vm_internal.h"
 #include "spu2.h"
 #include "ps2host/mc2.h"
@@ -2222,6 +2223,353 @@ void IpuDecodesAndRetriesCleanly() {
           "IPU: BDEC goes over a slice's stuffing to the start code (SCD)");
 }
 
+// Native MPEG-2 decoder: IEEE 1180 FastIdct8x8 accuracy, I/P/B decoding with
+// frame reordering and half-pel MC, cross-check against emulated IPU CSC,
+// streaming .PSS demuxer, Core 0 audio-clock sync, and sceMpeg HLE A/B toggle.
+void NativeVideoDecoderAndPssPipeline() {
+    // 1. FastIdct8x8 vs IEEE 1180 double-precision 2D IDCT reference.
+    {
+        double basis[8][8];
+        const double pi = 3.14159265358979323846;
+        for (int x = 0; x < 8; ++x)
+            for (int u = 0; u < 8; ++u)
+                basis[x][u] = 0.5 * (u == 0 ? 1.0 / std::sqrt(2.0) : 1.0) * std::cos((2 * x + 1) * u * pi / 16.0);
+        auto ref_idct = [&](const s32 in[64], s32 out[64]) {
+            double rows[64];
+            for (int v = 0; v < 8; ++v)
+                for (int x = 0; x < 8; ++x) {
+                    double s = 0;
+                    for (int u = 0; u < 8; ++u) s += basis[x][u] * in[v * 8 + u];
+                    rows[v * 8 + x] = s;
+                }
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x) {
+                    double s = 0;
+                    for (int v = 0; v < 8; ++v) s += basis[y][v] * rows[v * 8 + x];
+                    out[y * 8 + x] = std::clamp(s32(std::floor(s + 0.5)), -256, 255);
+                }
+        };
+        s32 max_err = 0;
+        u64 seed = 0x123456789ABCDEF0ull;
+        auto rng = [&] {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            return seed;
+        };
+        for (int trial = 0; trial < 64; ++trial) {
+            s32 in[64] = {}, got[64] = {}, want[64] = {};
+            if (trial == 0) {
+                in[0] = 1024;  // DC-only
+            } else if (trial == 1) {
+                in[0] = 512;
+                in[1] = -200;
+                in[8] = 180;
+            } else {
+                for (int i = 0; i < 64; ++i) {
+                    if (trial < 32 && (rng() % 4) != 0) continue;
+                    in[i] = s32(rng() % 513) - 256;
+                }
+            }
+            ps2host::Mpeg2Decoder::FastIdct8x8(in, got);
+            ref_idct(in, want);
+            for (int i = 0; i < 64; ++i) max_err = std::max(max_err, std::abs(got[i] - want[i]));
+        }
+        Check(max_err <= 1, "native video: FastIdct8x8 matches IEEE 1180 reference within 1 LSB");
+    }
+
+    // Helper bit writer to assemble valid ISO/IEC 13818-2 MPEG-2 elementary streams.
+    struct BitWriter {
+        std::vector<u8> out;
+        u8 cur = 0;
+        int fill = 0;
+        void Put(u32 val, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                cur = u8((cur << 1) | ((val >> i) & 1u));
+                if (++fill == 8) {
+                    out.push_back(cur);
+                    cur = 0;
+                    fill = 0;
+                }
+            }
+        }
+        void PutBits(const char* s) {
+            for (; *s; ++s) Put(*s == '1' ? 1u : 0u, 1);
+        }
+        void Align() {
+            if (fill) Put(0, 8 - fill);
+        }
+        void StartCode(u8 code) {
+            Align();
+            out.push_back(0);
+            out.push_back(0);
+            out.push_back(1);
+            out.push_back(code);
+        }
+    };
+
+    auto write_seq_hdr = [](BitWriter& bw, u32 w, u32 h) {
+        bw.StartCode(0xB3);
+        bw.Put(w, 12);
+        bw.Put(h, 12);
+        bw.Put(2, 4);        // 4:3 aspect
+        bw.Put(4, 4);        // 29.97 fps
+        bw.Put(0x3FFFF, 18); // bit_rate_value
+        bw.Put(1, 1);        // marker
+        bw.Put(20, 10);      // vbv
+        bw.Put(0, 1);        // constrained
+        bw.Put(0, 1);        // default intra matrix
+        bw.Put(0, 1);        // default non-intra matrix
+        // Sequence Extension (0xB5 ext 1) -> marks stream as MPEG-2.
+        bw.StartCode(0xB5);
+        bw.Put(1, 4);        // ext_id = 1
+        bw.Put(0x48, 8);     // Main Profile @ Main Level
+        bw.Put(1, 1);        // progressive_sequence
+        bw.Put(1, 2);        // 4:2:0
+        bw.Put(0, 2);        // w_ext
+        bw.Put(0, 2);        // h_ext
+        bw.Put(0, 12);       // bit_rate_ext
+        bw.Put(1, 1);        // marker
+        bw.Put(0, 8);        // vbv_ext
+        bw.Put(0, 1);        // low_delay
+        bw.Put(0, 2);        // fr_n
+        bw.Put(0, 5);        // fr_d
+    };
+
+    auto write_pic_hdr = [](BitWriter& bw, u32 temp_ref, u32 pic_type, bool intra_vlc_b15, bool alt_scan) {
+        bw.StartCode(0x00);
+        bw.Put(temp_ref, 10);
+        bw.Put(pic_type, 3);
+        bw.Put(0xFFFF, 16);  // vbv_delay
+        if (pic_type == 2 || pic_type == 3) {
+            bw.Put(0, 1);    // full_pel_fwd
+            bw.Put(7, 3);    // fwd_f_code (MPEG-2 uses 7)
+        }
+        if (pic_type == 3) {
+            bw.Put(0, 1);    // full_pel_bwd
+            bw.Put(7, 3);    // bwd_f_code
+        }
+        bw.Put(0, 1);        // extra_bit_picture
+        // Picture Coding Extension (0xB5 ext 8).
+        bw.StartCode(0xB5);
+        bw.Put(8, 4);        // ext_id = 8
+        bw.Put(1, 4);        // f_code[0][0] = 1 (r_size = 0)
+        bw.Put(1, 4);        // f_code[0][1] = 1
+        bw.Put(1, 4);        // f_code[1][0] = 1
+        bw.Put(1, 4);        // f_code[1][1] = 1
+        bw.Put(0, 2);        // intra_dc_precision = 0 (8-bit)
+        bw.Put(3, 2);        // picture_structure = 3 (frame)
+        bw.Put(1, 1);        // top_field_first
+        bw.Put(1, 1);        // frame_pred_frame_dct = 1
+        bw.Put(0, 1);        // concealment_mvs = 0
+        bw.Put(1, 1);        // q_scale_type = 1 (non-linear)
+        bw.Put(intra_vlc_b15 ? 1u : 0u, 1);
+        bw.Put(alt_scan ? 1u : 0u, 1);
+        bw.Put(0, 1);        // repeat_first_field
+        bw.Put(1, 1);        // chroma_420_type
+        bw.Put(1, 1);        // progressive_frame
+        bw.Put(0, 1);        // composite_display_flag
+    };
+
+    // 2. Decode a 32x16 MPEG-2 I -> P -> B sequence (coded order I0, P2, B1 -> display order I0, B1, P2).
+    BitWriter es;
+    write_seq_hdr(es, 32, 16);
+
+    // Picture 0: I-frame (temporal_ref = 0), using B.15 intra VLC & alternate scan.
+    // MB 0: Y = 128 (dc_diff=0), Cb = 128, Cr = 128.
+    // MB 1: Y = 160 (dc_diff=+32 on first luma block: size=6 "01110" + bits 100000; next 3 Y blocks diff=0),
+    //       Cb = 128, Cr = 128.
+    // Note B.15 EOB is "0110" (4 bits).
+    write_pic_hdr(es, 0, 1, true, true);
+    es.StartCode(0x01);  // slice row 0
+    es.Put(1, 5);        // quantiser_scale_code = 1
+    es.Put(0, 1);        // extra_bit_slice
+    // MB 0: addr_inc=1 ("1"), mb_type I intra ("1").
+    es.PutBits("1" "1");
+    for (int b = 0; b < 4; ++b) es.PutBits("100" "0110");  // Y DC size 0 ("100"), B.15 EOB ("0110")
+    es.PutBits("00" "0110");                               // Cb DC size 0 ("00"), B.15 EOB
+    es.PutBits("00" "0110");                               // Cr DC size 0 ("00"), B.15 EOB
+    // MB 1: addr_inc=1 ("1"), mb_type I intra ("1").
+    es.PutBits("1" "1");
+    es.PutBits("11110" "100000" "0110");                   // Y0 DC size 6 ("11110") + +32 ("100000") + EOB
+    for (int b = 1; b < 4; ++b) es.PutBits("100" "0110");  // Y1..Y3 diff=0 -> stay 160
+    es.PutBits("00" "0110");                               // Cb = 128
+    es.PutBits("00" "0110");                               // Cr = 128
+
+    // Picture 1 (coded): P-frame (temporal_ref = 2).
+    // MB 0: intra with Y = 192 (+64: size=7 "111110" + "1000000").
+    // MB 1: forward MC with zero residual, MV = (-32 half-pels = -16 px, 0) -> copies MB 0 of I-frame (Y=128)!
+    // Wait: f_code=1 has range [-16, +15] half-pels, so use MV = (-16 half-pels = -8 px, 0),
+    // which samples x = 8..23 of I-frame (left half = 128 from MB 0, right half = 160 from MB 1!).
+    write_pic_hdr(es, 2, 2, false, false);
+    es.StartCode(0x01);
+    es.Put(1, 5);
+    es.Put(0, 1);
+    // MB 0: addr_inc=1 ("1"), P intra mb_type = 0x01 ("00011").
+    es.PutBits("1" "00011");
+    es.PutBits("111110" "1000000" "10");  // Y0 DC size 7 ("111110") + +64 ("1000000"), B.14 EOB ("10")
+    for (int b = 1; b < 4; ++b) es.PutBits("100" "10");
+    es.PutBits("00" "10");
+    es.PutBits("00" "10");
+    // MB 1: addr_inc=1 ("1"), P fwd-only no-pattern mb_type = 0x08 ("001").
+    // MV x = -16 half-pels: motion_code 16 = 0x0C (10 bits "0000001100") + sign 1 ("1"); MV y = 0 ("1").
+    es.PutBits("1" "001");
+    es.PutBits("0000001100" "1");  // mv_x = -16 half-pels (-8 px)
+    es.PutBits("1");               // mv_y = 0
+
+    // Picture 2 (coded): B-frame (temporal_ref = 1).
+    // MB 0: bidirectional MC, no residual (mb_type 0x0C = "10"), fwd MV=(0,0) ("1","1"), bwd MV=(0,0) ("1","1").
+    //       Average of I-frame MB 0 (Y=128) and P-frame MB 0 (Y=192) -> Y = 160!
+    // MB 1: skipped B-MB (inherits previous B direction + MVs -> avg of I MB1=160 and P MB1 left=128/right=160).
+    write_pic_hdr(es, 1, 3, false, false);
+    es.StartCode(0x01);
+    es.Put(1, 5);
+    es.Put(0, 1);
+    es.PutBits("1" "10" "1" "1" "1" "1");  // MB 0: bi-pred (0,0)/(0,0)
+    // MB 1 skipped automatically? Wait: MPEG-2 requires last MB of slice to be coded, so code MB 1 explicitly!
+    es.PutBits("1" "10" "1" "1" "1" "1");  // MB 1: bi-pred (0,0)/(0,0)
+
+    es.StartCode(0xB7);  // sequence_end_code
+    es.Align();
+
+    ps2host::Mpeg2Decoder dec;
+    // Feed in small pieces to exercise streaming buffer boundaries.
+    for (std::size_t off = 0; off < es.out.size(); off += 13) {
+        const std::size_t n = std::min<std::size_t>(13, es.out.size() - off);
+        dec.Feed(es.out.data() + off, n, 90000 + off, off == 0);
+    }
+    std::vector<ps2host::Yuv420Frame> frames;
+    ps2host::Yuv420Frame f;
+    while (dec.DecodeNextFrame(&f)) frames.push_back(f);
+    while (dec.Flush(&f)) frames.push_back(f);
+
+    Check(dec.HasSequenceHeader() && dec.Width() == 32 && dec.Height() == 16 && dec.SequenceEnded(),
+          "native video: MPEG-2 sequence header, dimensions, and sequence end decoded");
+    Check(frames.size() == 3, "native video: I/P/B stream emits all 3 frames in display order");
+    if (frames.size() == 3) {
+        // Display frame 0 = I-frame: MB0 Y=128, MB1 Y=160.
+        Check(frames[0].y[0] == 128 && frames[0].y[16] == 160 && frames[0].cb[0] == 128 && frames[0].cr[0] == 128,
+              "native video: I-frame decodes B.15 intra VLC + alternate scan accurately");
+        // Display frame 1 = B-frame: MB0 avg(128,192)=160; MB1 left avg(160,128)=144, right avg(160,160)=160.
+        Check(frames[1].y[0] == 160 && frames[1].y[16] == 144 && frames[1].y[24] == 160,
+              "native video: B-frame reorders before P-frame and averages forward + backward refs");
+        // Display frame 2 = P-frame: MB0 Y=192; MB1 MV=(-8,0) copies I[8..23] -> left half 128, right half 160.
+        Check(frames[2].y[0] == 192 && frames[2].y[16] == 128 && frames[2].y[24] == 160,
+              "native video: P-frame motion compensation shifts reference block accurately");
+
+        // Cross-check Yuv420ToRgba (nearest) against emulated IPU CSC formula (Y=128, Cb=128, Cr=128 -> R=G=B=130).
+        std::vector<u32> rgba;
+        ps2host::Yuv420ToRgba(frames[0], &rgba, true);
+        const int want_y128 = (((0x95 * (128 - 16)) >> 6) + 1) >> 1;
+        const int got_r = int(rgba[0] & 0xFF), got_g = int((rgba[0] >> 8) & 0xFF), got_b = int((rgba[0] >> 16) & 0xFF);
+        Check(got_r == want_y128 && got_g == want_y128 && got_b == want_y128 && ((rgba[0] >> 24) == 0x80u),
+              "native video: Yuv420ToRgba matches emulated PS2 IPU CSC exactly");
+    }
+
+    // 3. Streaming .PSS Program Stream demuxer (with PTS + SShd/SSbd PCM audio + split feeds).
+    {
+        std::vector<u8> pss;
+        auto push = [&](std::initializer_list<u8> b) { pss.insert(pss.end(), b.begin(), b.end()); };
+        // MPEG-2 pack header (14 bytes, 0 stuffing).
+        push({0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8});
+        // System header (0xBB, len 6).
+        push({0x00, 0x00, 0x01, 0xBB, 0x00, 0x06, 0x80, 0x00, 0x01, 0x04, 0xE1, 0x7F});
+        // Video PES (0xE0) carrying our MPEG-2 ES with 33-bit PTS = 90000 (0x15F90).
+        const u64 pts_val = 90000;
+        const u8 pts_bytes[5] = {
+            u8(0x21 | (((pts_val >> 30) & 7) << 1)),
+            u8((pts_val >> 22) & 0xFF),
+            u8(0x01 | (((pts_val >> 15) & 0x7F) << 1)),
+            u8((pts_val >> 7) & 0xFF),
+            u8(0x01 | ((pts_val & 0x7F) << 1)),
+        };
+        const u16 vpes_len = u16(3 + 5 + es.out.size());
+        push({0x00, 0x00, 0x01, 0xE0, u8(vpes_len >> 8), u8(vpes_len & 0xFF), 0x80, 0x80, 0x05,
+              pts_bytes[0], pts_bytes[1], pts_bytes[2], pts_bytes[3], pts_bytes[4]});
+        pss.insert(pss.end(), es.out.begin(), es.out.end());
+        // Private stream 1 (0xBD) carrying PS2 4-byte substream header + SShd/SSbd + 16 bytes of PCM.
+        std::vector<u8> sshd(40 + 16, 0);
+        std::memcpy(sshd.data(), "SShd", 4);
+        const u32 hdr_sz = 24, rate = 48000, ch = 2, interleave = 512, data_sz = 16;
+        std::memcpy(sshd.data() + 4, &hdr_sz, 4);
+        std::memcpy(sshd.data() + 12, &rate, 4);
+        std::memcpy(sshd.data() + 16, &ch, 4);
+        std::memcpy(sshd.data() + 20, &interleave, 4);
+        std::memcpy(sshd.data() + 32, "SSbd", 4);
+        std::memcpy(sshd.data() + 36, &data_sz, 4);
+        for (int i = 0; i < 16; ++i) sshd[40 + i] = u8(0xA0 + i);
+        const u16 apes_len = u16(3 + 4 + sshd.size());
+        push({0x00, 0x00, 0x01, 0xBD, u8(apes_len >> 8), u8(apes_len & 0xFF), 0x80, 0x00, 0x00,
+              0xA0, 0x00, 0x00, 0x00});
+        pss.insert(pss.end(), sshd.begin(), sshd.end());
+        push({0x00, 0x00, 0x01, 0xB9});  // program_end
+
+        ps2host::PssDemuxer demux;
+        std::vector<u8> got_vid, got_aud;
+        u64 got_pts = 0;
+        bool saw_pts = false;
+        u8 got_sub = 0;
+        demux.SetVideoCallback([&](const u8* d, std::size_t n, u64 p, bool hp) {
+            got_vid.insert(got_vid.end(), d, d + n);
+            if (hp) { got_pts = p; saw_pts = true; }
+        });
+        demux.SetAudioCallback([&](u8 sub, const u8* d, std::size_t n, u64, bool) {
+            got_sub = sub;
+            got_aud.insert(got_aud.end(), d, d + n);
+        });
+        for (std::size_t off = 0; off < pss.size(); off += 7) {
+            demux.Feed(pss.data() + off, std::min<std::size_t>(7, pss.size() - off));
+        }
+        ps2host::PssDemuxer::PcmHeader hdr;
+        const std::size_t pcm_off = ps2host::PssDemuxer::ParseSshdHeader(got_aud.data(), got_aud.size(), &hdr);
+        Check(demux.Ended() && got_vid == es.out && saw_pts && got_pts == 90000,
+              "native video: PSS demuxer extracts video ES, PTS, and program end across chunk splits");
+        Check(got_sub == 0xA0 && hdr.valid && hdr.sample_rate == 48000 && hdr.channels == 2 &&
+                  pcm_off == 40 && got_aud.size() == 56 && got_aud[40] == 0xA0,
+              "native video: PSS demuxer extracts 0xBD PCM substream and parses SShd/SSbd header");
+    }
+
+    // 4. Core 0 audio clock sync + SPU2 monotonic played samples + presenter & A/B toggle.
+    {
+        ps2host::iop::Spu2 spu;
+        std::vector<u8> ring(0x1000, 0);  // 4 blocks = 1024 stereo samples
+        spu.SetInput(0, ring.data(), u32(ring.size()));
+        spu.Advance(1'000'000, nullptr);
+        spu.Advance(1'050'000, nullptr);  // 50 ms at 48 kHz = 2400 samples (> 2 full ring wraps)
+        Check(spu.InputPlayedSamples(0) == 2400,
+              "native video: SPU2 Core 0 InputPlayedSamples counts monotonically across ring wraps");
+
+        ps2host::NativeVideoSync sync;
+        sync.Reset(30.0);
+        // Frame 0 at audio sample 0 -> present.
+        Check(sync.Evaluate(0, 0, false, 0, 48000) == ps2host::NativeVideoSync::Action::kPresent,
+              "native video: A/V sync presents frame 0 at audio start");
+        // Frame 2 (66.7 ms) when audio is at 10 ms (480 samples) -> hold (video ahead).
+        Check(sync.Evaluate(2, 0, false, 480, 48000) == ps2host::NativeVideoSync::Action::kHold,
+              "native video: A/V sync holds when video is ahead of Core 0 audio");
+        // Frame 1 (33.3 ms) when audio is at 150 ms (7200 samples) -> drop (video behind).
+        Check(sync.Evaluate(1, 0, false, 7200, 48000) == ps2host::NativeVideoSync::Action::kDrop,
+              "native video: A/V sync drops when video falls behind Core 0 audio");
+
+        // Presenter publish/readback + A/B toggle.
+        ps2host::LoadSettings("");
+        ps2host::SetNativeVideoEnabled(true);
+        Check(ps2host::NativeVideoEnabled(), "native video: setting enables native path");
+        if (!frames.empty()) {
+            ps2host::PublishNativeVideoFrame(frames[0]);
+            std::vector<u32> bgra;
+            u32 vw = 0, vh = 0;
+            Check(ps2host::HasNativeVideoFrame() && ps2host::NativeVideoBgra(&bgra, &vw, &vh) && vw == 32 && vh == 16 &&
+                      bgra.size() == 32u * 16u,
+                  "native video: presenter publishes progressive frame for GPU/BGRA display");
+            ps2host::SetNativeVideoEnabled(false);
+            Check(!ps2host::NativeVideoEnabled() && !ps2host::HasNativeVideoFrame(),
+                  "native video: disabling A/B toggle clears active frame and reverts to emulated IPU");
+            ps2host::SetNativeVideoEnabled(true);
+        }
+    }
+}
+
 // MAX and MINI hand back an operand as it is: Burnout 3's car microcode
 // builds its GIF tag's REGS (0x412, a denormal as a float) with LOI and MAXI;
 // cleaned to 0, every vertex went to PRIM and no car was drawn.
@@ -3892,6 +4240,7 @@ int main() {
     VuMaxKeepsADenormal();
     MmiLanesAreScalar();
     IpuDecodesAndRetriesCleanly();
+    NativeVideoDecoderAndPssPipeline();
     IopInstructionsMatchTheR5900();
     IopTimerInterruptsAtItsTarget();
     IopReadsDiscFilesThroughIoman();

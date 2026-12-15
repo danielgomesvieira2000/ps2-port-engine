@@ -45,6 +45,10 @@ void SdGetEffectAttr(u32 core, u32 out[6]);                  // {core, mode, dep
 u32  SdVoiceTrans(u32 ch, u32 mode, u32 iop_address, u32 spu_address, u32 size);   // returns size; NO completion event to host handlers
 u32  SdBlockTrans(u32 ch, u32 mode, u32 iop_address, u32 size);
 u32  SdBlockTransStatus(u32 ch);
+/* Monotonic 48 kHz stereo sample count played by core `ch`'s block transfer
+   (used by native video A/V sync against sdr Core 0 movie PCM). */
+bool SdBlockTransActive(u32 ch);
+u64  SdBlockTransPlayedSamples(u32 ch);
 void SdSetBlockHalfHandler(u32 core, std::function<void(u32 core)> fn);   // fires inside Spu2::Advance at the half sample;
                                                                           // takes precedence over a guest transfer callback
 // The native ticker: runs fn(now_us) every period_ns of IOP time while set; the SPU2 is advanced to each tick's time first.

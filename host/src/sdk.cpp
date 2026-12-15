@@ -21,6 +21,7 @@
 
 #include "ps2host/host.h"
 #include "ps2host/memory.h"
+#include "ps2host/native_video.h"
 #include "ps2host/run.h"
 
 namespace ps2host {
@@ -139,6 +140,7 @@ void ApplySdkOverrides(const FunctionEntry* table, std::size_t count) {
             }
         }
     }
+    InstallSceMpegOverrides(table, count);
 }
 
 }  // namespace ps2host

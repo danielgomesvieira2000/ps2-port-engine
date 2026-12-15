@@ -108,6 +108,8 @@ public:
     /* The half of its buffer a core's sound-data input is playing (0 or 1). */
     u32 InputHalf(u32 core) const;
     bool InputActive(u32 core) const { return cores_[core & 1].input != nullptr; }
+    /* Monotonic 48 kHz stereo samples played since SetInput() on `core`. */
+    u64 InputPlayedSamples(u32 core) const { return cores_[core & 1].input_played_samples; }
 
     /* Where the mixed output goes: interleaved 16-bit stereo at 48 kHz. */
     using Output = std::function<void(const s16* frames, u32 count)>;
@@ -173,6 +175,7 @@ private:
         u32 mmix = 0xFFF;
         const u8* input = nullptr;      // the sound-data input, while a block transfer runs
         u32 input_size = 0, input_sample = 0;
+        u64 input_played_samples = 0;   // monotonic 48 kHz samples consumed since SetInput
         // PS2HOST_SPU_LOG: halves begun, and those begun as they were the
         // last time round (not refilled: the decoder behind its reader).
         u32 input_halves = 0, input_stale = 0;

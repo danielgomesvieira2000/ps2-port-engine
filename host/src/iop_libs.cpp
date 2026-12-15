@@ -1514,6 +1514,16 @@ u32 SdBlockTransStatus(u32 ch) {
     return (half << 24) | address;
 }
 
+bool SdBlockTransActive(u32 ch) {
+    const u32 channel = ch & 1;
+    return S().spu.InputActive(channel) || S().block[channel].active;
+}
+
+u64 SdBlockTransPlayedSamples(u32 ch) {
+    const u32 channel = ch & 1;
+    return S().spu.InputPlayedSamples(channel);
+}
+
 namespace {
 
 Outcome SdQuit(Vm&, Context& c) { return Ret(c, KE_OK); }

@@ -72,6 +72,7 @@
 #include "ps2host/gs_blend.h"
 #include "ps2host/profile.h"
 #include "ps2host/native_chars.h"
+#include "ps2host/native_video.h"
 #include "ps2host/rw_native.h"
 #include "ps2host/generic_native.h"
 #include "ps2host/run.h"
@@ -3486,6 +3487,7 @@ void RescaleRule(Bridge& b, u32 fbp_begin, u32 fbp_end, u32 max_fbw) {
 }
 
 bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
+    if (NativeVideoBgra(pixels, width, height)) return true;
     u32 fbp = 0, fbw = 0, psm = 0;
     if (g_bridge && gs::TheGs().Displayed(&fbp, &fbw, &psm)) {
         auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
@@ -3503,6 +3505,7 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
         display.Present(cover.data(), 640, 448);
         return;
     }
+    if (PresentNativeVideoFrame(display, due_ns)) return;
     u32 fbp = 0, fbw = 0, psm = 0;
     if (g_bridge && gs::TheGs().Displayed(&fbp, &fbw, &psm)) {
         auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
@@ -4044,6 +4047,7 @@ void GpuShadowFrame(gs::u64, const std::string&) {}
 void GpuReplayMesh(gs::u64, const gs::u32*, gs::u32) {}
 std::string GpuShadowSummary() { return ""; }
 bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
+    if (NativeVideoBgra(pixels, width, height)) return true;
     return gs::TheGs().Picture(pixels, width, height);
 }
 

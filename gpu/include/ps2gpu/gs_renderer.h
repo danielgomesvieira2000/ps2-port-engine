@@ -530,6 +530,13 @@ std::uint64_t GpuBusyNanoseconds();
 /* PS2HOST_GPU_PROFILE: the GPU's time since the last call, by what it did. */
 std::string GpuProfileReport();
 
+/* Converts a planar YCbCr 4:2:0 video frame to RGBA8 (rows top-down) on `gpu`
+   using the video_yuv.comp compute shader (Vulkan). Exposed for ps2gpu_tests. */
+bool ConvertYuv420OnGpu(Gpu& gpu, const std::uint8_t* y, std::uint32_t y_stride,
+                        const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                        std::uint32_t width, std::uint32_t height, bool nearest_chroma,
+                        std::vector<std::uint32_t>* out_rgba);
+
 }  // namespace ps2gpu
 
 #endif  /* PS2GPU_GS_RENDERER_H */

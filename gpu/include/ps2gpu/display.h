@@ -27,6 +27,19 @@ public:
        scaled to the window. False when the window is gone. */
     virtual bool Present(const std::uint32_t* pixels, std::uint32_t width, std::uint32_t height) = 0;
 
+    /* Shows a decoded planar YCbCr 4:2:0 video frame directly on the GPU:
+       Y is width x height (row stride y_stride), Cb and Cr are (width/2) x
+       (height/2) (row stride c_stride). Converts YCbCr -> RGB on the GPU
+       (Vulkan compute shader, D3D11 pixel/compute shader, or SDL3 IYUV
+       texture) without touching GS VRAM. False if unsupported (caller may
+       fall back to CPU conversion + Present) or when the window is gone. */
+    virtual bool PresentYuv420(const std::uint8_t* y, std::uint32_t y_stride,
+                               const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                               std::uint32_t width, std::uint32_t height, bool nearest_chroma = false) {
+        (void)y, (void)y_stride, (void)cb, (void)cr, (void)c_stride, (void)width, (void)height, (void)nearest_chroma;
+        return false;
+    }
+
     /* Shows a picture the GPU already has: the top-left width x height of a
        VkImage (on the display's own device, as its 64-bit handle), in
        `layout` (a VkImageLayout) and left in it, copied to the window on the

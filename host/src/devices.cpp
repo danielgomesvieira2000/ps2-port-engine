@@ -47,6 +47,7 @@
 #include "ps2host/gs.h"
 #include "ps2host/ipu.h"
 #include "ps2host/memory.h"
+#include "ps2host/native_video.h"
 #include "ps2host/path3.h"
 #include "ps2host/music.h"
 #include "ps2host/run.h"
@@ -452,11 +453,11 @@ void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter) { g_vif1_filter 
 namespace {
 std::string g_frames_dir;
 
-/* A 640 x 448 picture (LoadingScreen's) as a frame dump, as Gs::WriteBmp writes the GS's. */
-bool WriteCoverBmp(const std::string& path, const std::vector<u32>& pixels) {
+/* A picture (LoadingScreen's or native video's) as a frame dump, as Gs::WriteBmp writes the GS's. */
+bool WriteCoverBmp(const std::string& path, const std::vector<u32>& pixels, u32 w = 640, u32 h = 448) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
-    const u32 w = 640, h = 448, data = w * h * 4;
+    const u32 data = w * h * 4;
     u8 header[54] = {'B', 'M'};
     auto put32 = [&](int at, u32 v) { std::memcpy(header + at, &v, 4); };
     put32(2, 54 + data);
@@ -765,9 +766,12 @@ void FrameDone(u64 frame) {
     if (!dump) return;
     char name[64];
     std::snprintf(name, sizeof name, "/frame_%06llu.bmp", static_cast<unsigned long long>(frame));
-    std::vector<u32> cover;             // a port's loading screen, as shown in the game's place
-    if (LoadingScreen(&cover) ? WriteCoverBmp(g_frames_dir + name, cover) : gs::TheGs().WriteBmp(g_frames_dir + name))
-        ++g_frames_written;
+    std::vector<u32> cover;             // a port's loading screen or native video frame
+    u32 vw = 0, vh = 0;
+    const bool wrote = LoadingScreen(&cover)           ? WriteCoverBmp(g_frames_dir + name, cover)
+                       : NativeVideoBgra(&cover, &vw, &vh) ? WriteCoverBmp(g_frames_dir + name, cover, vw, vh)
+                                                           : gs::TheGs().WriteBmp(g_frames_dir + name);
+    if (wrote) ++g_frames_written;
     // VU1's memories beside the picture, for engine/tools/vudis.py.
     for (const auto& [file, span] : {std::make_pair("/vu1_micro.bin", Vu1().micro), std::make_pair("/vu1_data.bin", Vu1().data)})
         if (FILE* out = std::fopen((g_frames_dir + file).c_str(), "wb")) {

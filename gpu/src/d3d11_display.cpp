@@ -139,11 +139,50 @@ float4 ps_main(Out i) : SV_Target {
 }
 )";
 
+const char kVideoYuvHlsl[] = R"(
+Texture2D<float> tex_y : register(t0);
+Texture2D<float> tex_cb : register(t1);
+Texture2D<float> tex_cr : register(t2);
+SamplerState lin_samp : register(s0);
+RWTexture2D<unorm float4> out_rgba : register(u0);
+cbuffer VideoParams : register(b0) {
+    int2 size;
+    uint flags;
+    uint pad;
+};
+[numthreads(8, 8, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    int2 p = int2(tid.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    float y_raw = tex_y.Load(int3(p, 0)) * 255.0;
+    float cb_raw, cr_raw;
+    if ((flags & 1u) != 0u) {
+        int2 cp = p >> 1;
+        cb_raw = tex_cb.Load(int3(cp, 0)) * 255.0;
+        cr_raw = tex_cr.Load(int3(cp, 0)) * 255.0;
+    } else {
+        float2 uv = (float2(p) + 0.5) / float2(size);
+        cb_raw = tex_cb.SampleLevel(lin_samp, uv, 0.0) * 255.0;
+        cr_raw = tex_cr.SampleLevel(lin_samp, uv, 0.0) * 255.0;
+    }
+    float luma = max(0.0, y_raw - 16.0) * (149.0 / 128.0);
+    float cb = cb_raw - 128.0;
+    float cr = cr_raw - 128.0;
+    float r = saturate((luma + (204.0 / 128.0) * cr) / 255.0);
+    float g = saturate((luma - (104.0 / 128.0) * cr - (50.0 / 128.0) * cb) / 255.0);
+    float b = saturate((luma + (258.0 / 128.0) * cb) / 255.0);
+    out_rgba[p] = float4(r, g, b, 1.0);
+}
+)";
+
 class D3D11Display final : public SdlWindowDisplay {
 public:
     ~D3D11Display() override;
     bool Init(const char* title, int width, int height);
     bool Present(const std::uint32_t* pixels, std::uint32_t width, std::uint32_t height) override;
+    bool PresentYuv420(const std::uint8_t* y, std::uint32_t y_stride,
+                       const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                       std::uint32_t width, std::uint32_t height, bool nearest_chroma = false) override;
     bool PresentImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) override;
     bool PresentImageAt(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height,
                         std::uint64_t due_ns) override;
@@ -231,6 +270,16 @@ private:
     ID3D11Texture2D* picture_ = nullptr;
     ID3D11ShaderResourceView* picture_view_ = nullptr;
     std::uint32_t picture_width_ = 0, picture_height_ = 0;
+    // Native MPEG-2 YUV420 -> RGBA8 compute pass.
+    ID3D11ComputeShader* video_cs_ = nullptr;
+    ID3D11Buffer* video_params_ = nullptr;
+    ID3D11Texture2D* video_planes_[3] = {};
+    ID3D11ShaderResourceView* video_views_[3] = {};
+    PostImage video_out_;
+    std::uint32_t video_width_ = 0, video_height_ = 0;
+    bool video_failed_ = false;
+    bool EnsureVideoYuv(std::uint32_t width, std::uint32_t height);
+    void ReleaseVideoYuv();
     ID3D11Texture2D* overlay_texture_ = nullptr;
     ID3D11ShaderResourceView* overlay_view_ = nullptr;
     std::uint32_t overlay_texture_width_ = 0, overlay_texture_height_ = 0;
@@ -522,6 +571,99 @@ bool D3D11Display::Present(const std::uint32_t* pixels, std::uint32_t width, std
     if (!EnsurePicture(width, height)) return false;
     gpu_.context->UpdateSubresource(picture_, 0, nullptr, pixels, width * 4, 0);
     return Show(picture_view_, width, height, width, height);
+}
+
+void D3D11Display::ReleaseVideoYuv() {
+    for (int i = 0; i < 3; ++i) {
+        Release(video_views_[i]);
+        Release(video_planes_[i]);
+    }
+    ReleasePostImage(video_out_);
+    video_width_ = video_height_ = 0;
+}
+
+bool D3D11Display::EnsureVideoYuv(std::uint32_t width, std::uint32_t height) {
+    if (video_failed_ || width < 2 || height < 2) return false;
+    if (video_cs_ && video_width_ == width && video_height_ == height && video_out_.texture) return true;
+    video_failed_ = true;
+    if (!video_cs_) {
+        ID3DBlob* code = nullptr;
+        ID3DBlob* errs = nullptr;
+        HRESULT hr = D3DCompile(kVideoYuvHlsl, sizeof kVideoYuvHlsl - 1, "video_yuv", nullptr, nullptr, "cs_main",
+                                "cs_5_0", 0, 0, &code, &errs);
+        if (errs) errs->Release();
+        if (FAILED(hr) || !code) return false;
+        hr = gpu_.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &video_cs_);
+        code->Release();
+        if (FAILED(hr)) return false;
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(gpu_.device->CreateBuffer(&bd, nullptr, &video_params_))) return false;
+    }
+    ReleaseVideoYuv();
+    const std::uint32_t cw = (width + 1u) / 2u, ch = (height + 1u) / 2u;
+    const std::uint32_t pw[3] = {width, cw, cw};
+    const std::uint32_t ph[3] = {height, ch, ch};
+    for (int i = 0; i < 3; ++i) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = pw[i];
+        td.Height = ph[i];
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(gpu_.device->CreateTexture2D(&td, nullptr, &video_planes_[i])) ||
+            FAILED(gpu_.device->CreateShaderResourceView(video_planes_[i], nullptr, &video_views_[i]))) {
+            ReleaseVideoYuv();
+            return false;
+        }
+    }
+    if (!EnsurePostImage(video_out_, width, height, true)) {
+        ReleaseVideoYuv();
+        return false;
+    }
+    video_width_ = width;
+    video_height_ = height;
+    video_failed_ = false;
+    return true;
+}
+
+bool D3D11Display::PresentYuv420(const std::uint8_t* y, std::uint32_t y_stride,
+                                 const std::uint8_t* cb, const std::uint8_t* cr, std::uint32_t c_stride,
+                                 std::uint32_t width, std::uint32_t height, bool nearest_chroma) {
+    if (!y || !cb || !cr || width < 2 || height < 2) return !closed_;
+    std::lock_guard<std::mutex> hold(present_lock_);
+    std::lock_guard<std::mutex> context(gpu_.context_lock);
+    if (!EnsureVideoYuv(width, height)) return false;
+    ID3D11DeviceContext* c = gpu_.context;
+    c->UpdateSubresource(video_planes_[0], 0, nullptr, y, y_stride, 0);
+    c->UpdateSubresource(video_planes_[1], 0, nullptr, cb, c_stride, 0);
+    c->UpdateSubresource(video_planes_[2], 0, nullptr, cr, c_stride, 0);
+    const struct {
+        std::int32_t size[2];
+        std::uint32_t flags;
+        std::uint32_t pad;
+    } params{{std::int32_t(width), std::int32_t(height)}, nearest_chroma ? 1u : 0u, 0u};
+    c->UpdateSubresource(video_params_, 0, nullptr, &params, 0, 0);
+    c->CSSetShader(video_cs_, nullptr, 0);
+    c->CSSetConstantBuffers(0, 1, &video_params_);
+    c->CSSetSamplers(0, 1, &linear_);
+    c->CSSetShaderResources(0, 3, video_views_);
+    c->CSSetUnorderedAccessViews(0, 1, &video_out_.uav, nullptr);
+    c->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    ID3D11ShaderResourceView* none[3] = {};
+    ID3D11UnorderedAccessView* no_uav = nullptr;
+    ID3D11SamplerState* no_samp = nullptr;
+    ID3D11Buffer* no_cb = nullptr;
+    c->CSSetShaderResources(0, 3, none);
+    c->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+    c->CSSetSamplers(0, 1, &no_samp);
+    c->CSSetConstantBuffers(0, 1, &no_cb);
+    return Show(video_out_.srv, width, height, width, height);
 }
 
 bool D3D11Display::PresentImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) {
@@ -1062,6 +1204,9 @@ D3D11Display::~D3D11Display() {
     Release(fxaa_);
     Release(downsample_);
     Release(post_params_);
+    ReleaseVideoYuv();
+    Release(video_cs_);
+    Release(video_params_);
     Release(picture_view_);
     Release(picture_);
     Release(linear_);
