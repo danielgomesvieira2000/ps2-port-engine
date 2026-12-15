@@ -1316,6 +1316,10 @@ struct Sound {
     u64 tick_period_ns = 0, next_tick_ns = 0;
     bool native = false;            // EnableNativeSound
     bool guest_half = false;        // the IOP's half handler ran: its threads go before the SPU2 reads on
+    NativeAudioMixer* mixer = nullptr;
+    bool sound_enabled = false;
+    u32 input_volume[2] = {100, 100};
+    bool input_volume_set[2] = {false, false};
 };
 
 Sound& S() {
@@ -1789,10 +1793,47 @@ std::string ExportName(const std::string& library, u32 index) {
     return found == names.end() ? "?" : found->second;
 }
 
-void SetPcmInputVolume(u32 core, u32 percent) { S().spu.SetInputVolume(core, percent); }
+namespace {
+NativeAudioMixer::Output AudioSink() {
+    return [](const s16* frames, u32 count) { AudioFrames(frames, count); };
+}
+}  // namespace
+
+void SetPcmInputVolume(u32 core, u32 percent) {
+    Sound& s = S();
+    s.input_volume[core & 1] = percent;
+    s.input_volume_set[core & 1] = true;
+    s.spu.SetInputVolume(core, percent);
+    if (s.mixer) s.mixer->SetInputVolume(core, percent);
+}
 
 void EnableSound() {
-    S().spu.SetOutput([](const Spu2::s16* frames, u32 count) { AudioFrames(frames, count); });
+    Sound& s = S();
+    s.sound_enabled = true;
+    if (s.mixer) {
+        s.spu.SetOutput(nullptr);
+        s.mixer->SetOutput(AudioSink());
+    } else {
+        s.spu.SetOutput(AudioSink());
+    }
+}
+
+void SetNativeAudioMixer(NativeAudioMixer* mixer) {
+    Sound& s = S();
+    if (s.mixer && s.mixer != mixer) s.mixer->SetOutput(nullptr);
+    s.mixer = mixer;
+    if (s.mixer) {
+        for (u32 c = 0; c < 2; ++c)
+            if (s.input_volume_set[c]) s.mixer->SetInputVolume(c, s.input_volume[c]);
+    }
+    if (s.sound_enabled) {
+        if (s.mixer) {
+            s.spu.SetOutput(nullptr);
+            s.mixer->SetOutput(AudioSink());
+        } else {
+            s.spu.SetOutput(AudioSink());
+        }
+    }
 }
 
 Spu2& TheSpu2() { return S().spu; }
@@ -1861,7 +1902,8 @@ bool SoundInterrupts(Vm& vm, bool idle) {
     const u64 now = vm.NowUs();
     if (s.native) {
         AdvanceNative(now);
-        return s.spu.PlayedUs() + 21 < now;
+        const u64 played = s.mixer ? s.mixer->PlayedUs() : s.spu.PlayedUs();
+        return played + 21 < now;
     }
     TransferInterrupts(vm, now);
     // The SPU2 runs beside the IOP, and a stream's decoder (CRI's ADX) on the
@@ -1910,14 +1952,22 @@ void AdvanceNative(u64 now) {
         const bool tick = s.ticker && s.next_tick_ns <= now * 1000;
         const u64 target = tick ? s.next_tick_ns / 1000 : now;
         TransferInterrupts(vm, target);
-        for (u64 played = ~0ull; s.spu.PlayedUs() + 21 < target && s.spu.PlayedUs() != played && !s.guest_half;) {
-            played = s.spu.PlayedUs();
-            Timed timed(Section::Spu2);
-            s.spu.Advance(target, [&](u32 core) { SpuIrq(vm, core); }, [&](u32 core) { InputHalfBegun(vm, core); });
-        }
-        if (s.guest_half) {
-            s.guest_half = false;
-            return;
+        if (s.mixer) {
+            for (u64 played = ~0ull; s.mixer->PlayedUs() + 21 < target && s.mixer->PlayedUs() != played;) {
+                played = s.mixer->PlayedUs();
+                Timed timed(Section::Spu2);
+                s.mixer->Advance(target);
+            }
+        } else {
+            for (u64 played = ~0ull; s.spu.PlayedUs() + 21 < target && s.spu.PlayedUs() != played && !s.guest_half;) {
+                played = s.spu.PlayedUs();
+                Timed timed(Section::Spu2);
+                s.spu.Advance(target, [&](u32 core) { SpuIrq(vm, core); }, [&](u32 core) { InputHalfBegun(vm, core); });
+            }
+            if (s.guest_half) {
+                s.guest_half = false;
+                return;
+            }
         }
         if (!tick) return;
         s.next_tick_ns += s.tick_period_ns;

@@ -53,6 +53,22 @@ u64  NowUs();
 void SoundCatchUp();                                         // advance SPU2 + owed ticks + half events to NowUs()
 void EnableNativeSound(bool on);                            // makes iop::Run drive AdvanceNative even with an empty VM
 
+/* Optional host audio mixer in place of the emulated SPU2 (NATIVE_RENDERER.md):
+   when registered via SetNativeAudioMixer, AdvanceNative advances it instead
+   of the emulated SPU2, EnableSound connects AudioFrames to it (detaching
+   Spu2), and SetPcmInputVolume forwards to it. Pass nullptr to restore Spu2. */
+struct NativeAudioMixer {
+    using Output = std::function<void(const s16* frames, u32 count)>;
+    virtual ~NativeAudioMixer() = default;
+    // Advance playback toward `now_us`; may stop early at a stream half boundary
+    // so a host refill callback runs before playback resumes.
+    virtual void Advance(u64 now_us) = 0;
+    virtual u64  PlayedUs() const = 0;
+    virtual void SetOutput(Output output) = 0;
+    virtual void SetInputVolume(u32 core, u32 percent) { (void)core; (void)percent; }
+};
+void SetNativeAudioMixer(NativeAudioMixer* mixer);
+
 }  // namespace ps2host::iop
 
 #endif  /* PS2HOST_IOP_SOUND_H */

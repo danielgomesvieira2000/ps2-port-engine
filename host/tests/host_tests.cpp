@@ -2430,6 +2430,58 @@ void RpcServersCatchTheSoundUp() {
     TheVm().Free(buffer);
 }
 
+// SetNativeAudioMixer replaces the emulated SPU2 inside AdvanceNative: ticks
+// still land on their exact sample, input volume forwards, and Spu2 is bypassed
+// until SetNativeAudioMixer(nullptr) restores it.
+void NativeAudioMixerHookBypassesSpu2() {
+    using namespace ps2host::iop;
+    HeldClock held;
+    struct StubMixer final : NativeAudioMixer {
+        u64 start_us = 0, clock = 0;
+        u32 advances = 0;
+        u32 volumes[2] = {100, 100};
+        Output out;
+        void Advance(u64 now_us) override {
+            ++advances;
+            if (!start_us) start_us = now_us;
+            if (!start_us) return;
+            const u64 due = (now_us - std::min(now_us, start_us)) * 48000 / 1000000;
+            if (due <= clock) return;
+            const u32 count = u32(due - clock);
+            clock += count;
+            if (out) {
+                std::vector<s16> frames(count * 2, 1234);
+                out(frames.data(), count);
+            }
+        }
+        u64 PlayedUs() const override { return start_us + clock * 1000000 / 48000; }
+        void SetOutput(Output output) override { out = std::move(output); }
+        void SetInputVolume(u32 core, u32 percent) override { volumes[core & 1] = percent; }
+    };
+
+    StubMixer mixer;
+    u32 spu_frames = 0;
+    TheSpu2().SetOutput([&](const Spu2::s16*, Spu2::u32 count) { spu_frames += count; });
+    SetNativeAudioMixer(&mixer);
+    SetPcmInputVolume(1, 42);
+    Check(mixer.volumes[1] == 42, "native mixer hook: SetPcmInputVolume forwards");
+
+    u32 ticks = 0;
+    SoundCatchUp();
+    SetSoundTicker(5'000'000, [&](u64) { ++ticks; });
+    ps2host::AdvanceClock(20'000'000);
+    EnableNativeSound(true);
+    Run();
+    EnableNativeSound(false);
+    SetSoundTicker(0, nullptr);
+    Check(ticks == 4, "native mixer hook: ticker fires at its period");
+    Check(mixer.clock == 960 && mixer.advances >= 4, "native mixer hook: advances 48 kHz samples");
+    Check(spu_frames == 0, "native mixer hook: emulated SPU2 is bypassed");
+
+    SetNativeAudioMixer(nullptr);
+    TheSpu2().SetOutput(nullptr);
+}
+
 void SpuDecodesAdpcmAndPlaysAVoice() {
     using ps2host::iop::Spu2;
     // Shift 0, filter 0: a nibble is the sample's top four bits.
@@ -3166,6 +3218,7 @@ int main() {
     SoundTicksLandOnTheirSample();
     BlockHalvesRefillFromTheHost();
     RpcServersCatchTheSoundUp();
+    NativeAudioMixerHookBypassesSpu2();
     // HDR settings defaults, clamping, and PC menu row visibility.
     {
         ps2host::LoadSettings("");
