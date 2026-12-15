@@ -65,6 +65,7 @@ sys.path[:0] = [HERE, os.path.dirname(HERE)]
 
 from ps2decomp import cppcheck, gaps, lift, naming, overlay  # noqa: E402
 from ps2decomp import game as game_config  # noqa: E402
+import vudiscover  # noqa: E402
 import vurecomp  # noqa: E402
 
 _FUNCTION = re.compile(r"^void F_([0-9A-F]{8})\(lifted::Context& c\) \{$", re.M)
@@ -255,14 +256,29 @@ def generate(game) -> str:
                       overlays_source(game, out, in_overlay))
     print("dispatch table: %d translated functions, %d found at run time, %d without a "
           "translation" % (len(addresses), len(discovered), len(untranslated)))
-    # The microprograms runs recorded (--vu-record), compiled ahead of time.
-    vurecomp.main(["--manifest", vu_manifest_path(game), "--out-dir", out])
+    # Statically discover VU0/VU1 microprograms from the extracted ELF (so fresh
+    # local builds compile them AOT without needing a prior --vu-record run), and
+    # merge with any recorded vu_programs.txt manifest.
+    manifests = []
+    if os.path.exists(vu_manifest_path(game)):
+        manifests += ["--manifest", vu_manifest_path(game)]
+    discovered_vu = vu_discovered_path(game)
+    if os.path.exists(game.elf_path):
+        vudiscover.main(["--elf", game.elf_path, "--out", discovered_vu])
+        if os.path.exists(discovered_vu):
+            manifests += ["--manifest", discovered_vu]
+    vurecomp.main(manifests + ["--out-dir", out])
     return out
 
 
 def vu_manifest_path(game) -> str:
     """Where runs record the microprograms they start (--vu-record): game-derived, in build/."""
     return game.path(os.path.join(game.build, "vu_programs.txt"))
+
+
+def vu_discovered_path(game) -> str:
+    """Where vudiscover.py writes statically discovered ELF VU microprograms: game-derived, in build/."""
+    return game.path(os.path.join(game.build, "vu_discovered.txt"))
 
 
 def _write_if_changed(path: str, text: str) -> None:

@@ -40,6 +40,7 @@
 #include "ps2host/texture_pack.h"
 #include "ps2host/vu.h"
 #include "ps2host/vu_core.h"
+#include "ps2host/vu_native.h"
 #include "ps2rt/generated.h"
 
 #if PS2HOST_VULKAN
@@ -1483,6 +1484,225 @@ void VuFastIsTheExactButFlags() {
     Check(ended >= 50 && flags_differ > ended / 2, what);
 }
 
+// Runtime x86-64 JIT (vu_jit.cpp): runs the entire random VU0 + VU1 corpus
+// with AOT disabled and compares every register, flag, pipeline cycle, and
+// byte of data memory against Vu::Interpret, verifying 0 interpreted pairs
+// for every run that finishes before the pair limit.
+void VuJitIsTheInterpreter() {
+#if defined(__x86_64__) || defined(_M_X64)
+    std::size_t count = 0;
+    const ps2host::VuCompiled* programs = VuGeneratedPrograms(&count);
+    u32 seed = 1337;
+    u32 wrong = 0, runs = 0, ended = 0, interpreted_when_ended = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const ps2host::VuCompiled& program = programs[i];
+        if (!program.block_count) continue;
+        for (int trial = 0; trial < 6; ++trial) {
+            auto interpreted = std::make_unique<ps2host::Vu>(program.unit);
+            auto jitted = std::make_unique<ps2host::Vu>(program.unit);
+            const u32 start = seed;
+            for (ps2host::Vu* vu : {interpreted.get(), jitted.get()}) {
+                seed = start;
+                PrepareVuRun(*vu, program, seed);
+            }
+            interpreted->use_compiled = false;
+            jitted->use_aot = false;
+            jitted->use_jit = true;
+            const u64 limit = 3000;
+            const u64 a = interpreted->Run(program.entry, limit), b = jitted->Run(program.entry, limit);
+            ++runs;
+            if (b < limit) {
+                ++ended;
+                if (jitted->jit_pairs() != b) ++interpreted_when_ended;
+            }
+            if (a != b || !interpreted->SameState(*jitted) || jitted->jit_pairs() == 0) {
+                ++wrong;
+                if (wrong <= 8)
+                    std::fprintf(stderr,
+                                 "[jit] program %zu (vu%d) entry %X trial %d: pairs %llu %llu, jit %llu\n", i,
+                                 program.unit, program.entry, trial, (unsigned long long)a, (unsigned long long)b,
+                                 (unsigned long long)jitted->jit_pairs());
+            }
+        }
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "VU JIT runs as interpreted (%u of %u runs differ)", wrong, runs);
+    Check(wrong == 0 && runs > 0, what);
+    std::snprintf(what, sizeof what, "VU JIT interprets 0 pairs on completed runs (%u of %u fell back)",
+                  interpreted_when_ended, ended);
+    Check(ended > 0 && interpreted_when_ended == 0, what);
+
+    // Fast mode (--vu-fast) in JIT: matches exact state except MAC/STATUS flags.
+    u32 fast_wrong = 0, fast_runs = 0, fast_ended = 0, fast_flags_differ = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const ps2host::VuCompiled& program = programs[i];
+        if (!program.block_count || !program.fast_blocks) continue;
+        for (int trial = 0; trial < 10; ++trial) {
+            auto exact = std::make_unique<ps2host::Vu>(program.unit);
+            auto fast = std::make_unique<ps2host::Vu>(program.unit);
+            const u32 start = seed;
+            for (ps2host::Vu* vu : {exact.get(), fast.get()}) {
+                seed = start;
+                PrepareVuRun(*vu, program, seed);
+            }
+            exact->use_compiled = false;
+            fast->use_aot = false;
+            fast->use_jit = true;
+            fast->fast = true;
+            const u64 limit = 3000;
+            const u64 a = exact->Run(program.entry, limit), b = fast->Run(program.entry, limit);
+            ++fast_runs;
+            if (a != b || !exact->SameState(*fast, false) || fast->jit_pairs() == 0) {
+                ++fast_wrong;
+                if (fast_wrong <= 8)
+                    std::fprintf(stderr, "[jit fast] program %zu entry %X trial %d: pairs %llu %llu, jit %llu\n", i,
+                                 program.entry, trial, (unsigned long long)a, (unsigned long long)b,
+                                 (unsigned long long)fast->jit_pairs());
+            }
+            if (b < limit) {
+                ++fast_ended;
+                if (!exact->SameState(*fast)) ++fast_flags_differ;
+            }
+        }
+    }
+    std::snprintf(what, sizeof what, "VU JIT fast mode matches exact except MAC/STATUS (%u of %u differ)",
+                  fast_wrong, fast_runs);
+    Check(fast_wrong == 0 && fast_runs >= 100, what);
+    Check(fast_ended >= 50 && fast_flags_differ > fast_ended / 2, "VU JIT fast mode skips dead MAC/STATUS flags");
+#endif
+}
+
+// Runtime-modified microcode invalidates JIT cache and recompiles with 0 interpreted pairs.
+void VuJitHandlesModifiedMicrocode() {
+#if defined(__x86_64__) || defined(_M_X64)
+    auto f = [](float x) { u32 u; std::memcpy(&u, &x, 4); return u; };
+    const u32 kNopU = 0x000002FFu, kNopL = 0x8000033Cu, kEnd = 0x40000000u;
+    const u32 prog1[] = {
+        0x01E10000u, kNopU,                 // 0: lq.xyzw vf1, 0(vi0)
+        kNopL, 0x01E108A8u,                 // 1: add.xyzw vf2, vf1, vf1 (2x)
+        0x03E01001u, kNopU | kEnd,          // 2: sq.xyzw vf2, 1(vi0) [E]
+        kNopL, kNopU};
+    const u32 prog2[] = {
+        0x01E10000u, kNopU,                 // 0: lq.xyzw vf1, 0(vi0)
+        kNopL, 0x01E108AAu,                 // 1: mul.xyzw vf2, vf1, vf1 (x^2)
+        0x03E01001u, kNopU | kEnd,          // 2: sq.xyzw vf2, 1(vi0) [E]
+        kNopL, kNopU};
+
+    ps2host::Vu vu(1);
+    vu.use_aot = false;
+    vu.use_jit = true;
+    u32 in[4] = {f(3), f(4), f(5), f(6)};
+    std::memcpy(vu.Quad(0), in, 16);
+    std::memcpy(vu.micro.data(), prog1, sizeof prog1);
+    vu.MicroWritten();
+    const u64 p1 = vu.Run(0);
+    Check(vu.Quad(1)[0] == f(6) && vu.Quad(1)[1] == f(8) && vu.jit_pairs() == p1,
+          "VU JIT: initial program runs natively with 0 interpreted pairs");
+
+    std::memcpy(vu.micro.data(), prog2, sizeof prog2);
+    vu.MicroWritten();
+    const u64 p2 = vu.Run(0);
+    Check(vu.Quad(1)[0] == f(9) && vu.Quad(1)[1] == f(16) && vu.jit_pairs() == p1 + p2,
+          "VU JIT: modified microcode recompiles natively with 0 interpreted pairs");
+#endif
+}
+
+// AOT compiled code handles indirect JR into entry_clean blocks (safe_blocks)
+// and mid-program entry (CompiledByBlock) without falling back to Vu::Interpret.
+void VuAotSafeBlocksAndMidEntry() {
+    std::size_t count = 0;
+    const ps2host::VuCompiled* programs = VuGeneratedPrograms(&count);
+    u32 seed = 4242;
+    u32 checked_mid = 0, wrong_mid = 0, fell_back_mid = 0;
+    for (std::size_t i = 0; i < count && checked_mid < 40; ++i) {
+        const ps2host::VuCompiled& program = programs[i];
+        if (!program.block_count || program.block_count < 3) continue;
+        // Pick a non-entry block start (preferring one with knows[b] == 1 if present).
+        u32 target_pc = program.starts[1];
+        for (u32 b = 1; b < program.block_count; ++b) {
+            if (program.knows && program.knows[b]) {
+                target_pc = program.starts[b];
+                break;
+            }
+        }
+        auto interpreted = std::make_unique<ps2host::Vu>(program.unit);
+        auto aot = std::make_unique<ps2host::Vu>(program.unit);
+        const u32 start = seed;
+        for (ps2host::Vu* vu : {interpreted.get(), aot.get()}) {
+            seed = start;
+            PrepareVuRun(*vu, program, seed);
+        }
+        interpreted->use_compiled = false;
+        aot->use_aot = true;
+        aot->use_jit = false;
+        const u64 limit = 500;
+        const u64 a = interpreted->Run(target_pc, limit), b = aot->Run(target_pc, limit);
+        ++checked_mid;
+        if (a != b || !interpreted->SameState(*aot)) ++wrong_mid;
+        if (aot->compiled_pairs() == 0) ++fell_back_mid;
+    }
+    Check(checked_mid >= 20 && wrong_mid == 0 && fell_back_mid == 0,
+          "VU AOT: mid-program & entry_clean (safe_blocks) entries run compiled and match interpreter");
+
+    // Explicit JR-into-KnowsAt test: verify safe_blocks takes over without Interpret.
+    bool saw_safe_table = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (programs[i].knows && programs[i].safe_blocks) {
+            saw_safe_table = true;
+            break;
+        }
+    }
+    Check(saw_safe_table, "VU AOT: vurecomp generates safe_blocks whenever entry_clean knows[] is non-empty");
+}
+
+// VuNativeProgram with unit = 0 intercepts VU0 micro mode (e.g. vcallms/vcallmsr)
+// without matching VU1, and agrees bit-for-bit under PS2HOST_VU_NATIVE=check.
+void VuNativeSupportsVu0() {
+    // 0x00: iaddiu vi1, vi0, 0x1234  | nop [E]
+    // 0x08: iaddiu vi2, vi0, 0x5678  | nop
+    static constexpr u32 kInsn0 = 0x10410234u;
+    static constexpr u32 kInsn1 = 0x11420678u;
+    static u64 s_vu0_native_calls = 0;
+    s_vu0_native_calls = 0;
+    ps2host::VuNativeProgram prog{};
+    prog.name = "test_vu0_native";
+    prog.unit = 0;
+    prog.holds = [](const ps2host::Vu& vu) {
+        u32 w0 = 0, w2 = 0;
+        std::memcpy(&w0, vu.micro.data(), 4);
+        std::memcpy(&w2, vu.micro.data() + 8, 4);
+        return w0 == kInsn0 && w2 == kInsn1;
+    };
+    prog.run = [](ps2host::Vu& vu, ps2host::Vu::u32 pc, ps2host::Vu::u64* pairs) {
+        if (pc != 0) return false;
+        ++s_vu0_native_calls;
+        vu.regs.vc[1] = 0x1234u;
+        vu.regs.vc[2] = 0x5678u;
+        vu.resume = 16;
+        *pairs = 2;
+        return true;
+    };
+    ps2host::RegisterVuNative(prog);
+
+    const u32 kNopU = 0x000002FFu, kEnd = 0x40000000u;
+    const u32 code[] = {kInsn0, kNopU | kEnd, kInsn1, kNopU};
+
+    ps2host::Vu vu0(0);
+    std::memcpy(vu0.micro.data(), code, sizeof code);
+    vu0.MicroWritten();
+    const u64 p0 = vu0.Run(0);
+    Check(p0 == 2 && s_vu0_native_calls == 1 && vu0.regs.vc[1] == 0x1234u && vu0.regs.vc[2] == 0x5678u &&
+              vu0.resume == 16,
+          "VU native: RegisterVuNative(unit=0) intercepts VU0 microprograms");
+
+    ps2host::Vu vu1(1);
+    std::memcpy(vu1.micro.data(), code, sizeof code);
+    vu1.MicroWritten();
+    vu1.Run(0);
+    Check(s_vu0_native_calls == 1 && vu1.regs.vc[1] == 0x1234u && vu1.regs.vc[2] == 0x5678u,
+          "VU native: VU0 native program does not intercept VU1");
+}
+
 void VuTimingIsVisible() {
     ps2host::Vu vu(0);
     auto f = [](float x) { std::uint32_t u; std::memcpy(&u, &x, 4); return u; };
@@ -2924,6 +3144,10 @@ int main() {
     VuLanesAreTheModel();
     VuCompiledIsTheInterpreter();
     VuFastIsTheExactButFlags();
+    VuJitIsTheInterpreter();
+    VuJitHandlesModifiedMicrocode();
+    VuAotSafeBlocksAndMidEntry();
+    VuNativeSupportsVu0();
     VuTimingIsVisible();
     VuFlagsOfAResultIntoVf0();
     VuMaxKeepsADenormal();

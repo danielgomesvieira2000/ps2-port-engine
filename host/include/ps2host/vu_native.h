@@ -31,11 +31,13 @@ namespace ps2host {
 
 struct VuNativeProgram {
     const char* name;
-    /* Whether VU1's instruction memory holds the microcode this replaces. */
+    /* Whether the VU's instruction memory holds the microcode this replaces. */
     bool (*holds)(const Vu& vu);
     /* The run from `pc` (bytes), as the microcode's: true, `*pairs` the pairs it
        would have run (for the statistics); false: declined, nothing changed. */
     bool (*run)(Vu& vu, Vu::u32 pc, Vu::u64* pairs);
+    /* Which vector unit this replaces: 1 = VU1 (default), 0 = VU0. */
+    int unit = 1;
 };
 
 /* A port's native program (at start-up, before the game runs). */

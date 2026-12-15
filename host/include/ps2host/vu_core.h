@@ -134,6 +134,8 @@ struct VuCompiled {
     const VuBlock* fast_blocks = nullptr;   // the same without MAC and STATUS (--vu-fast), or none
     const std::uint8_t* knows = nullptr;    // each block: 1 if it starts knowing fields clean from the
                                             // ways into it the generator knows (vurecomp's entry_clean), or none
+    const VuBlock* safe_blocks = nullptr;       // entry_clean-free versions for indirect (JR/JALR) or mid-program entry
+    const VuBlock* fast_safe_blocks = nullptr;  // same for --vu-fast
 };
 /* Adds one to those Vu::Run looks for (the generated file does, as it starts). */
 void RegisterVuProgram(const VuCompiled* program);

@@ -129,14 +129,14 @@ void VuNativeAccess::Kick(Vu& vu, Vu::u32 address) { vu.Kick(address); }
 
 /* Vu::RunTimed's: true when a native program took the run from `pc` (its
    pairs in *pairs); `cache` the program found for this instruction memory. */
-bool VuNativeRun(Vu& vu, Vu::u32 pc, Vu::u64 limit, Vu::u64* pairs, Vu::u64 generation, int* cache,
+bool VuNativeRun(Vu& vu, int unit, Vu::u32 pc, Vu::u64 limit, Vu::u64* pairs, Vu::u64 generation, int* cache,
                  Vu::u64* cache_generation) {
     if (NativeMode() == Mode::kOff || Programs().empty()) return false;
     if (*cache_generation != generation) {
         *cache_generation = generation;
         *cache = -1;
         for (size_t i = 0; i < Programs().size(); ++i)
-            if (Programs()[i].program.holds(vu)) {
+            if (Programs()[i].program.unit == unit && Programs()[i].program.holds(vu)) {
                 *cache = int(i);
                 break;
             }

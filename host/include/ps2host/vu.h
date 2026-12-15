@@ -87,17 +87,22 @@ public:
     u64 RunEmulated(u32 pc, u64 limit);
 
     u64 pairs() const { return pairs_; }
-    /* Of those, the pairs run compiled ahead of time (vu_core.h). */
+    /* Of those, the pairs run compiled ahead of time (vu_core.h) or via the runtime JIT (vu_jit.cpp). */
     u64 compiled_pairs() const { return compiled_pairs_; }
+    u64 jit_pairs() const { return jit_pairs_; }
+    u64 jit_entries() const { return jit_entries_; }
     /* Compiled programs entered, found with other code in memory than they
        were compiled from, and the bytes compared to tell. */
     u64 compiled_entries() const { return compiled_entries_; }
     u64 compiled_stale() const { return compiled_stale_; }
     u64 compiled_checked() const { return compiled_checked_; }
     u64 kicks() const { return kicks_; }
-    /* Whether Run takes compiled programs where it has them (the tests run
+    /* Whether Run takes compiled (AOT/JIT) programs where it has them (the tests run
        the interpreter alone to compare). */
     bool use_compiled = true;
+    /* Fine-grained toggles (gated by use_compiled): tests can exercise AOT or JIT alone. */
+    bool use_aot = true;
+    bool use_jit = true;
     /* --vu-fast: compiled VU1 programs that never read MAC or STATUS run
        blocks that do not compute them (VuCompiled::fast_blocks): faster, and
        exact but for those flags - which a later run reading them before an
@@ -155,8 +160,8 @@ private:
     friend struct VuCore;
     std::vector<std::uint8_t> own_micro_, own_data_;
     u32 data_mask_;                 /* in quadwords */
-    u64 pairs_ = 0, kicks_ = 0, compiled_pairs_ = 0, compiled_entries_ = 0, compiled_stale_ = 0,
-        compiled_checked_ = 0;
+    u64 pairs_ = 0, kicks_ = 0, compiled_pairs_ = 0, jit_pairs_ = 0, jit_entries_ = 0,
+        compiled_entries_ = 0, compiled_stale_ = 0, compiled_checked_ = 0;
     std::vector<u64> start_counts_;         // runs started, by pair address (starts() as a map)
     mutable std::map<u32, u64> starts_;
     // Instruction memory's writes so far, and for each compiled program the
@@ -166,22 +171,32 @@ private:
     int native_cache_ = -1;             // vu_native.cpp: the native program for this instruction memory
     u64 native_generation_ = 0;         // ...found at this micro_generation_
     friend struct VuNativeAccess;
+    friend struct VuJitAccess;
     std::unordered_map<const void*, u64> held_at_;
-    // The compiled program found at each pair address and its block table,
+    // The compiled program found at each pair address and its block tables,
     // while instruction memory is as it was then (micro_generation_): a run
     // starts with an index, not three lookups by hash and one by tree.
     struct Entered {
         const void* program = nullptr;      // const VuCompiled*
         const void* table = nullptr;        // const std::vector<VuBlock>*
+        const void* safe_table = nullptr;   // const std::vector<VuBlock>* (entry_clean-free)
+        u64 generation = 0;
+        bool fast = false;
+        bool safe_entry = false;            // entered mid-program: first block must use safe_table
+    };
+    std::vector<Entered> entered_;
+    // Runtime JIT cache per pair address, valid while micro_generation_ matches.
+    struct JitEntered {
+        const void* code = nullptr;         // const VuJitProgram*
         u64 generation = 0;
         bool fast = false;
     };
-    std::vector<Entered> entered_;
-    // The compiled program run last (and its blocks): where the interpreter
-    // took over in the middle of it, the run goes back to it at the next
-    // block that knows nothing on entry (RunCompiled).
+    std::vector<JitEntered> jit_entered_;
+    // The compiled program run last (and its blocks): where control resumed
+    // mid-program, the run goes back to it (using safe_table if KnowsAt).
     const void* last_program_ = nullptr;
     const void* last_table_ = nullptr;
+    const void* last_safe_table_ = nullptr;
     u64 last_generation_ = 0;
     bool last_fast_ = false;
 
@@ -230,6 +245,8 @@ private:
     /* Compiled programs from where `state` stands, as far as they go
        (vu_core.h); whether any ran. */
     bool RunCompiled(VuRunState& state, u64 limit);
+    /* Runtime x86-64 JIT for unrecorded/modified/local-build microprograms (vu_jit.cpp). */
+    bool RunJit(VuRunState& state, u64 limit);
     void Lower(u32 word, u32 pc, Pending& out, u32* branch);
     void Upper(u32 word, int* written_reg, u32* written_lanes, bool* set_flags,
                const lifted::FmacOp* fmac = nullptr);

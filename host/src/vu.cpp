@@ -28,6 +28,7 @@
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
 #include "ps2host/vu_core.h"
+#include "vu_jit.h"
 #include "ps2rt/generated.h"
 #include "ps2rt/vu_math.h"
 
@@ -160,6 +161,14 @@ std::unordered_map<std::uint64_t, std::vector<const VuCompiled*>>& Compiled() {
     return programs;
 }
 
+// Secondary index: every block start of every registered AOT program, so
+// MSCNT / MSCAL / vcallmsr / JR / JALR landing at a non-entry block of a
+// currently-loaded program enters compiled code instead of Vu::Interpret.
+std::unordered_map<std::uint64_t, std::vector<const VuCompiled*>>& CompiledByBlock() {
+    static std::unordered_map<std::uint64_t, std::vector<const VuCompiled*>> blocks;
+    return blocks;
+}
+
 // A program's blocks by pair address (null where none starts), made once.
 const std::vector<VuBlock>& BlockTable(const VuCompiled* program, std::size_t pairs, bool fast) {
     // A thread's own (VU1 runs on VIF1's worker, VU0 on the EE's).
@@ -170,6 +179,22 @@ const std::vector<VuBlock>& BlockTable(const VuCompiled* program, std::size_t pa
         table.assign(pairs, nullptr);
         for (std::uint32_t i = 0; i < program->block_count; ++i)
             if (program->starts[i] / 8 < pairs) table[program->starts[i] / 8] = blocks[i];
+    }
+    return table;
+}
+
+// Safe (entry_clean-free) blocks by pair address for indirect (JR/JALR) and
+// mid-program entries; falls back to BlockTable when no safe copy was needed.
+const std::vector<VuBlock>& SafeBlockTable(const VuCompiled* program, std::size_t pairs, bool fast) {
+    const bool use_fast = fast && program->fast_blocks;
+    const VuBlock* safe = use_fast ? program->fast_safe_blocks : program->safe_blocks;
+    if (!safe) return BlockTable(program, pairs, fast);
+    thread_local std::unordered_map<const VuCompiled*, std::vector<VuBlock>> tables[2];
+    std::vector<VuBlock>& table = tables[use_fast ? 1 : 0][program];
+    if (table.empty()) {
+        table.assign(pairs, nullptr);
+        for (std::uint32_t i = 0; i < program->block_count; ++i)
+            if (program->starts[i] / 8 < pairs) table[program->starts[i] / 8] = safe[i];
     }
     return table;
 }
@@ -367,6 +392,10 @@ void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry) {
 
 void RegisterVuProgram(const VuCompiled* program) {
     Compiled()[std::uint64_t(program->unit) << 32 | program->entry].push_back(program);
+    for (std::uint32_t i = 0; i < program->block_count; ++i) {
+        auto& list = CompiledByBlock()[std::uint64_t(program->unit) << 32 | program->starts[i]];
+        if (std::find(list.begin(), list.end(), program) == list.end()) list.push_back(program);
+    }
 }
 
 void Vu::RecordPrograms(const std::string& path) {
@@ -431,6 +460,7 @@ Vu::Vu(int index)
     regs.vf[0][3] = 0x3F800000u;    // vf0 = (0, 0, 0, 1)
     start_counts_.assign(micro.size() / 8, 0);
     entered_.assign(micro.size() / 8, Entered{});
+    jit_entered_.assign(micro.size() / 8, JitEntered{});
 }
 
 void Vu::Attach(std::uint8_t* micro_memory, std::uint8_t* data_memory) {
@@ -2034,15 +2064,16 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
     return pairs;
 }
 
-bool VuNativeRun(Vu& vu, Vu::u32 pc, Vu::u64 limit, Vu::u64* pairs, Vu::u64 generation, int* cache,
+bool VuNativeRun(Vu& vu, int unit, Vu::u32 pc, Vu::u64 limit, Vu::u64* pairs, Vu::u64 generation, int* cache,
                  Vu::u64* cache_generation);     // vu_native.cpp
 
 Vu::u64 Vu::RunTimed(u32 pc, u64 limit) {
-    if (data_mask_ == 0x3FF) {
-        Timed timed(Section::Vu1);
+    const int unit = data_mask_ == 0x3FF ? 1 : 0;
+    {
+        Timed timed(unit ? Section::Vu1 : Section::Vu0);
         VuRounding rounding;                // (a native program's arithmetic as the VU's)
         u64 pairs = 0;
-        if (VuNativeRun(*this, pc & u32(micro.size() - 1) & ~7u, limit, &pairs, micro_generation_, &native_cache_,
+        if (VuNativeRun(*this, unit, pc & u32(micro.size() - 1) & ~7u, limit, &pairs, micro_generation_, &native_cache_,
                         &native_generation_))
             return pairs;
     }
@@ -2078,7 +2109,11 @@ Vu::u64 Vu::RunEmulated(u32 pc, u64 limit) {
     state.pc = pc;
     unclean_ = ~1u;                     // nothing known about the registers yet
     acc_unclean_ = true;
-    RunCompiled(state, limit);
+    const bool instrumenting = accesses != nullptr || g_pc_counts != nullptr || g_perturb != nullptr;
+    if (use_compiled && !instrumenting) {
+        RunCompiled(state, limit);
+        if (!state.done && state.count < limit) RunJit(state, limit);
+    }
     const u64 compiled = state.count;
     if (!state.done) Interpret(state, limit);
     t_interpreted = state.count - compiled;
@@ -2110,7 +2145,7 @@ bool KnowsAt(const VuCompiled* program, Vu::u32 pc) {
 }
 
 bool Vu::RunCompiled(VuRunState& state, u64 limit) {
-    if (!use_compiled || Compiled().empty()) return false;
+    if (!use_compiled || !use_aot || Compiled().empty()) return false;
     const int unit = data_mask_ == 0x3FF ? 1 : 0;
     bool ran = false;
     // From program to program (a jump to a register's address may go to
@@ -2119,73 +2154,110 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
         Entered* entered = state.pc < micro.size() ? &entered_[state.pc / 8] : nullptr;
         const VuCompiled* program = nullptr;
         const std::vector<VuBlock>* blocks = nullptr;
+        const std::vector<VuBlock>* safe_blocks = nullptr;
+        bool safe_entry = false;
         if (entered && entered->generation == micro_generation_ && entered->fast == fast) {
             program = static_cast<const VuCompiled*>(entered->program);
             blocks = static_cast<const std::vector<VuBlock>*>(entered->table);
+            safe_blocks = static_cast<const std::vector<VuBlock>*>(entered->safe_table);
+            safe_entry = entered->safe_entry;
         } else {
-            const auto found = Compiled().find(std::uint64_t(unit) << 32 | state.pc);
-            if (found == Compiled().end()) {
-                // No program starts here: the one run last goes on, if a block
-                // of it starts here that knows nothing on entry (the
-                // interpreter took over in the middle of it - a jump to a
-                // register's address into a block that knows fields clean -
-                // and the run comes back at its next jump: 99% of a run of
-                // File #2's 72-word things was interpreted).
-                const VuCompiled* last = static_cast<const VuCompiled*>(last_program_);
-                const std::vector<VuBlock>* last_table = static_cast<const std::vector<VuBlock>*>(last_table_);
-                if (last && last_generation_ == micro_generation_ && last_fast_ == fast && state.pc < micro.size() &&
-                    (*last_table)[state.pc / 8] && !KnowsAt(last, state.pc)) {
-                    program = last;
-                    blocks = last_table;
-                    if (entered) *entered = Entered{program, blocks, micro_generation_, fast};
-                } else {
-                    if (g_record && ran) RecordProgram(micro, unit, state.pc);
-                    break;
-                }
-            }
-            if (!program)
-            for (const VuCompiled* candidate : found->second) {
-                u64& held_at = held_at_[candidate];
-                if (held_at == micro_generation_) { program = candidate; break; }
-                compiled_checked_ += 4 * (candidate->code[2] + 2);
-                if (Holds(micro, candidate->code)) {
-                    held_at = micro_generation_;
-                    program = candidate;
-                    break;
+            const u64 key = std::uint64_t(unit) << 32 | state.pc;
+            const auto found = Compiled().find(key);
+            if (found != Compiled().end()) {
+                for (const VuCompiled* candidate : found->second) {
+                    u64& held_at = held_at_[candidate];
+                    if (held_at == micro_generation_) { program = candidate; break; }
+                    compiled_checked_ += 4 * (candidate->code[2] + 2);
+                    if (Holds(micro, candidate->code)) {
+                        held_at = micro_generation_;
+                        program = candidate;
+                        break;
+                    }
                 }
             }
             if (!program) {
-                ++compiled_stale_;
+                // Mid-program entry (MSCNT, MSCAL, vcallmsr, or JR/JALR): try the
+                // program run last, then any registered program holding current
+                // micro memory with a block starting at state.pc.
+                const VuCompiled* last = static_cast<const VuCompiled*>(last_program_);
+                const std::vector<VuBlock>* last_table = static_cast<const std::vector<VuBlock>*>(last_table_);
+                const std::vector<VuBlock>* last_safe = static_cast<const std::vector<VuBlock>*>(last_safe_table_);
+                if (last && last_generation_ == micro_generation_ && last_fast_ == fast && state.pc < micro.size() &&
+                    (*last_table)[state.pc / 8] &&
+                    (!KnowsAt(last, state.pc) || (last_safe && (*last_safe)[state.pc / 8]))) {
+                    program = last;
+                    blocks = last_table;
+                    safe_blocks = last_safe;
+                    safe_entry = KnowsAt(last, state.pc);
+                } else {
+                    const auto by_block = CompiledByBlock().find(key);
+                    if (by_block != CompiledByBlock().end()) {
+                        for (const VuCompiled* candidate : by_block->second) {
+                            const bool needs_safe = KnowsAt(candidate, state.pc);
+                            const bool has_safe = (fast && candidate->fast_blocks) ? (candidate->fast_safe_blocks != nullptr)
+                                                                                   : (candidate->safe_blocks != nullptr);
+                            if (needs_safe && !has_safe) continue;
+                            u64& held_at = held_at_[candidate];
+                            if (held_at == micro_generation_) {
+                                program = candidate;
+                                safe_entry = needs_safe;
+                                break;
+                            }
+                            compiled_checked_ += 4 * (candidate->code[2] + 2);
+                            if (Holds(micro, candidate->code)) {
+                                held_at = micro_generation_;
+                                program = candidate;
+                                safe_entry = needs_safe;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!program) {
+                if (found != Compiled().end()) ++compiled_stale_;
+                else if (g_record && ran) RecordProgram(micro, unit, state.pc);
                 break;
             }
-            blocks = &BlockTable(program, micro.size() / 8, fast);
-            if (entered) *entered = Entered{program, blocks, micro_generation_, fast};
+            if (!blocks) {
+                blocks = &BlockTable(program, micro.size() / 8, fast);
+                safe_blocks = &SafeBlockTable(program, micro.size() / 8, fast);
+            }
+            if (entered) *entered = Entered{program, blocks, safe_blocks, micro_generation_, fast, safe_entry};
         }
         ++compiled_entries_;
         last_program_ = program;
         last_table_ = blocks;
+        last_safe_table_ = safe_blocks;
         last_generation_ = micro_generation_;
         last_fast_ = fast;
         const std::vector<VuBlock>& table = *blocks;
+        const std::vector<VuBlock>& safe_table = safe_blocks ? *safe_blocks : table;
         const u64 before = state.count;
         const u32 started = state.pc;
+        if (safe_entry) state.jumped = true;
         while (!state.done && !state.interpret && state.count < limit) {
-            // A jump to a register's address: into a block that knows fields
-            // clean from the ways into it the generator knew, the interpreter
-            // goes on (that block's clamps were left out for them).
+            const u32 pc_masked = state.pc & u32(micro.size() - 1);
+            VuBlock block = nullptr;
+            // A jump to a register's address (JR/JALR) or a mid-program entry:
+            // into a block with entry_clean assumptions, dispatch its safe copy
+            // (which clamps unknown inputs and chains right back into the fast
+            // entry_clean blocks on exit) instead of falling back to Interpret.
             if (state.jumped) {
                 state.jumped = false;
-                if (program->knows) {
-                    const u32 pc = state.pc & u32(micro.size() - 1);
-                    const u32* end = program->starts + program->block_count;
-                    const u32* at = std::lower_bound(program->starts, end, pc);     // (in order of address)
-                    if (at != end && *at == pc && program->knows[at - program->starts]) {
+                if (KnowsAt(program, pc_masked)) {
+                    const bool has_safe = (fast && program->fast_blocks) ? (program->fast_safe_blocks != nullptr)
+                                                                         : (program->safe_blocks != nullptr);
+                    if (has_safe) {
+                        block = safe_table[pc_masked / 8];
+                    } else {
                         state.interpret = true;
                         break;
                     }
                 }
             }
-            const VuBlock block = table[(state.pc & u32(micro.size() - 1)) / 8];
+            if (!block) block = table[pc_masked / 8];
             if (!block) break;
             const u64 at = state.count;
             if (g_block_times) {
@@ -2210,6 +2282,10 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
         if (state.pc == started && state.count == before) break;     // nothing taken
     }
     return ran;
+}
+
+bool Vu::RunJit(VuRunState& state, u64 limit) {
+    return VuJitRun(*this, state, limit);
 }
 
 void Vu::Interpret(VuRunState& state, u64 limit) {

@@ -1415,37 +1415,90 @@ def generate_files(programs: list, what: str, single: str = None) -> dict:
         unsafe = frozenset(start for start, known in known_clean_at.items() if known)
         for block in blocks:
             names.append((block[0], "%sBlock%04X" % (name, block[0])))
+        safe_tables = {}
+        actual_unsafe = set()
         for variant, dropped in [("", frozenset())] + ([("Fast", drops)] if fast else []):
             chain = Chain({b[0]: "%sBlock%04X%s" % (name, b[0], variant) for b in blocks}, by_start, pairs)
+            normal_bodies = {}
             work = [(b[0], None, chain[b[0]]) for b in blocks]
             while work:
                 start, entry, block_name = work.pop(0)
                 code = emit_block(block_name, by_start[start], pairs, mask, dropped, chain, quiet,
                                   no_status=variant == "Fast", entry=entry, entry_clean=known_clean_at[start],
                                   unsafe=unsafe)
+                if entry is None and start in unsafe:
+                    normal_bodies[start] = [line.replace(block_name, "<BLOCK>") for line in code]
                 work += chain.wanted
                 chain.wanted = []
                 if single is None and len(chunks[-1]) + len(code) > LINES_PER_FILE and chunks[-1]:
                     chunks.append([])
                 chunks[-1] += code + [""]
                 declarations.append("PS2HOST_VU_BLOCK void %s(Vu& __restrict v, VuRunState& __restrict s, std::uint64_t limit);" % block_name)
+            # Safe entry copies for indirect jumps (JR/JALR) and mid-program entries landing
+            # on entry_clean blocks: only emit a distinct copy where entry_clean actually
+            # changed the emitted code; outgoing edges still chain into the fast entry_clean blocks.
+            if unsafe:
+                safe_names = []
+                any_distinct = False
+                for pc, base_name in names:
+                    full_name = base_name + variant
+                    if pc in unsafe:
+                        safe_name = "%sSafe" % full_name
+                        safe_code = emit_block(safe_name, by_start[pc], pairs, mask, dropped, chain, quiet,
+                                               no_status=variant == "Fast", entry=None, entry_clean=frozenset(),
+                                               unsafe=unsafe)
+                        work_extra = list(chain.wanted)
+                        chain.wanted = []
+                        if [line.replace(safe_name, "<BLOCK>") for line in safe_code] != normal_bodies[pc]:
+                            any_distinct = True
+                            actual_unsafe.add(pc)
+                            safe_names.append(safe_name)
+                            if single is None and len(chunks[-1]) + len(safe_code) > LINES_PER_FILE and chunks[-1]:
+                                chunks.append([])
+                            chunks[-1] += safe_code + [""]
+                            declarations.append("PS2HOST_VU_BLOCK void %s(Vu& __restrict v, VuRunState& __restrict s, std::uint64_t limit);" % safe_name)
+                            while work_extra:
+                                estart, eentry, ename = work_extra.pop(0)
+                                ecode = emit_block(ename, by_start[estart], pairs, mask, dropped, chain, quiet,
+                                                   no_status=variant == "Fast", entry=eentry,
+                                                   entry_clean=known_clean_at[estart], unsafe=unsafe)
+                                work_extra += chain.wanted
+                                chain.wanted = []
+                                if single is None and len(chunks[-1]) + len(ecode) > LINES_PER_FILE and chunks[-1]:
+                                    chunks.append([])
+                                chunks[-1] += ecode + [""]
+                                declarations.append("PS2HOST_VU_BLOCK void %s(Vu& __restrict v, VuRunState& __restrict s, std::uint64_t limit);" % ename)
+                        else:
+                            safe_names.append(full_name)
+                    else:
+                        safe_names.append(full_name)
+                if any_distinct:
+                    safe_tables[variant] = safe_names
         tables.append("const u32 k%sCode[] = {" % name)
         tables.append(code_array(runs_of(pairs)))
         tables.append("};")
         tables.append("const u32 k%sStarts[] = {%s};" % (name, ", ".join("0x%Xu" % pc for pc, _ in names)))
         tables.append("const ps2host::VuBlock k%sBlocks[] = {%s};" % (name, ", ".join(n for _, n in names)))
-        if unsafe:
+        if actual_unsafe:
             tables.append("const std::uint8_t k%sKnows[] = {%s};" %
-                          (name, ", ".join("1" if pc in unsafe else "0" for pc, _ in names)))
+                          (name, ", ".join("1" if pc in actual_unsafe else "0" for pc, _ in names)))
         if fast:
             tables.append("const ps2host::VuBlock k%sFastBlocks[] = {%s};" %
                           (name, ", ".join(n + "Fast" for _, n in names)))
+        if "" in safe_tables:
+            tables.append("const ps2host::VuBlock k%sSafeBlocks[] = {%s};" %
+                          (name, ", ".join(safe_tables[""])))
+        if "Fast" in safe_tables:
+            tables.append("const ps2host::VuBlock k%sFastSafeBlocks[] = {%s};" %
+                          (name, ", ".join(safe_tables["Fast"])))
         tables.append("")
         for entry in entries:
-            registrations.append("    {%d, 0x%Xu, k%sCode, k%sStarts, k%sBlocks, %du, %s, %s}," %
+            registrations.append("    {%d, 0x%Xu, k%sCode, k%sStarts, k%sBlocks, %du, %s, %s, %s, %s}," %
                                  (unit, entry, name, name, name, len(names),
                                   "k%sFastBlocks" % name if fast else "nullptr",
-                                  "k%sKnows" % name if unsafe else "nullptr"))
+                                  "k%sKnows" % name if actual_unsafe else "nullptr",
+                                  "k%sSafeBlocks" % name if "" in safe_tables else "nullptr",
+                                  "k%sFastSafeBlocks" % name if "Fast" in safe_tables else "nullptr"))
     main = [HEADER % what]
     if single is not None:
         main += declarations + [""] + chunks[0]
@@ -1478,24 +1531,30 @@ def generate_files(programs: list, what: str, single: str = None) -> dict:
 
 # ---------------------------------------------------------------- the manifest
 
-def read_manifest(path: str) -> list:
+def read_manifest(paths) -> list:
     """Each line: `vu<unit> <entry> <base>:<word>,<word>...;<base>:...` (hex).
+    `paths` may be a single path string or an iterable of paths.
     Programs with the same code become one function, entered at each entry."""
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
     by_code = {}
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.split()
-            if len(parts) != 3 or not parts[0].startswith("vu"):
-                continue
-            unit, entry = int(parts[0][2:]), int(parts[1], 16)
-            pairs = {}
-            for run in parts[2].split(";"):
-                base, words = run.split(":")
-                words = [int(w, 16) for w in words.split(",")]
-                for i in range(0, len(words), 2):
-                    pairs[int(base, 16) + 4 * i] = (words[i], words[i + 1])
-            key = (unit, tuple(sorted(pairs.items())))
-            by_code.setdefault(key, (unit, set(), pairs))[1].add(entry)
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) != 3 or not parts[0].startswith("vu"):
+                    continue
+                unit, entry = int(parts[0][2:]), int(parts[1], 16)
+                pairs = {}
+                for run in parts[2].split(";"):
+                    base, words = run.split(":")
+                    words = [int(w, 16) for w in words.split(",")]
+                    for i in range(0, len(words), 2):
+                        pairs[int(base, 16) + 4 * i] = (words[i], words[i + 1])
+                key = (unit, tuple(sorted(pairs.items())))
+                by_code.setdefault(key, (unit, set(), pairs))[1].add(entry)
     return [(unit, sorted(entries), pairs) for unit, entries, pairs in by_code.values()]
 
 
@@ -1595,7 +1654,8 @@ def write_if_changed(path: str, text: str) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--manifest", help="the programs a run recorded (--vu-record)")
+    parser.add_argument("--manifest", action="append", default=[],
+                        help="the programs a run recorded (--vu-record) or static discovery found (may be repeated)")
     parser.add_argument("--corpus", action="store_true", help="random programs for the host tests")
     parser.add_argument("--count", type=int, default=300)
     parser.add_argument("--seed", type=int, default=1)
@@ -1610,8 +1670,10 @@ def main(argv=None) -> int:
         return 0
     if not args.out_dir:
         parser.error("--manifest needs --out-dir")
-    programs = read_manifest(args.manifest) if args.manifest and os.path.exists(args.manifest) else []
-    files = generate_files(programs, "%d programs from %s" % (len(programs), args.manifest or "nothing"))
+    manifests = [m for m in args.manifest if m and os.path.exists(m)]
+    programs = read_manifest(manifests)
+    source_desc = ", ".join(manifests) if manifests else "nothing"
+    files = generate_files(programs, "%d programs from %s" % (len(programs), source_desc))
     for name, text in files.items():
         write_if_changed(os.path.join(args.out_dir, name), text)
     # Blocks files a smaller set of programs no longer needs.
