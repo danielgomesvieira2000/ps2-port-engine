@@ -18,15 +18,21 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace ps2host {
 
 class Vu;
+struct VifSegmenterState;
 
 class VifStream {
 public:
+    VifStream();
+    ~VifStream();
+    VifStream(const VifStream&) = delete;
+    VifStream& operator=(const VifStream&) = delete;
     /* The VU behind this VIF (VU1 for VIF1); none drops VU traffic. */
     Vu* vu = nullptr;
     bool double_buffered = false;   /* VIF1's BASE/OFFSET/TOPS */
@@ -51,9 +57,32 @@ public:
     /* For the report: how often each command came, by name. */
     std::string Summary() const;
 
-    // Registers the EE can read (VIF1_TOP, VIF1_TOPS, ITOP, ...).
+    /* Registers the EE can read (VIF1_TOP, VIF1_TOPS, ITOP, ...). */
     std::uint32_t top = 0, tops = 0, base = 0, offset = 0, itop = 0, itops = 0, dbf = 0;
     std::uint32_t mask = 0, mode = 0, row[4] = {}, col[4] = {};
+
+    std::uint32_t cycle_length() const { return cycle_length_; }
+    std::uint32_t write_length() const { return write_length_; }
+    std::uint32_t end_pc() const { return end_pc_; }
+    void set_end_pc(std::uint32_t pc) { end_pc_ = pc; }
+
+    /* Advances VIF1 double-buffering (TOP/TOPS/DBF) and ITOP as MSCAL/MSCNT does
+       before starting a microprogram; used by native VIF1 segment handlers. */
+    void AdvanceBuffers();
+
+    /* Replays a single UNPACK directly into `vu` using the given VIF state
+       (used by the native VIF1 segmenter on decline or check mode). */
+    void ExecuteUnpack(std::uint32_t command_word, const std::uint32_t* data, std::uint32_t word_count,
+                       std::uint32_t cl, std::uint32_t wl, std::uint32_t stmod, std::uint32_t stmask,
+                       const std::uint32_t strow[4], const std::uint32_t stcol[4], std::uint32_t tops_at);
+
+    /* Whether this stream participates in native VIF1 segment interception
+       (true for Vif1(), false for standalone test/Vif0 streams unless enabled). */
+    bool allow_native_bypass = false;
+
+    /* Replays any deferred UNPACKs into `vu` data memory immediately (e.g.,
+       before direct EE reads of VU1 data memory or microcode changes). */
+    void FlushDeferred();
 
 private:
     enum class Data { None, Direct, Mpg, Unpack, Mask, Row, Col };
@@ -66,10 +95,14 @@ private:
     struct Unpack {
         std::uint32_t address = 0, format = 0, num = 0, written = 0;
         bool masked = false, unsigned_ = false;
-        std::vector<std::uint8_t> bytes;
+        std::uint8_t bytes[24] = {};
+        std::uint8_t byte_count = 0;
     } unpack_;
     std::uint64_t commands_ = 0, data_words_ = 0;
     std::array<std::uint64_t, 128> by_command_{};
+    bool has_deferred_ = false;
+    bool collecting_deferred_ = false;
+    std::unique_ptr<VifSegmenterState> segmenter_;
 
     /* Words of data an UNPACK of `num` elements in format `format` reads. */
     std::uint32_t UnpackWords(std::uint32_t format, std::uint32_t num) const;
@@ -77,11 +110,16 @@ private:
     /* A run of UNPACK's data words: whole elements straight from them while
        none is left part-read, the rest a word at a time. */
     void UnpackRun(const std::uint32_t* words, std::uint32_t count);
+    void UnpackRunFast(const std::uint8_t* bytes, std::size_t total, std::size_t& used);
     /* One element's components from its bytes, as UNPACK expands them. */
     void Element(const std::uint8_t* b, std::uint32_t c[4]) const;
     void UnpackFill();
     void WriteElement(const std::uint32_t value[4], bool from_data);
     void Start(std::uint32_t pc);
+    bool BeginUnpackCommand(std::uint32_t word);
+    VifSegmenterState& Segmenter();
+    int ResolveNativeHandle();
+    void MaterializeDeferred();
 };
 
 /* The VIF1 stream fed by stores to its FIFO, 0x10005000. */

@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "ps2host/run.h"
+#include "ps2host/vif.h"
 #include "ps2host/vu.h"
 #include "ps2rt/generated.h"
 
@@ -102,6 +103,7 @@ u64 Memory::Read(u32 address, u32 size) {
         if (status && Vif1Guess(address, &guess)) return guess;
         JoinVif1("read", address);
     }
+    if (address - 0x1100C000u < 0x4000u && !OnVif1Worker()) Vif1().FlushDeferred();
     u8* bytes = Translate(address, size);
     if (!bytes) throw MemoryFault{address, false};
     u64 value = 0;
@@ -135,6 +137,7 @@ void Memory::Write(u32 address, u64 value, u32 size) {
     address = Physical(address);
     // VIF1's FIFO excepted: a quadword stored there goes to the worker in turn (devices.cpp).
     if (Vif1Busy() && Vif1Sees(address, true) && address - 0x10005000u >= 0x1000u) JoinVif1("write", address);
+    if (address - 0x1100C000u < 0x4000u && !OnVif1Worker()) Vif1().FlushDeferred();
     // Into VU0's or VU1's instruction memory: their compiled programs are
     // compared with it again (Vu::MicroWritten).
     if (address - 0x11000000u < 0x10000u && ((address >> 14) & 1) == 0) {

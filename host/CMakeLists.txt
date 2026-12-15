@@ -40,6 +40,7 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/cdvd.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/fileio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vif.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/vif_native.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dma.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/loadfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dbc.cpp

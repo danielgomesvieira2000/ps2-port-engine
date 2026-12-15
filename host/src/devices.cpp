@@ -259,7 +259,7 @@ struct ChainCopy {
 std::mutex g_chain_pool_lock;
 std::vector<ChainCopy*> g_chain_pool;
 
-std::shared_ptr<ChainCopy> NewChainCopy() {
+ChainCopy* AcquireChainCopy() {
     ChainCopy* copy = nullptr;
     {
         std::lock_guard<std::mutex> hold(g_chain_pool_lock);
@@ -275,11 +275,14 @@ std::shared_ptr<ChainCopy> NewChainCopy() {
     }
     copy->words.clear();            // (the capacity stays)
     copy->runs.clear();
-    return std::shared_ptr<ChainCopy>(copy, [](ChainCopy* done) {
-        std::lock_guard<std::mutex> hold(g_chain_pool_lock);
-        if (g_chain_pool.size() < 16) g_chain_pool.push_back(done);
-        else delete done;
-    });
+    return copy;
+}
+
+void ReleaseChainCopy(ChainCopy* done) {
+    if (!done) return;
+    std::lock_guard<std::mutex> hold(g_chain_pool_lock);
+    if (g_chain_pool.size() < 16) g_chain_pool.push_back(done);
+    else delete done;
 }
 
 // The words copied for VIF1's worker (Walk), for the frames line.
@@ -334,42 +337,29 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
     auto to_vif = [](VifStream& vif) {
         return [&vif](const u32* words, u32 count, u32 from) { vif.Words(words, count, from); };
     };
-    DmaBlockSink sink = [](const u32*, u32, u32) {};
-    if (ch.base == 0x10008000u) sink = to_vif(Vif0());
-    if (ch.base == 0x10009000u) sink = to_vif(Vif1());
-    if (ch.base == 0x1000A000u) sink = Path3;
     // With VIF1's worker, VIF1's and the GIF's words are copied as the chain
     // is walked and handed to it in a command (the transfer ends here, as on
     // the console its data is taken).
-    const bool queued = Vif1Async() && (ch.base == 0x10009000u || ch.base == 0x1000A000u);
-    auto copy = queued ? NewChainCopy() : nullptr;
-    if (queued)
-        sink = [copy](const u32* words, u32 count, u32 from) {
-            copy->words.insert(copy->words.end(), words, words + count);
-            copy->runs.emplace_back(count, from);
-            g_chain_words += count;
-        };
+    const bool gif = ch.base == 0x1000A000u, vif1 = ch.base == 0x10009000u;
+    const bool queued = Vif1Async() && (vif1 || gif);
+    std::unique_ptr<ChainCopy, decltype(&ReleaseChainCopy)> copy(
+        queued ? AcquireChainCopy() : nullptr, &ReleaseChainCopy);
     // A VIF1 chain a filter takes (SetVif1ChainFilter): walked whole first,
     // filtered, then sent as the filter left it.
-    const bool filtered = g_vif1_filter && ch.base == 0x10009000u;
+    const bool filtered = g_vif1_filter && vif1;
     static thread_local Vif1Chain chain;        // (its room kept: a scene's list is megabytes)
-    chain.words.clear();
-    chain.runs.clear();
-    DmaBlockSink send = sink;
-    if (filtered)
-        sink = [](const u32* words, u32 count, u32 from) {
-            chain.words.insert(chain.words.end(), words, words + count);
-            chain.runs.emplace_back(count, from);
-        };
     char text[160] = "";
     try {
         Timed timed(Section::Dma);      // (VU1 and the GS, which it drives, timed apart)
         // The GIF takes no chain tags (TTE): dma.h.
-        const bool tags = ch.base != 0x1000A000u;
-        const DmaOutcome outcome = SendDmaBlocks(state, sink, 1u << 16, tags);
+        const bool tags = !gif;
+        DmaOutcome outcome;
         if (filtered) {
+            chain.words.clear();
+            chain.runs.clear();
+            outcome = CollectDmaChain(state, chain.words, chain.runs, 1u << 16, tags);
             g_vif1_filter(chain);
-            if (queued && copy->words.empty()) {
+            if (queued) {
                 // The worker's copy is the chain as filtered: taken, not copied.
                 g_chain_words += chain.words.size();
                 copy->words.swap(chain.words);
@@ -377,26 +367,25 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
             } else {
                 const u32* at = chain.words.data();
                 for (const auto& [count, from] : chain.runs) {
-                    send(at, count, from);
+                    Vif1().Words(at, count, from);
                     at += count;
                 }
             }
+        } else if (queued) {
+            outcome = CollectDmaChain(state, copy->words, copy->runs, 1u << 16, tags);
+            g_chain_words += copy->words.size();
+        } else {
+            DmaBlockSink sink = [](const u32*, u32, u32) {};
+            if (ch.base == 0x10008000u) sink = to_vif(Vif0());
+            else if (vif1) sink = to_vif(Vif1());
+            else if (gif) sink = Path3;
+            outcome = SendDmaBlocks(state, sink, 1u << 16, tags);
         }
         if (describe)
             std::snprintf(text, sizeof text, "%llu quadwords, %u tags%s",
                       static_cast<unsigned long long>(outcome.quadwords), outcome.tags,
                       outcome.ended ? "" : ", stopped: the chain does not end");
-        const bool gif = ch.base == 0x1000A000u, vif1 = ch.base == 0x10009000u;
         const u64 quadwords = outcome.quadwords;
-        auto fifo = [gif, quadwords] {
-            if (gif && (*Register(kGifStat) & kGifStatM3P))
-                *Register(kGifStat) = (*Register(kGifStat) & ~kGifStatFqc) | (HeldInFifo(quadwords) << kGifStatFqcShift);
-        };
-        auto learn = [vif1] {
-            if (!vif1) return;
-            g_gif_after_vif1 = *Register(kGifStat);
-            g_gif_after_known = true;
-        };
         if (Shadowing() && (gif || vif1)) {
             GifShadowFromMemory();
             g_guessed_last = 0;             // a read from here on asks again
@@ -407,19 +396,41 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
             }
         }
         if (queued) {
-            Vif1Run([copy, gif, fifo, learn] {
-                const u32* at = copy->words.data();
-                for (const auto& [count, from] : copy->runs) {
-                    if (gif) Path3Kept(at, count, from, copy);
-                    else Vif1().Words(at, count, from);
-                    at += count;
+            ChainCopy* raw = copy.release();
+            Vif1Run([raw, gif, quadwords] {
+                const u32* at = raw->words.data();
+                if (!gif) {
+                    for (const auto& [count, from] : raw->runs) {
+                        Vif1().Words(at, count, from);
+                        at += count;
+                    }
+                    ReleaseChainCopy(raw);
+                    g_gif_after_vif1 = *Register(kGifStat);
+                    g_gif_after_known = true;
+                } else if (!g_path3_masked && g_path3_held.empty()) {
+                    for (const auto& [count, from] : raw->runs) {
+                        GsWords(3, at, count, from);
+                        at += count;
+                    }
+                    ReleaseChainCopy(raw);
+                } else {
+                    std::shared_ptr<ChainCopy> held(raw, &ReleaseChainCopy);
+                    for (const auto& [count, from] : held->runs) {
+                        Path3Kept(at, count, from, held);
+                        at += count;
+                    }
+                    if (*Register(kGifStat) & kGifStatM3P)
+                        *Register(kGifStat) = (*Register(kGifStat) & ~kGifStatFqc) |
+                                              (HeldInFifo(quadwords) << kGifStatFqcShift);
                 }
-                fifo();
-                learn();
             });
         } else {
-            fifo();
-            learn();
+            if (gif && (*Register(kGifStat) & kGifStatM3P))
+                *Register(kGifStat) = (*Register(kGifStat) & ~kGifStatFqc) | (HeldInFifo(quadwords) << kGifStatFqcShift);
+            if (vif1) {
+                g_gif_after_vif1 = *Register(kGifStat);
+                g_gif_after_known = true;
+            }
         }
     } catch (const MemoryFault& fault) {
         std::snprintf(text, sizeof text, "stopped: read outside memory at 0x%08X", unsigned(fault.address));
@@ -900,7 +911,15 @@ void InstallDevices() {
     Vif1().on_direct = [](u32 word) { GsWord(2, word); };
     Vif1().on_direct_block = [](const u32* words, u32 count, u32 from) {
         if (!g_path2_filter || from == gs::Gs::kNoSource) return GsWords(2, words, count, from);
-        static std::vector<u32> copy;
+        if (OnVif1Worker()) {
+            // On the worker thread `words` lives in our exclusively owned ChainCopy buffer
+            // (never guest RAM), so the filter can rewrite in place without an extra copy.
+            u32* mutable_words = const_cast<u32*>(words);
+            g_path2_filter(mutable_words, count, from);
+            GsWords(2, mutable_words, count, from);
+            return;
+        }
+        static thread_local std::vector<u32> copy;
         copy.assign(words, words + count);
         g_path2_filter(copy.data(), count, from);
         GsWords(2, copy.data(), count, from);

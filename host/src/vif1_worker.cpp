@@ -29,18 +29,19 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "ps2host/iop_vm.h"
 #include "ps2host/profile.h"
 #include "ps2host/timeline.h"
 #include "ps2host/run.h"
+#include "ps2host/vif.h"
 
 namespace ps2host {
 
@@ -56,42 +57,63 @@ struct Worker {
     std::thread thread;
     std::mutex mutex;
     std::condition_variable wake, drained;
-    std::deque<std::function<void()>> queue;
+    std::vector<std::function<void()>> queue, batch;
     bool stop = false;
+    bool sleeping = false;                  // guarded by mutex: only notify wake when true
     std::atomic<std::size_t> pending{0};    // queued or running
+    std::atomic<std::uint32_t> waiters{0};  // EE waiting on drained
     std::atomic<int> frames{0};             // frame ends queued or running (Vif1RunFrame)
     std::exception_ptr failed;
     std::atomic<u64> busy_us{0};            // --frame-times: the worker's working time
+
+    Worker() {
+        queue.reserve(256);
+        batch.reserve(256);
+    }
+
+    void NotifyDrainedIfWaiting() {
+        if (waiters.load(std::memory_order_seq_cst) != 0) {
+            std::lock_guard<std::mutex> lock(mutex);
+            drained.notify_all();
+        }
+    }
 
     void Run() {
         t_on_worker = true;
         FastThread();
         if (SampleVif1Thread()) StartSampler();
         for (;;) {
-            std::function<void()> command;
+            batch.clear();
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                wake.wait(lock, [&] { return stop || !queue.empty(); });
-                if (queue.empty()) return;          // stopping, all run
-                command = std::move(queue.front());
-                queue.pop_front();
+                if (queue.empty()) {
+                    if (stop) return;
+                    sleeping = true;
+                    wake.wait(lock, [&] { return stop || !queue.empty(); });
+                    sleeping = false;
+                    if (queue.empty()) return;          // stopping, all run
+                }
+                batch.swap(queue);
             }
+            const std::size_t count = batch.size();
             const auto began = std::chrono::steady_clock::now();
-            try {
-                if (!failed) command();
-            } catch (...) {
-                failed = std::current_exception();
+            for (std::size_t i = 0; i < count; ++i) {
+                try {
+                    if (!failed) batch[i]();
+                } catch (...) {
+                    failed = std::current_exception();
+                }
+                // Release captured resources (e.g., pooled buffers) promptly while keeping capacity.
+                batch[i] = nullptr;
             }
             const auto ended = std::chrono::steady_clock::now();
-            busy_us += u64(std::chrono::duration_cast<std::chrono::microseconds>(ended - began).count());
+            busy_us.fetch_add(u64(std::chrono::duration_cast<std::chrono::microseconds>(ended - began).count()),
+                              std::memory_order_relaxed);
             if (timeline::On())
                 timeline::Span("busy", u64(std::chrono::duration_cast<std::chrono::nanoseconds>(began.time_since_epoch()).count()),
                                u64(std::chrono::duration_cast<std::chrono::nanoseconds>(ended.time_since_epoch()).count()));
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                --pending;
-            }
-            drained.notify_all();
+            pending.fetch_sub(count, std::memory_order_seq_cst);
+            NotifyDrainedIfWaiting();
         }
     }
 };
@@ -167,15 +189,18 @@ void Vif1Run(std::function<void()> command) {
     }
     Worker& w = *g_worker;
     std::unique_lock<std::mutex> lock(w.mutex);
-    if (w.pending.load() >= kMaxQueued) {
+    if (w.pending.load(std::memory_order_acquire) >= kMaxQueued) {
         Timed timed(Section::GsWait);
         Waited waited{g_full_us};
-        w.drained.wait(lock, [&] { return w.pending.load() < kMaxQueued / 2; });
+        w.waiters.fetch_add(1, std::memory_order_seq_cst);
+        w.drained.wait(lock, [&] { return w.pending.load(std::memory_order_seq_cst) < kMaxQueued / 2; });
+        w.waiters.fetch_sub(1, std::memory_order_relaxed);
     }
-    ++w.pending;
+    w.pending.fetch_add(1, std::memory_order_relaxed);
     w.queue.push_back(std::move(command));
+    const bool need_wake = w.sleeping;
     lock.unlock();
-    w.wake.notify_one();
+    if (need_wake) w.wake.notify_one();
 }
 
 void Vif1RunFrame(std::function<void()> command) {
@@ -192,12 +217,13 @@ void Vif1RunFrame(std::function<void()> command) {
     // a GPU behind its pictures held the EE here for 90 ms at a time, and the
     // sound ran dry (a crackle).
     constexpr int kFramesBehind = 2;
-    if (w.frames.load() >= kFramesBehind) {
+    if (w.frames.load(std::memory_order_acquire) >= kFramesBehind) {
         Timed timed(Section::GsWait);
         Waited waited{g_frame_wait_us};
         std::unique_lock<std::mutex> lock(w.mutex);
+        w.waiters.fetch_add(1, std::memory_order_seq_cst);
         while (!w.drained.wait_for(lock, std::chrono::milliseconds(2),
-                                   [&] { return w.frames.load() < kFramesBehind; })) {
+                                   [&] { return w.frames.load(std::memory_order_seq_cst) < kFramesBehind; })) {
             lock.unlock();
             KeepWindowAnswering();
             {
@@ -206,11 +232,13 @@ void Vif1RunFrame(std::function<void()> command) {
             }
             lock.lock();
         }
+        w.waiters.fetch_sub(1, std::memory_order_relaxed);
     }
-    ++w.frames;
+    w.frames.fetch_add(1, std::memory_order_relaxed);
     Vif1Run([&w, command = std::move(command)] {
         command();
-        --w.frames;
+        w.frames.fetch_sub(1, std::memory_order_seq_cst);
+        w.NotifyDrainedIfWaiting();
     });
 }
 
@@ -238,14 +266,19 @@ void LogJoin(const char* why, u32 address, u64 us) {
 }  // namespace
 
 void JoinVif1(const char* why, u32 address) {
-    if (!g_worker || t_on_worker) return;
+    if (!g_worker || t_on_worker) {
+        Vif1().FlushDeferred();
+        return;
+    }
     Worker& w = *g_worker;
     if (w.pending.load(std::memory_order_acquire) != 0) {
         Timed timed(Section::GsWait);
         const auto began = std::chrono::steady_clock::now();
         {
             std::unique_lock<std::mutex> lock(w.mutex);
-            w.drained.wait(lock, [&] { return w.pending.load() == 0; });
+            w.waiters.fetch_add(1, std::memory_order_seq_cst);
+            w.drained.wait(lock, [&] { return w.pending.load(std::memory_order_seq_cst) == 0; });
+            w.waiters.fetch_sub(1, std::memory_order_relaxed);
         }
         const u64 us = u64(std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now() - began).count());
@@ -254,6 +287,7 @@ void JoinVif1(const char* why, u32 address) {
         if (log) LogJoin(why, address, us);
     }
     Rethrow(w);
+    Vif1().FlushDeferred();
 }
 
 }  // namespace ps2host

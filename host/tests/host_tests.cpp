@@ -36,6 +36,7 @@
 #include "ps2host/mc2.h"
 #include "ps2host/memory.h"
 #include "ps2host/vif.h"
+#include "ps2host/vif_native.h"
 #include "ps2host/path3.h"
 #include "ps2host/texture_pack.h"
 #include "ps2host/vu.h"
@@ -485,6 +486,413 @@ void DmaChainsAreWalked() {
 }
 
 // Every format's layout maps a page's pixels onto distinct bytes (nibbles).
+void DmaFastMatchesReferenceAndCoalesces() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const u32 base = 0x00240000u;
+    const u32 ref_buf = 0x00250000u;
+    const u32 sub1 = 0x00260000u;
+    const u32 sub2 = 0x00261000u;
+    const u32 next_buf = 0x00262000u;
+
+    // Populate reference buffers (two adjacent 2-qword ref payloads + a scratchpad payload).
+    for (u32 i = 0; i < 16; ++i) m.Write(ref_buf + 4 * i, 0x3000u + i, 4);
+    for (u32 i = 0; i < 4; ++i) m.Write(0x70001000u + 4 * i, 0x7000u + i, 4);
+
+    // Build a chain exercising cnt (qwc=2, TTE), cnt (qwc=0, TTE), ref+ref (adjacent),
+    // call -> sub1 (cnt + call -> sub2 -> ret) -> ret -> next -> SPR ref -> refe.
+    // base+0x00: cnt, qwc=2, TTE={0x11110001, 0x11110002}, payload at +0x10..+0x2F
+    PutTag(base + 0x00, 2, 1, 0, 0x11110001u, 0x11110002u);
+    for (u32 i = 0; i < 8; ++i) m.Write(base + 0x10 + 4 * i, 0x1000u + i, 4);
+    // base+0x30: cnt, qwc=0, TTE={0x11110003, 0x11110004}
+    PutTag(base + 0x30, 0, 1, 0, 0x11110003u, 0x11110004u);
+    // base+0x40: ref, qwc=2 at ref_buf, TTE={0x22220001, 0x22220002}
+    PutTag(base + 0x40, 2, 3, ref_buf, 0x22220001u, 0x22220002u);
+    // base+0x50: refs, qwc=2 at ref_buf+0x20 (contiguous with previous ref!), TTE={0x22220003, 0x22220004}
+    PutTag(base + 0x50, 2, 4, ref_buf + 0x20, 0x22220003u, 0x22220004u);
+    // base+0x60: call sub1, qwc=1 inline payload
+    PutTag(base + 0x60, 1, 5, sub1, 0x33330001u, 0x33330002u);
+    for (u32 i = 0; i < 4; ++i) m.Write(base + 0x70 + 4 * i, 0x4000u + i, 4);
+    // base+0x80 (return target of sub1): next -> next_buf, qwc=1
+    PutTag(base + 0x80, 1, 2, next_buf, 0x44440001u, 0x44440002u);
+    for (u32 i = 0; i < 4; ++i) m.Write(base + 0x90 + 4 * i, 0x5000u + i, 4);
+
+    // sub1+0x00: call sub2, qwc=0
+    PutTag(sub1 + 0x00, 0, 5, sub2, 0x55550001u, 0x55550002u);
+    // sub1+0x10: ret, qwc=1
+    PutTag(sub1 + 0x10, 1, 6, 0, 0x55550003u, 0x55550004u);
+    for (u32 i = 0; i < 4; ++i) m.Write(sub1 + 0x20 + 4 * i, 0x6000u + i, 4);
+
+    // sub2+0x00: ret, qwc=0
+    PutTag(sub2 + 0x00, 0, 6, 0, 0x66660001u, 0x66660002u);
+
+    // next_buf+0x00: refe from SPR (bit 31 set -> 0x80001000), qwc=1
+    PutTag(next_buf + 0x00, 1, 0, 0x80001000u, 0x77770001u, 0x77770002u);
+
+    auto same_state = [](const ps2host::DmaChannelState& a, const ps2host::DmaChannelState& b) {
+        return a.chcr == b.chcr && a.madr == b.madr && a.qwc == b.qwc &&
+               a.tadr == b.tadr && a.asr0 == b.asr0 && a.asr1 == b.asr1;
+    };
+
+    for (bool tte : {true, false}) {
+        const u32 chcr = 0x105u | (tte ? 0x40u : 0u);
+        ps2host::DmaChannelState ch_ref{chcr, 0, 0, base, 0, 0};
+        ps2host::DmaChannelState ch_fast = ch_ref;
+        ps2host::DmaChannelState ch_col = ch_ref;
+
+        std::vector<std::pair<u32, u32>> ref_stream, fast_stream, col_stream;
+        u32 ref_calls = 0, fast_calls = 0;
+        const ps2host::DmaOutcome out_ref = ps2host::SendDmaBlocksReference(
+            ch_ref, [&](const u32* w, u32 n, u32 from) {
+                ++ref_calls;
+                for (u32 i = 0; i < n; ++i) ref_stream.emplace_back(w[i], from + 4 * i);
+            }, 1u << 16, true);
+        const ps2host::DmaOutcome out_fast = ps2host::SendDmaBlocks(
+            ch_fast, [&](const u32* w, u32 n, u32 from) {
+                ++fast_calls;
+                for (u32 i = 0; i < n; ++i) fast_stream.emplace_back(w[i], from + 4 * i);
+            }, 1u << 16, true);
+        std::vector<u32> col_words;
+        std::vector<std::pair<u32, u32>> col_runs;
+        const ps2host::DmaOutcome out_col = ps2host::CollectDmaChain(ch_col, col_words, col_runs, 1u << 16, true);
+        const u32* at = col_words.data();
+        for (const auto& [n, from] : col_runs) {
+            for (u32 i = 0; i < n; ++i) col_stream.emplace_back(at[i], from + 4 * i);
+            at += n;
+        }
+
+        Check(ref_stream == fast_stream && ref_stream == col_stream,
+              tte ? "fast DMA and CollectDmaChain match reference word-for-word and address-for-address (TTE=1)"
+                  : "fast DMA and CollectDmaChain match reference word-for-word and address-for-address (TTE=0)");
+        Check(same_state(ch_ref, ch_fast) && same_state(ch_ref, ch_col),
+              "fast DMA leaves identical channel registers as reference");
+        Check(out_ref.ended == out_fast.ended && out_ref.tags == out_fast.tags && out_ref.quadwords == out_fast.quadwords &&
+              out_ref.ended == out_col.ended && out_ref.tags == out_col.tags && out_ref.quadwords == out_col.quadwords,
+              "fast DMA reports identical outcome as reference");
+        const bool dma_fast_on = [] {
+            const char* e = std::getenv("PS2HOST_DMA_FAST");
+            return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
+        }();
+        if (tte && dma_fast_on) {
+            Check(fast_calls < ref_calls, "fast DMA coalesces inline TTE+payload tags into fewer callbacks");
+        } else if (!tte) {
+            Check(col_runs.size() < ref_calls, "CollectDmaChain coalesces adjacent ref runs");
+        }
+    }
+}
+
+void VifSimdUnpackMatchesWordByWordExhaustively() {
+    std::vector<u32> stream;
+    u32 seed = 0x13579BDFu;
+    auto rng = [&] { return seed = seed * 1664525u + 1013904223u; };
+
+    // All 13 valid UNPACK formats with their element byte size.
+    const std::pair<u32, u32> formats[] = {
+        {0x0, 4},  {0x1, 2}, {0x2, 1},  // S-32, S-16, S-8
+        {0x4, 8},  {0x5, 4}, {0x6, 2},  // V2-32, V2-16, V2-8
+        {0x8, 12}, {0x9, 6}, {0xA, 3},  // V3-32, V3-16, V3-8
+        {0xC, 16}, {0xD, 8}, {0xE, 4},  // V4-32, V4-16, V4-8
+        {0xF, 2},                       // V4-5
+    };
+    const std::pair<u32, u32> cycles[] = {
+        {1, 1},  // dense
+        {3, 1},  // single-element stride (interleaved attributes)
+        {4, 1},  // single-element stride 4
+        {5, 2},  // multi-element skipping
+        {2, 4},  // filling writes (WL > CL)
+    };
+
+    // Inline NOP padding + STROW + STCOL + STMASK.
+    for (int i = 0; i < 5; ++i) stream.push_back(0x00000000u);
+    stream.push_back(0x30000000u);  // STROW
+    stream.push_back(0x47800000u);
+    stream.push_back(0x00012345u);
+    stream.push_back(0xFFFF0000u);
+    stream.push_back(0x3F800000u);  // 1.0f in w
+    stream.push_back(0x31000000u);  // STCOL
+    stream.push_back(0x10101010u);
+    stream.push_back(0x20202020u);
+    stream.push_back(0x30303030u);
+    stream.push_back(0x40404040u);
+
+    u32 addr = 0x3F8u;  // start near end of 1024-quad VU1 memory to exercise wrap-around
+    for (u32 stmod : {0u, 1u, 2u}) {
+        stream.push_back(0x05000000u | stmod);
+        for (u32 mask_case = 0; mask_case < 3; ++mask_case) {
+            const bool masked = (mask_case != 0);
+            if (mask_case == 1) {
+                stream.push_back(0x20000000u);
+                stream.push_back(0x40404040u);  // common w = row[3] fast path
+            } else if (mask_case == 2) {
+                stream.push_back(0x20000000u);
+                stream.push_back(0xE4B1D872u);  // all 4 mask actions mixed
+            }
+            for (const auto& [cl, wl] : cycles) {
+                stream.push_back(0x01000000u | (wl << 8) | cl);
+                for (const auto& [fmt, elem_bytes] : formats) {
+                    for (bool usn : {false, true}) {
+                        // Vary element count including odd sizes and wrap-around lengths.
+                        const u32 num = 7u + (rng() % 11u);
+                        u32 data_elems = num;
+                        if (wl > cl) {
+                            const u32 part = num % wl;
+                            data_elems = cl * (num / wl) + (part < cl ? part : cl);
+                        }
+                        const u32 words = (data_elems * elem_bytes + 3u) / 4u;
+                        const u32 cmd = (masked ? 0x70u : 0x60u) | fmt;
+                        stream.push_back((cmd << 24) | (num << 16) | (usn ? 0x4000u : 0u) | (addr & 0x3FFu));
+                        for (u32 w = 0; w < words; ++w) stream.push_back(rng());
+                        // Add a couple NOPs between commands.
+                        if ((rng() & 3u) == 0) {
+                            stream.push_back(0);
+                            stream.push_back(0);
+                        }
+                        addr = (addr + 13u) & 0x3FFu;
+                    }
+                }
+            }
+        }
+    }
+
+    ps2host::Vu vu_ref(1), vu_bulk(1), vu_chunk3(1), vu_chunk7(1);
+    // Pre-fill VU1 data memory with deterministic non-zero pattern to verify V3 w-preservation & write-protect.
+    for (u32 q = 0; q < 1024; ++q) {
+        for (u32 f = 0; f < 4; ++f) {
+            const u32 v = 0xA5000000u | (q << 4) | f;
+            vu_ref.Quad(q)[f] = v;
+            vu_bulk.Quad(q)[f] = v;
+            vu_chunk3.Quad(q)[f] = v;
+            vu_chunk7.Quad(q)[f] = v;
+        }
+    }
+    ps2host::VifStream s_ref, s_bulk, s_chunk3, s_chunk7;
+    s_ref.vu = &vu_ref;
+    s_bulk.vu = &vu_bulk;
+    s_chunk3.vu = &vu_chunk3;
+    s_chunk7.vu = &vu_chunk7;
+
+    for (u32 w : stream) s_ref.Word(w);
+    s_bulk.Words(stream.data(), u32(stream.size()), 0);
+    for (std::size_t i = 0; i < stream.size(); i += 3)
+        s_chunk3.Words(stream.data() + i, u32(std::min<std::size_t>(3, stream.size() - i)), 0);
+    for (std::size_t i = 0; i < stream.size(); i += 7)
+        s_chunk7.Words(stream.data() + i, u32(std::min<std::size_t>(7, stream.size() - i)), 0);
+
+    Check(std::memcmp(vu_bulk.Quad(0), vu_ref.Quad(0), 1024 * 16) == 0,
+          "SIMD UNPACK (contiguous run) matches scalar word-by-word across all 13 formats, STMOD 0/1/2, masks, and cycles");
+    Check(std::memcmp(vu_chunk3.Quad(0), vu_ref.Quad(0), 1024 * 16) == 0,
+          "SIMD UNPACK (3-word chunks) matches scalar word-by-word");
+    Check(std::memcmp(vu_chunk7.Quad(0), vu_ref.Quad(0), 1024 * 16) == 0,
+          "SIMD UNPACK (7-word chunks) matches scalar word-by-word");
+    Check(std::memcmp(s_bulk.row, s_ref.row, sizeof s_ref.row) == 0 &&
+          s_bulk.commands() == s_ref.commands() && s_bulk.data_words() == s_ref.data_words(),
+          "SIMD VIF stream preserves STROW accumulation and command/word counts");
+}
+
+void VifNativeSegmenterBypassesDeclinesAndChecks() {
+    // Microprogram: reads quadword at TOP+0 (vi1 = xtop), doubles vf1, stores GIFtag+data
+    // at quadword 8..9 (using quadword 0 as template GIFtag), and XGKICKs quadword 8.
+    // 0: xtop vi1                       1: lq.xyzw vf1, 0(vi1)
+    // 2: add.xyzw vf2, vf1, vf1         3: lq.xyzw vf3, 0(vi0)
+    // 4: sq.xyzw vf3, 8(vi0)            5: sq.xyzw vf2, 9(vi0)
+    // 6: iaddiu vi2, vi0, 8             7: xgkick vi2 [E]          8: nop
+    constexpr u32 kNopU = 0x000002FFu, kNopL = 0x8000033Cu, kEnd = 0x40000000u;
+    const u32 micro_words[] = {
+        0x800106BCu, kNopU,          // 0: xtop vi1
+        0x01E10800u, kNopU,          // 1: lq.xyzw vf1, 0(vi1)
+        kNopL,       0x01E108A8u,    // 2: add.xyzw vf2, vf1, vf1
+        0x01E30000u, kNopU,          // 3: lq.xyzw vf3, 0(vi0)
+        0x03E01808u, kNopU,          // 4: sq.xyzw vf3, 8(vi0)
+        0x03E01009u, kNopU,          // 5: sq.xyzw vf2, 9(vi0)
+        0x10020008u, kNopU,          // 6: iaddiu vi2, vi0, 8
+        0x800016FCu, kNopU | kEnd,   // 7: xgkick vi2 [E]
+        kNopL,       kNopU,          // 8: delay slot
+    };
+    const std::size_t micro_bytes = sizeof(micro_words);
+
+    auto fbits = [](float x) { u32 u; std::memcpy(&u, &x, 4); return u; };
+
+    struct TestCtx {
+        const u32* expect_micro = nullptr;
+        std::size_t expect_bytes = 0;
+        bool decline = false;
+        const u32* last_span_ptr = nullptr;
+        u32 last_unpack_count = 0;
+    };
+    static TestCtx ctx;
+    ctx = TestCtx{micro_words, micro_bytes, false, nullptr, 0};
+
+    ps2host::VifNativeProgram prog{};
+    prog.name = "test_vif_native";
+    prog.holds = [](const ps2host::Vu& vu) -> bool {
+        return std::memcmp(vu.micro.data(), ctx.expect_micro, ctx.expect_bytes) == 0;
+    };
+    // Keep non-FLG header UNPACK (addr 0: GIFtag template) eager in vu.data;
+    // defer FLG double-buffer vertex UNPACKs for zero-copy native bypass!
+    prog.should_defer = [](const ps2host::VifUnpackInfo& info) -> bool {
+        return info.flg;
+    };
+    prog.run = [](const ps2host::VifSegment& seg, ps2host::Vu& vu, ps2host::VifStream&, u32 pc) -> bool {
+        if (ctx.decline) return false;
+        ctx.last_unpack_count = u32(seg.unpacks.size());
+        if (seg.unpacks.empty() || !seg.unpacks[0].data) return false;
+        ctx.last_span_ptr = seg.unpacks[0].data;
+        // Read raw V4-32 float vertex straight from DMA buffer (without VU data unpack),
+        // double it, emit GIFtag (from vu.Quad(0)) + doubled quadword directly to kick sink.
+        u32 packet[8];
+        std::memcpy(packet, vu.Quad(0), 16);
+        for (int i = 0; i < 4; ++i) {
+            float v;
+            std::memcpy(&v, &seg.unpacks[0].data[i], 4);
+            v = v + v;
+            std::memcpy(&packet[4 + i], &v, 4);
+        }
+        if (vu.on_kick_block) vu.on_kick_block(packet, 8);
+        else if (vu.on_kick) {
+            vu.on_kick(u64(packet[0]) | (u64(packet[1]) << 32), u64(packet[2]) | (u64(packet[3]) << 32));
+            vu.on_kick(u64(packet[4]) | (u64(packet[5]) << 32), u64(packet[6]) | (u64(packet[7]) << 32));
+        }
+        vu.resume = pc + 9 * 8;
+        return true;
+    };
+
+    const ps2host::VifNativeMode saved_mode = ps2host::GetVifNativeMode();
+    ps2host::SetVifNativeMode(ps2host::VifNativeMode::kOn);
+    const int handle = ps2host::RegisterVifNative(prog);
+
+    auto make_stream_setup = [&](std::vector<u32>& out) {
+        out.push_back(0x4A000000u | (9u << 16));  // MPG 9 pairs at 0
+        for (u32 w : micro_words) out.push_back(w);
+        out.push_back(0x03000020u);               // BASE = 0x20
+        out.push_back(0x02000040u);               // OFFSET = 0x40 (tops = 0x20, dbf = 0)
+        out.push_back(0x01000101u);               // STCYCL CL=1 WL=1
+        // Non-FLG UNPACK at addr 0: GIFtag (NLOOP=1, EOP=1, FLG=IMAGE)
+        out.push_back(0x6C010000u);
+        out.push_back(1u | (1u << 15));
+        out.push_back(2u << 26);
+        out.push_back(0u);
+        out.push_back(0u);
+    };
+
+    // 1. Build emulated reference kick for vertex (1.5, -2.25, 3.0, 4.5).
+    std::vector<u32> ref_kicked;
+    {
+        ps2host::Vu vu_emu(1);
+        ps2host::VifStream vif_emu;
+        vif_emu.vu = &vu_emu;
+        vif_emu.double_buffered = true;
+        vif_emu.allow_native_bypass = false;
+        vu_emu.on_kick_block = [&](const u32* w, u32 n) { ref_kicked.insert(ref_kicked.end(), w, w + n); };
+        std::vector<u32> words;
+        make_stream_setup(words);
+        words.push_back(0x6C018000u);  // UNPACK V4-32, num=1, FLG=1 (addr = tops+0 = 0x20)
+        words.push_back(fbits(1.5f));
+        words.push_back(fbits(-2.25f));
+        words.push_back(fbits(3.0f));
+        words.push_back(fbits(4.5f));
+        words.push_back(0x14000000u);  // MSCAL 0
+        vif_emu.Words(words.data(), u32(words.size()), 0);
+    }
+    Check(ref_kicked.size() == 8 && ref_kicked[4] == fbits(3.0f) && ref_kicked[5] == fbits(-4.5f),
+          "emulated reference VU1 run produces expected kicked GIF packet");
+
+    // 2. Native taken (intra-run zero-copy): vu.data[0x20] must stay untouched sentinel!
+    ps2host::Vu vu_nat(1);
+    ps2host::VifStream vif_nat;
+    vif_nat.vu = &vu_nat;
+    vif_nat.double_buffered = true;
+    vif_nat.allow_native_bypass = true;
+    std::vector<u32> nat_kicked;
+    vu_nat.on_kick_block = [&](const u32* w, u32 n) { nat_kicked.insert(nat_kicked.end(), w, w + n); };
+    vu_nat.Quad(0x20)[0] = 0xDEADBEEFu;
+    {
+        std::vector<u32> words;
+        make_stream_setup(words);
+        words.push_back(0x6C018000u);  // FLG=1 -> deferred at tops=0x20
+        words.push_back(fbits(1.5f));
+        words.push_back(fbits(-2.25f));
+        words.push_back(fbits(3.0f));
+        words.push_back(fbits(4.5f));
+        words.push_back(0x14000000u);  // MSCAL 0
+        vif_nat.Words(words.data(), u32(words.size()), 0);
+        const bool zero_copy = (ctx.last_span_ptr >= words.data() && ctx.last_span_ptr < words.data() + words.size());
+        Check(zero_copy, "VIF1 native segmenter passes zero-copy pointer into DMA buffer on intra-run segment");
+    }
+    Check(nat_kicked == ref_kicked, "VIF1 native bypass produces bit-exact GIF output");
+    Check(vu_nat.Quad(0x20)[0] == 0xDEADBEEFu, "VIF1 native bypass skips CPU UNPACK into VU1 data memory");
+    Check(vif_nat.top == 0x20u && vif_nat.tops == 0x60u && vif_nat.dbf == 1u,
+          "VIF1 native bypass advances double-buffer registers (TOP/TOPS/DBF)");
+
+    // 3. Cross-run staging: split UNPACK across two Words() calls and overwrite callers' buffers before MSCAL.
+    nat_kicked.clear();
+    vu_nat.Quad(0x60)[0] = 0xCAFEBABEu;
+    {
+        std::vector<u32> part1 = {0x6C018000u, fbits(1.5f), fbits(-2.25f)};
+        std::vector<u32> part2 = {fbits(3.0f), fbits(4.5f)};
+        std::vector<u32> part3 = {0x14000000u};
+        vif_nat.Words(part1.data(), u32(part1.size()), 0);
+        std::fill(part1.begin(), part1.end(), 0xFFFFFFFFu);
+        vif_nat.Words(part2.data(), u32(part2.size()), 0);
+        std::fill(part2.begin(), part2.end(), 0xFFFFFFFFu);
+        vif_nat.Words(part3.data(), u32(part3.size()), 0);
+    }
+    Check(nat_kicked == ref_kicked, "VIF1 native segmenter stages split UNPACK across runs safely");
+    Check(vu_nat.Quad(0x60)[0] == 0xCAFEBABEu, "split native bypass still skips VU1 data unpack");
+
+    // 4. Declined fallback: replays deferred UNPACK into VU1 data memory and runs emulated VU1.
+    nat_kicked.clear();
+    ctx.decline = true;
+    vu_nat.Quad(0x20)[0] = 0x12345678u;
+    {
+        const u32 seg[] = {0x6C018000u, fbits(1.5f), fbits(-2.25f), fbits(3.0f), fbits(4.5f), 0x14000000u};
+        vif_nat.Words(seg, 6, 0);
+    }
+    Check(nat_kicked == ref_kicked, "VIF1 native decline replays deferred UNPACK and runs emulated VU1 identically");
+    Check(vu_nat.Quad(0x20)[0] == fbits(1.5f), "VIF1 native decline materializes deferred UNPACK into VU1 data memory");
+
+    // 5. Check mode: runs both native and emulated, verifies exact agreement and stats.
+    nat_kicked.clear();
+    ctx.decline = false;
+    ps2host::SetVifNativeMode(ps2host::VifNativeMode::kCheck);
+    {
+        const u32 seg[] = {0x6C018000u, fbits(1.5f), fbits(-2.25f), fbits(3.0f), fbits(4.5f), 0x14000000u};
+        vif_nat.Words(seg, 6, 0);
+    }
+    ps2host::VifNativeStats stats{};
+    Check(ps2host::GetVifNativeStats(handle, &stats), "GetVifNativeStats returns handler counters");
+    Check(nat_kicked == ref_kicked && stats.taken == 3 && stats.declined == 1 &&
+          stats.agreed == 1 && stats.differed == 0 && stats.unpacks_bypassed == 3,
+          "VIF1 native check mode verifies exact agreement between native and emulated paths");
+
+    // 6. FlushDeferred materializes un-kicked deferred UNPACKs before direct EE inspection.
+    ps2host::SetVifNativeMode(ps2host::VifNativeMode::kOn);
+    vu_nat.Quad(0x20)[0] = 0x0u;
+    {
+        const u32 unpack_only[] = {0x6C018000u, fbits(7.0f), fbits(8.0f), fbits(9.0f), fbits(10.0f)};
+        vif_nat.Words(unpack_only, 5, 0);
+    }
+    Check(vu_nat.Quad(0x20)[0] == 0x0u, "un-kicked UNPACK stays deferred before FlushDeferred");
+    vif_nat.FlushDeferred();
+    Check(vu_nat.Quad(0x20)[0] == fbits(7.0f) && vu_nat.Quad(0x20)[3] == fbits(10.0f),
+          "FlushDeferred materializes pending UNPACKs into VU1 data memory");
+
+    ps2host::UnregisterVifNative(handle);
+    ps2host::SetVifNativeMode(saved_mode);
+}
+
+void Vif1WorkerOrdersBurstCleanly() {
+    ps2host::StartVif1Worker();
+    std::vector<u32> order;
+    constexpr u32 kCount = 256;
+    order.reserve(kCount);
+    for (u32 i = 0; i < kCount; ++i) {
+        ps2host::Vif1Run([&order, i] { order.push_back(i); });
+    }
+    ps2host::JoinVif1("test");
+    bool ok = (order.size() == kCount);
+    for (u32 i = 0; ok && i < kCount; ++i) ok = (order[i] == i);
+    Check(ok, "VIF1 worker batch-drains command bursts in strict FIFO order");
+}
+
 void GsLayoutsArePermutations() {
     using namespace ps2host::gs;
     struct Case { u32 psm, w, h, bw; };
@@ -3174,6 +3582,9 @@ int main() {
     WideWritesReachEveryWordsHook();
     VifSkipsDataAndAppliesMaskPath3();
     DmaChainsAreWalked();
+    DmaFastMatchesReferenceAndCoalesces();
+    VifSimdUnpackMatchesWordByWordExhaustively();
+    VifNativeSegmenterBypassesDeclinesAndChecks();
     GsLayoutsArePermutations();
     GsDrawsASprite();
     GsLoadsCluts();
@@ -3267,6 +3678,7 @@ int main() {
         ps2host::SetCustomLauncher({});
         Check(!ps2host::HasCustomLauncher(), "SetCustomLauncher({}) clears launcher");
     }
+    Vif1WorkerOrdersBurstCleanly();
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

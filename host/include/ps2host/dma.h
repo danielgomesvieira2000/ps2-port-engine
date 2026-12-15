@@ -22,6 +22,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <utility>
+#include <vector>
 
 namespace ps2host {
 
@@ -52,6 +54,19 @@ DmaOutcome SendDma(DmaChannelState& channel, const std::function<void(std::uint3
 using DmaBlockSink = std::function<void(const std::uint32_t* words, std::uint32_t count, std::uint32_t from)>;
 DmaOutcome SendDmaBlocks(DmaChannelState& channel, const DmaBlockSink& words,
                          std::uint32_t max_tags = 1u << 16, bool tags = true);
+
+/* Walks the channel directly into a flat word buffer and coalesced (count, from)
+   runs without per-tag std::function dispatch (used by devices.cpp for VIF1/GIF
+   worker submission and chain filtering). Contiguous inline TTE+payload spans
+   and adjacent runs keep exact guest `from` addresses for every word. */
+DmaOutcome CollectDmaChain(DmaChannelState& channel, std::vector<std::uint32_t>& words,
+                           std::vector<std::pair<std::uint32_t, std::uint32_t>>& runs,
+                           std::uint32_t max_tags = 1u << 16, bool tags = true);
+
+/* Reference (non-coalescing, Memory::Read per tag) walker for A/B verification
+   in tests and PS2HOST_DMA_FAST=0 fallback. */
+DmaOutcome SendDmaBlocksReference(DmaChannelState& channel, const DmaBlockSink& words,
+                                  std::uint32_t max_tags = 1u << 16, bool tags = true);
 
 }  // namespace ps2host
 

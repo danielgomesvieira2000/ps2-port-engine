@@ -78,6 +78,7 @@ public:
     /* Instruction memory was written (MPG, or a store into it): compiled
        programs are compared with it again before they next run. */
     void MicroWritten() { ++micro_generation_; }
+    u64 micro_generation() const { return micro_generation_; }
 
     /* Runs from instruction address `pc` (bytes) to the end of the program;
        returns the instruction pairs executed. Stops after `limit` regardless. */
@@ -155,6 +156,7 @@ public:
     u32* Quad(u32 address);
     /* The quadwords from `address` (as Quad takes it) to data memory's end. */
     u32 QuadsToEnd(u32 address) const { return data_mask_ + 1 - (address & data_mask_); }
+    u32 data_mask() const { return data_mask_; }
 
 private:
     friend struct VuCore;
