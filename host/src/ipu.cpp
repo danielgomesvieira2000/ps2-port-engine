@@ -974,4 +974,62 @@ void InstallIpu() {
     (void)ipu;
 }
 
+std::size_t IpuDrainToChannel(std::vector<u8>* out, std::size_t max_bytes) {
+    if (!out || max_bytes == 0) return 0;
+    Ipu& u = Unit();
+    std::size_t written = 0;
+
+    auto append_qword = [&](const Qword& q, std::size_t skip_bytes) {
+        const u8* bytes = reinterpret_cast<const u8*>(q.data());
+        if (skip_bytes >= 16) return;
+        const std::size_t take = 16 - skip_bytes;
+        out->insert(out->end(), bytes + skip_bytes, bytes + 16);
+        written += take;
+    };
+
+    // 1. Drain the 2-quadword internal bitstream buffer first (in exact byte order).
+    std::size_t skip = std::size_t(u.bp / 8);
+    u.bp = 0;
+    while (!u.buffer.empty() && written < max_bytes) {
+        if (skip >= 16) {
+            skip -= 16;
+            u.buffer.pop_front();
+            continue;
+        }
+        append_qword(u.buffer.front(), skip);
+        skip = 0;
+        u.buffer.pop_front();
+    }
+
+    // 2. Drain the 8-quadword input FIFO.
+    while (!u.fifo.empty() && written < max_bytes) {
+        append_qword(u.fifo.front(), 0);
+        u.fifo.pop_front();
+    }
+
+    // 3. Pull directly from active DMA channel 4 (TO_IPU) and keep D4 registers exact.
+    if (u.to_running && written < max_bytes) {
+        bool ended = false;
+        while (written < max_bytes) {
+            Qword q;
+            if (!u.to.Next(&q)) {
+                ended = true;
+                break;
+            }
+            append_qword(q, 0);
+        }
+        u.SyncToRegisters();
+        if (ended) u.EndTo();
+    }
+
+    u.stalled = false;
+    return written;
+}
+
+void IpuResetState() {
+    Ipu& u = Unit();
+    u.Reset();
+    u.stalled = false;
+}
+
 }  // namespace ps2host

@@ -25,6 +25,7 @@
 
 #include "ps2host/host.h"
 #include "ps2host/iop_sound.h"
+#include "ps2host/ipu.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 
@@ -34,8 +35,11 @@ namespace {
 
 // Sony PS2 libmpeg callback types & stream types (ee/include/libmpeg.h).
 constexpr s32 kCbNodata = 1;
+constexpr s32 kCbBackground = 4;
+constexpr s32 kCbTimeStamp = 5;
 constexpr s32 kCbStr = 5;
-constexpr s32 kStrPcm = 1;
+constexpr s32 kStrAdpcm = 1;
+constexpr s32 kStrPcm = 2;
 
 // Standard Sony PS2 sceMpeg struct offsets (EE 64-bit long alignment).
 constexpr u32 kOffWidth = 0x00;
@@ -86,6 +90,8 @@ struct MpegSession {
 struct State {
     std::unordered_map<u32, std::unique_ptr<MpegSession>> sessions;
     std::unordered_map<u32, GuestFunction> originals;  // address -> lifted guest function (fallback)
+    const FunctionEntry* table = nullptr;
+    std::size_t table_count = 0;
     bool fill_vobuf = false;
 };
 
@@ -116,15 +122,39 @@ MpegSession* FindSession(u32 mp_addr) {
     return it == S().sessions.end() ? nullptr : it->second.get();
 }
 
-// Invokes a guest callback fn(mp, cbdata, user_data) safely on the EE context.
-s32 CallGuestCb(const lifted::Context& caller, u32 fn, u32 mp, u32 cbdata, u32 user_data) {
+// Invokes a guest callback fn(mp, cbdata, user_data) safely on the live EE
+// thread Context `c` (never a stack copy: threads.cpp's LoopHead requires
+// `&c == &s.current->context` whenever a loop ticks or interrupts fire).
+// When `cbdata` is 0, stages a 64-byte synthetic sceMpegCbData struct on the
+// guest stack (carrying `cb_type` at +0) so it never collides with guest work_area.
+s32 CallGuestCb(lifted::Context& c, u32 fn, u32 mp, u32 cbdata, u32 user_data, s32 cb_type = 0,
+                u64* out_pts = nullptr) {
     if (!fn) return 1;
-    lifted::Context sub = caller;
-    sub.r[4] = mp;
-    sub.r[5] = cbdata;
-    sub.r[6] = user_data;
-    Dispatch(sub, fn);
-    return s32(sub.r[2]);
+    const lifted::Context saved = c;
+    u32 scratch = cbdata;
+    if (!scratch) {
+        c.r[29] = lifted::Sx32(u32(c.r[29]) - kCbScratchSize);
+        scratch = u32(c.r[29]);
+        Memory& m = GuestMemory();
+        u8 zeros[kCbScratchSize] = {};
+        m.WriteBytes(scratch, zeros, sizeof zeros);
+        m.Write(scratch + 0x00, u32(cb_type), 4);
+    }
+    c.r[4] = mp;
+    c.r[5] = scratch;
+    c.r[6] = user_data;
+    Dispatch(c, fn);
+    const s32 res = s32(c.r[2]);
+    if (out_pts && scratch) {
+        *out_pts = GuestMemory().Read(scratch + 0x08, 8);
+    }
+    // Restore caller registers while keeping scheduler-owned budget/attention live.
+    const s64 live_budget = c.budget;
+    const u32 live_attention = c.attention;
+    c = saved;
+    c.budget = live_budget;
+    c.attention = live_attention;
+    return res;
 }
 
 void WriteMpegFields(MpegSession& sess, const Yuv420Frame& frame) {
@@ -153,6 +183,16 @@ void HleSceMpegCreate(lifted::Context& c) {
     const u32 mp = u32(c.r[4]);
     const u32 work = u32(c.r[5]);
     const u32 work_size = u32(c.r[6]);
+    // Run the original guest sceMpegCreate first when available so mp->sys and
+    // its stream callback table remain valid for games that keep their own
+    // lifted sceMpegDemuxPssRing / sceMpegAddStrCallback.
+    const auto& stack = CurrentCalls();
+    if (!stack.empty()) {
+        auto it = S().originals.find(stack.back());
+        if (it != S().originals.end() && it->second) {
+            it->second(c);
+        }
+    }
     auto sess = std::make_unique<MpegSession>();
     sess->mp_addr = mp;
     sess->work_addr = work;
@@ -224,6 +264,7 @@ void HleSceMpegReset(lifted::Context& c) {
         sess->frame_count = 0;
         sess->has_last_frame = false;
     }
+    IpuResetState();
     ReturnI32(c, 0);
 }
 
@@ -276,7 +317,9 @@ void DemuxImpl(lifted::Context& c, bool is_ring) {
     // Forward audio private stream 1 payloads to any guest sceMpegStrPCM callback
     // so AC2's native sdr Core 0 PCM ring stays fed by the game's own callback.
     sess->demuxer.SetAudioCallback([&](u8 sub_id, const u8* payload, std::size_t len, u64 pts, bool has_pts) {
-        const auto it = sess->str_callbacks.find(StrCallbackKey{kStrPcm, s32(sub_id & 0x0F)});
+        auto it = sess->str_callbacks.find(StrCallbackKey{kStrPcm, s32(sub_id & 0x0F)});
+        if (it == sess->str_callbacks.end())
+            it = sess->str_callbacks.find(StrCallbackKey{kStrAdpcm, s32(sub_id & 0x0F)});
         if (it == sess->str_callbacks.end() || !it->second.fn || !sess->work_addr || sess->work_size < kCbScratchSize + 256)
             return;
         // Stage audio payload inside the tail of work_area (unused in native mode) and
@@ -327,18 +370,50 @@ void HleSceMpegGetPicture(lifted::Context& c) {
         return;
     }
 
+    auto invoke_bg = [&]() {
+        const auto bg = sess->callbacks.find(kCbBackground);
+        if (bg != sess->callbacks.end() && bg->second.fn) {
+            CallGuestCb(c, bg->second.fn, mp, 0, bg->second.data, kCbBackground);
+        }
+    };
+    auto drain_dma4 = [&]() -> bool {
+        std::vector<u8> chunk;
+        const std::size_t drained = IpuDrainToChannel(&chunk, 16384);
+        if (drained > 0) {
+            sess->decoder.Feed(chunk.data(), chunk.size());
+            return true;
+        }
+        return false;
+    };
+
+    // Pump guest background callback (sound tick / audio-disc streaming) once per picture.
+    invoke_bg();
+
     Yuv420Frame frame;
     bool got = sess->decoder.DecodeNextFrame(&frame);
-    // If more video ES bytes are needed, invoke guest sceMpegCbNodata (up to 16 times)
-    // so the game's streaming loop demuxes the next chunk from disc.
-    for (int tries = 0; !got && tries < 16; ++tries) {
-        auto it = sess->callbacks.find(kCbNodata);
-        if (it == sess->callbacks.end() || !it->second.fn) break;
-        const u32 cb_addr = sess->work_addr;
-        if (cb_addr) GuestMemory().Write(cb_addr, u32(kCbNodata), 4);
-        const s32 res = CallGuestCb(c, it->second.fn, mp, cb_addr, it->second.data);
+    if (!got && drain_dma4()) {
         got = sess->decoder.DecodeNextFrame(&frame);
-        if (res <= 0 || sess->demuxer.Ended()) break;
+    }
+
+    // If more video ES bytes are needed, drain DMA channel 4 (TO_IPU) and invoke
+    // guest sceMpegCbNodata so the game's streaming/reader thread feeds the next
+    // chunk (either via sceMpegDemuxPssRing or via viBuf -> DMA channel 4).
+    const auto nodata_it = sess->callbacks.find(kCbNodata);
+    for (int tries = 0; !got && tries < 4096; ++tries) {
+        if (sess->demuxer.Ended() || sess->decoder.SequenceEnded()) break;
+        if (drain_dma4()) {
+            got = sess->decoder.DecodeNextFrame(&frame);
+            if (got) break;
+        }
+        if (nodata_it == sess->callbacks.end() || !nodata_it->second.fn) break;
+        const s32 res = CallGuestCb(c, nodata_it->second.fn, mp, 0, nodata_it->second.data, kCbNodata);
+        if (drain_dma4()) {
+            got = sess->decoder.DecodeNextFrame(&frame);
+            if (got) break;
+        }
+        got = sess->decoder.DecodeNextFrame(&frame);
+        if (got || res <= 0 || sess->demuxer.Ended() || sess->decoder.SequenceEnded()) break;
+        if ((tries & 15) == 15) invoke_bg();
     }
     if (!got && (sess->demuxer.Ended() || sess->decoder.SequenceEnded())) {
         got = sess->decoder.Flush(&frame);
@@ -350,27 +425,21 @@ void HleSceMpegGetPicture(lifted::Context& c) {
         return;
     }
 
+    // Query guest timestamp callback if registered (keeps viBuf's TS ring drained).
+    const auto ts_it = sess->callbacks.find(kCbTimeStamp);
+    if (ts_it != sess->callbacks.end() && ts_it->second.fn) {
+        u64 pts = ~0ull;
+        CallGuestCb(c, ts_it->second.fn, mp, 0, ts_it->second.data, kCbTimeStamp, &pts);
+        if (!frame.has_pts && s64(pts) >= 0) {
+            frame.pts_90khz = pts;
+            frame.has_pts = true;
+        }
+    }
+
     ++sess->frame_count;
     sess->last_frame = frame;
     sess->has_last_frame = true;
     WriteMpegFields(*sess, frame);
-
-    // Sync against SPU2 Core 0 movie PCM clock when active.
-    if (iop::SdBlockTransActive(0)) {
-        iop::SoundCatchUp();
-        const u64 played = iop::SdBlockTransPlayedSamples(0);
-        const auto action = sess->sync.Evaluate(frame.frame_index, frame.pts_90khz, frame.has_pts, played, 48000);
-        if (action == NativeVideoSync::Action::kDrop) {
-            // Decode one catch-up frame if available to stay locked with sdr audio.
-            Yuv420Frame catchup;
-            if (sess->decoder.DecodeNextFrame(&catchup)) {
-                ++sess->frame_count;
-                frame = std::move(catchup);
-                sess->last_frame = frame;
-                WriteMpegFields(*sess, frame);
-            }
-        }
-    }
 
     // Publish progressive YUV420 frame directly to the GPU presenter.
     PublishNativeVideoFrame(frame);
@@ -411,6 +480,8 @@ const MpegRoutine kMpegRoutines[] = {
 }  // namespace
 
 void InstallSceMpegOverrides(const FunctionEntry* table, std::size_t count) {
+    S().table = table;
+    S().table_count = count;
     if (!table || count == 0) return;
     for (std::size_t i = 0; i < count; ++i) {
         if (!table[i].name) continue;
@@ -430,6 +501,14 @@ bool RegisterSceMpegFunction(const char* name, u32 address) {
     if (!name || !address) return false;
     for (const MpegRoutine& r : kMpegRoutines) {
         if (std::strcmp(name, r.name) == 0) {
+            if (S().table) {
+                for (std::size_t i = 0; i < S().table_count; ++i) {
+                    if (S().table[i].address == address && S().table[i].function) {
+                        S().originals[address] = S().table[i].function;
+                        break;
+                    }
+                }
+            }
             Override(address, r.fn, r.name);
             return true;
         }

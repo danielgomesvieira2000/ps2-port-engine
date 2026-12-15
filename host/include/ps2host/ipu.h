@@ -11,11 +11,25 @@
 #ifndef PS2HOST_IPU_H
 #define PS2HOST_IPU_H
 
+#include <cstddef>
+#include <vector>
+
+#include "ps2rt/types.h"
+
 namespace ps2host {
 
 /* Hooks the IPU's registers (0x10002000-0x1000203F), its FIFOs (0x10007000,
    0x10007010) and DMA channels 3 and 4 (devices.cpp leaves those two to it). */
 void InstallIpu();
+
+/* Drains buffered IPU input (internal buffer, FIFO, and active DMA channel 4
+   TO_IPU transfers) into `out`, advancing D4_MADR/D4_QWC/D4_TADR/D4_CHCR just
+   as the hardware would. Used by native sceMpeg* HLE for SDK mpegstr games
+   that feed elementary video packets over DMA channel 4 (viBuf). */
+std::size_t IpuDrainToChannel(std::vector<u8>* out, std::size_t max_bytes = 16384);
+
+/* Clears IPU internal FIFOs and state (equivalent to writing IPU_CTRL.RST). */
+void IpuResetState();
 
 }  // namespace ps2host
 

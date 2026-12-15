@@ -2567,6 +2567,35 @@ void NativeVideoDecoderAndPssPipeline() {
                   "native video: disabling A/B toggle clears active frame and reverts to emulated IPU");
             ps2host::SetNativeVideoEnabled(true);
         }
+
+        // 5. DMA channel 4 (TO_IPU) source-chain drain for SDK mpegstr viBuf games.
+        {
+            ps2host::InstallIpu();
+            ps2host::IpuResetState();
+            ps2host::Memory& m = ps2host::GuestMemory();
+            constexpr u32 kDataAddr = 0x00120000u;
+            constexpr u32 kTagAddr = 0x00124000u;
+            std::vector<u8> payload(64);
+            for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = u8(0xA0u + i);
+            m.WriteBytes(kDataAddr, payload.data(), payload.size());
+            // Single REFE tag (id = 0) transferring 4 quadwords (64 bytes) from kDataAddr.
+            const u64 tag = 4ull | (u64(kDataAddr) << 32);
+            m.Write(kTagAddr, tag, 8);
+            m.Write(kTagAddr + 8, 0ull, 8);
+            // Start DMA channel 4 in chain mode (CHCR = 0x105).
+            m.Write(0x1000B410u, kDataAddr, 4);
+            m.Write(0x1000B420u, 0u, 4);
+            m.Write(0x1000B430u, kTagAddr, 4);
+            m.Write(0x1000B400u, 0x105u, 4);
+
+            std::vector<u8> drained;
+            const std::size_t got = ps2host::IpuDrainToChannel(&drained, 256);
+            Check(got == payload.size() && drained == payload,
+                  "native video: IpuDrainToChannel drains DMA ch4 chain bytes in exact order");
+            Check(u32(m.Read(0x1000B410u, 4)) == kDataAddr + 64u &&
+                      (u32(m.Read(0x1000B400u, 4)) & 0x100u) == 0u,
+                  "native video: IpuDrainToChannel advances D4_MADR and clears D4_CHCR.STR on REFE");
+        }
     }
 }
 
