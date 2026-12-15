@@ -208,6 +208,14 @@ struct GsClutLoad {
     std::uint32_t texa_lo = 0, ta1 = 0;
 };
 
+/* A local-to-local transfer (TRXDIR = 2) directly in GPU GS local memory,
+   equivalent to Gs::LocalToLocal() without a CPU readback or swizzle loop. */
+struct GsLocalCopy {
+    std::uint32_t sbp = 0, sbw = 1, spsm = 0, sx = 0, sy = 0;
+    std::uint32_t dbp = 0, dbw = 1, dpsm = 0, dx = 0, dy = 0;
+    std::uint32_t w = 0, h = 0;
+};
+
 /* A channel shuffle: a sprite drawn into a 16-bit view (VIEW_PSM) of a
    32-bit colour target, its texels a 16-bit view (TEX_PSM, Z16 or Z16S) of a
    depth buffer, copied 1:1 (the texel the pixel plus (du, dv)) - each 16-bit
@@ -368,8 +376,9 @@ public:
        `header_floats` floats (at most kMeshHeaderMost), its triangles this
        draw's `indices` (index_count; none: the mesh's own). */
     /* kMeshRenderWare gs_mesh_rw.vert: RenderWare's VU1 programs (Burnout 3's; gs_mesh_rw.glsl), its vertex
-       a stride of the header's choosing. */
-    enum MeshProgram : std::uint32_t { kMeshRoom = 0, kMeshCharacters = 1, kMeshRenderWare = 2 };
+       a stride of the header's choosing.
+       kMeshGeneric gs_mesh_generic.vert: clean-room generic 3D mesh shader (generic_native.h), 4 quadwords/vertex. */
+    enum MeshProgram : std::uint32_t { kMeshRoom = 0, kMeshCharacters = 1, kMeshRenderWare = 2, kMeshGeneric = 3 };
     static constexpr std::size_t kMeshHeaderMost = 4 * (44 + 1024);
     struct MeshCall {
         std::uint32_t program = kMeshRoom;
@@ -428,6 +437,10 @@ public:
        this renderer cannot, the draw then made as it is. */
     virtual bool CanShuffle() const { return false; }
     virtual void ChannelShuffle(const GsShuffle& shuffle) { (void)shuffle; }
+    /* GsLocalCopy (TRXDIR = 2) directly in GPU local memory (local_copy.comp):
+       false when this renderer cannot (fallback to CPU LocalToLocal). */
+    virtual bool CanLocalCopy() const { return false; }
+    virtual void LocalCopy(const GsLocalCopy& copy) { (void)copy; }
     /* GsEffect, in turn with what is recorded; false when this renderer
        has none (the picture is then as the game drew it). */
     virtual bool CanRunEffects() const { return false; }

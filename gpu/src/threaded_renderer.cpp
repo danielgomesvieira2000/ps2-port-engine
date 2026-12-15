@@ -88,7 +88,7 @@ public:
         // the GS thread in splitscreen.)
         if (n >= 3) Track(state);
         if (has_last_ && std::memcmp(&state, &last_, sizeof state) == 0) {
-            Same(vertices, n);
+            SameRun(vertices, n, 1);
             return;
         } else {
             std::memcpy(&last_, &state, sizeof state);
@@ -105,7 +105,20 @@ public:
        one field that path changes, is the last one's too. */
     void DrawTrianglesAgain(const GsDrawState& state, const GsVertex* vertices, std::size_t count) override {
         if (!has_last_ || state.gouraud != last_.gouraud) return DrawTriangles(state, vertices, count);
-        Same(vertices, std::uint32_t(count));
+        SameRun(vertices, std::uint32_t(count), 1);
+    }
+    void DrawTriangleRun(const GsDrawState& state, const GsVertex* vertices, std::size_t per,
+                         std::size_t prims) override {
+        if (!prims || !per) return;
+        const std::uint32_t n = std::uint32_t(per);
+        if (n >= 3) Track(state);
+        if (!has_last_ || std::memcmp(&state, &last_, sizeof state) != 0) {
+            std::memcpy(&last_, &state, sizeof state);
+            has_last_ = true;
+            Op(kSetDrawState, sizeof state);
+            Put(&state, sizeof state);
+        }
+        SameRun(vertices, n, std::uint32_t(prims));
     }
     void Flush() override { Op(kFlush, 0); End(); }
     bool DrawsMeshes() const override { return inner_->DrawsMeshes(); }
@@ -289,6 +302,12 @@ public:
         Put(&shuffle, sizeof shuffle);
         End();
     }
+    bool CanLocalCopy() const override { return inner_->CanLocalCopy(); }
+    void LocalCopy(const GsLocalCopy& copy) override {
+        Op(kLocalCopy, sizeof copy);
+        Put(&copy, sizeof copy);
+        End();
+    }
     bool CanRunEffects() const override { return inner_->CanRunEffects(); }
     void SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_end, std::uint32_t max_fbw) override {
         if (fbp_begin == rule_[0] && fbp_end == rule_[1] && max_fbw == rule_[2]) return;
@@ -430,15 +449,15 @@ private:
        DrawTriangleRun (most of a crash's ~120,000 primitives a picture come
        in runs of one state: a record and a draw call each were a tenth of
        the GS thread and two thirds of the renderer's). */
-    void Same(const GsVertex* vertices, std::uint32_t n) {
-        const std::size_t bytes = n * sizeof(GsVertex);
+    void SameRun(const GsVertex* vertices, std::uint32_t n, std::uint32_t prims) {
+        const std::size_t bytes = std::size_t(n) * prims * sizeof(GsVertex);
         if (run_chunk_ == chunks_ && run_end_ == open_.size() && run_vertices_ == n) {
             std::uint8_t* head = open_.at(run_at_);
             std::uint32_t size, count;
             std::memcpy(&size, head + 4, 4);
             std::memcpy(&count, head + 12, 4);
             size += std::uint32_t(bytes);
-            ++count;
+            count += prims;
             std::memcpy(head + 4, &size, 4);
             std::memcpy(head + 12, &count, 4);
             Put(vertices, bytes);
@@ -446,7 +465,7 @@ private:
             run_at_ = open_.size();
             run_chunk_ = chunks_;
             run_vertices_ = n;
-            const std::uint32_t head[4] = {kDrawRun, std::uint32_t(8 + bytes), n, 1};
+            const std::uint32_t head[4] = {kDrawRun, std::uint32_t(8 + bytes), n, prims};
             Put(head, sizeof head);
             Put(vertices, bytes);
         }
@@ -461,10 +480,10 @@ private:
     mutable std::uint64_t chunks_ = 0;
 
     enum : std::uint32_t {
-        kDrawRun, kDraw, kDrawSame, kFlush, kKick, kUploadTexture, kUseReplacement, kUploadDepth, kUploadTarget,
+        kDrawRun, kSetDrawState, kDraw, kDrawSame, kFlush, kKick, kUploadTexture, kUseReplacement, kUploadDepth, kUploadTarget,
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
-        kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kUploadReplacement,
+        kTargetToMemory, kDepthToMemory, kChannelShuffle, kLocalCopy, kRunEffect, kUploadReplacement,
         kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
@@ -588,11 +607,19 @@ private:
             const std::uint32_t size = Take<std::uint32_t>(at);
             const std::uint8_t* const next = at + size;
             switch (op) {
+                case kSetDrawState:
+                    std::memcpy(&played_, at, sizeof played_);
+                    break;
                 case kDrawRun: {
                     const std::uint32_t n = Take<std::uint32_t>(at), count = Take<std::uint32_t>(at);
-                    vertices_.resize(std::size_t(n) * count);
-                    std::memcpy(vertices_.data(), at, vertices_.size() * sizeof(GsVertex));
-                    r.DrawTriangleRun(played_, vertices_.data(), n, count);
+                    const std::size_t total = std::size_t(n) * count;
+                    if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) == 0) {
+                        r.DrawTriangleRun(played_, reinterpret_cast<const GsVertex*>(at), n, count);
+                    } else {
+                        vertices_.resize(total);
+                        std::memcpy(vertices_.data(), at, total * sizeof(GsVertex));
+                        r.DrawTriangleRun(played_, vertices_.data(), n, count);
+                    }
                     break;
                 }
                 case kDraw:
@@ -712,6 +739,7 @@ private:
                 }
                 case kClutFromMemory: r.ClutFromMemory(Take<GsClutLoad>(at)); break;
                 case kChannelShuffle: r.ChannelShuffle(Take<GsShuffle>(at)); break;
+                case kLocalCopy: r.LocalCopy(Take<GsLocalCopy>(at)); break;
                 case kRunEffect: r.RunEffect(Take<GsEffect>(at)); break;
                 case kUploadReplacement: {
                     const auto id = Take<std::uint64_t>(at);

@@ -486,9 +486,11 @@ void SetFrameDumps(const std::string& dir, int every, int limit, u64 from) {
 namespace {
 long long g_trace_frame = -1;
 std::function<void(u32*, u32, u32)> g_path2_filter;    // SetPath2Filter
+std::function<bool()> g_path2_filter_active;           // SetPath2FilterActive
 }  // namespace
 
 void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter) { g_path2_filter = std::move(filter); }
+void SetPath2FilterActive(std::function<bool()> active) { g_path2_filter_active = std::move(active); }
 
 void SetGsTraceFrame(long long frame) { g_trace_frame = frame; }
 
@@ -910,7 +912,9 @@ void InstallDevices() {
     });
     Vif1().on_direct = [](u32 word) { GsWord(2, word); };
     Vif1().on_direct_block = [](const u32* words, u32 count, u32 from) {
-        if (!g_path2_filter || from == gs::Gs::kNoSource) return GsWords(2, words, count, from);
+        if (!g_path2_filter || from == gs::Gs::kNoSource ||
+            (g_path2_filter_active && !g_path2_filter_active()))
+            return GsWords(2, words, count, from);
         if (OnVif1Worker()) {
             // On the worker thread `words` lives in our exclusively owned ChainCopy buffer
             // (never guest RAM), so the filter can rewrite in place without an extra copy.
@@ -920,7 +924,8 @@ void InstallDevices() {
             return;
         }
         static thread_local std::vector<u32> copy;
-        copy.assign(words, words + count);
+        copy.resize(count);
+        if (count) std::memcpy(copy.data(), words, std::size_t(count) * 4);
         g_path2_filter(copy.data(), count, from);
         GsWords(2, copy.data(), count, from);
     };

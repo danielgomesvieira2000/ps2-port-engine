@@ -73,6 +73,7 @@
 #include "ps2host/profile.h"
 #include "ps2host/native_chars.h"
 #include "ps2host/rw_native.h"
+#include "ps2host/generic_native.h"
 #include "ps2host/run.h"
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
@@ -382,6 +383,7 @@ struct Bridge {
     u32 clut_cpu = 0xFFFF, clut_gpu = 0;
     u64 clut_generation[16] = {};
     u64 gpu_clut_loads = 0;
+    u64 gpu_local_copies = 0;
     // PS2HOST_GPU_DUMP_FRAME=N (and PS2HOST_GPU_DUMP_DIR): during frame N, each
     // target as it stood when drawing moved on to another, as a BMP, with a
     // line per pass on stderr - to see which pass of a frame goes wrong.
@@ -1030,6 +1032,82 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     return true;
 }
 
+/* A local-to-local transfer (TRXDIR = 2, Gs::on_local_copy): performed directly
+   in GPU local memory (local_copy.comp) without stalling for a CPU readback or
+   CPU swizzle loop. Falls back to CPU LocalToLocal for unknown formats, wrapping
+   or aliasing geometry, or static CPU-only textures when a texture pack or
+   upscaler is active. */
+bool OnLocalCopy(Bridge& b, u64 bitbltbuf, u64 trxpos, u64 trxreg) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("PS2HOST_GPU_LOCAL_COPY");
+        return !(env && std::string(env) == "0");
+    }();
+    if (!enabled || !b.renderer || !b.renderer->CanLocalCopy()) return false;
+    const u32 sbp = Bits(bitbltbuf, 0, 14), sbw = Bits(bitbltbuf, 16, 6), spsm = Bits(bitbltbuf, 24, 6);
+    const u32 dbp = Bits(bitbltbuf, 32, 14), dbw = Bits(bitbltbuf, 48, 6), dpsm = Bits(bitbltbuf, 56, 6);
+    const u32 sx = Bits(trxpos, 0, 11), sy = Bits(trxpos, 16, 11);
+    const u32 dx = Bits(trxpos, 32, 11), dy = Bits(trxpos, 48, 11);
+    const u32 w = Bits(trxreg, 0, 12), h = Bits(trxreg, 32, 12);
+    if (!w || !h || u64(w) * h > 2048ull * 1024ull) return false;
+    auto psm_page = [](u32 psm, u32* pw, u32* ph) -> bool {
+        switch (psm) {
+            case gs::PSMCT32: case gs::PSMCT24: case gs::PSMZ32: case gs::PSMZ24:
+            case gs::PSMT8H: case gs::PSMT4HL: case gs::PSMT4HH:
+                *pw = 64; *ph = 32; return true;
+            case gs::PSMCT16: case gs::PSMCT16S: case gs::PSMZ16: case gs::PSMZ16S:
+                *pw = 64; *ph = 64; return true;
+            case gs::PSMT8:
+                *pw = 128; *ph = 64; return true;
+            case gs::PSMT4:
+                *pw = 128; *ph = 128; return true;
+            default:
+                return false;
+        }
+    };
+    u32 spw = 0, sph = 0, dpw = 0, dph = 0;
+    if (!psm_page(spsm, &spw, &sph) || !psm_page(dpsm, &dpw, &dph)) return false;
+    const u32 s_pages_wide = std::max(1u, (spsm == gs::PSMT8 || spsm == gs::PSMT4) ? sbw / 2 : sbw);
+    const u32 d_pages_wide = std::max(1u, (dpsm == gs::PSMT8 || dpsm == gs::PSMT4) ? dbw / 2 : dbw);
+    if (sx + w > std::min(2048u, s_pages_wide * spw) || sy + h > 2048u) return false;
+    if (dx + w > std::min(2048u, d_pages_wide * dpw) || dy + h > 2048u) return false;
+    const u32 src_b0 = sbp + (sy / sph) * s_pages_wide * 32;
+    const u32 src_b1 = sbp + ((sy + h + sph - 1) / sph) * s_pages_wide * 32;
+    const u32 dst_b0 = dbp + (dy / dph) * d_pages_wide * 32;
+    const u32 dst_b1 = dbp + ((dy + h + dph - 1) / dph) * d_pages_wide * 32;
+    if (src_b1 > 16384u || dst_b1 > 16384u) return false;
+    // Preserve HD texture pack hashing and GPU upscaling for CPU-only static
+    // texture copies when neither source nor destination is GPU-resident.
+    if (!GpuHolds(b, src_b0, src_b1, spsm) && !GpuHolds(b, dst_b0, dst_b1, dpsm) &&
+        (texture_pack::Active() || texture_pack::ActiveUpscale() > 1))
+        return false;
+    ++g_mutations;
+    ApplyPatch(b);
+    Timed timed(Section::GpuSync);
+    const TimelineStep step("sync: GPU local copy");
+    for (auto& [key, o] : b.owned) {
+        if (!o.gpu_newer) continue;
+        const bool hit_src = o.dirty_begin < src_b1 && src_b0 < o.dirty_end && !HighBitsOf24(spsm, o.psm);
+        const bool hit_dst = o.dirty_begin < dst_b1 && dst_b0 < o.dirty_end;
+        if (hit_src || hit_dst) WriteBack(b, o);
+    }
+    Coherent(b, src_b0, src_b1, true);
+    Coherent(b, dst_b0, dst_b1, true);
+    ps2gpu::GsLocalCopy copy{sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h};
+    b.renderer->LocalCopy(copy);
+    std::fill(b.blocks.begin() + dst_b0, b.blocks.begin() + dst_b1, Bridge::kGpuNewer);
+    if (dpsm != gs::PSMCT24 && dpsm != gs::PSMZ24) {
+        for (u32 k = dst_b0; k < dst_b1; ++k) b.high_byte_gpu.set(k);
+    }
+    for (auto& [key, o] : b.owned) {
+        if (dst_b1 <= o.begin || o.full_end <= dst_b0) continue;
+        if (dst_b0 < o.end) MarkStale(o, 1, dst_b0, dst_b1);
+        else o.stale_beyond = true;
+    }
+    b.InvalidateTextures(dst_b0, dst_b1);
+    ++b.gpu_local_copies;
+    return true;
+}
+
 /* The renderer's key for the texture the current primitive samples, decoded if
    need be (--gpu). */
 /* Whether the GPU holds blocks [begin, end) newer than the CPU: an image drawn
@@ -1514,11 +1592,14 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
     header.resize(std::size_t(quads) * 4);
     std::memcpy(header.data(), n.words + 7, header.size() * 4);
     const bool rw = (n.words[0] & 0x200) != 0;
-    const u32 misc = rw ? ps2host::rw_native::kRwMisc : 25;
+    const bool generic = (n.words[0] & 0x400) != 0;
+    const u32 misc = (rw || generic) ? ps2host::rw_native::kRwMisc : 25;
     header[misc * 4 + 0] = float(n.ofx) - 16.0f * float(x_offset);
     header[misc * 4 + 1] = float(n.ofy) - 16.0f * float(y_offset);
     ps2gpu::GsRenderer::MeshCall mc;
-    mc.program = rw ? ps2gpu::GsRenderer::kMeshRenderWare : ps2gpu::GsRenderer::kMeshCharacters;
+    mc.program = generic ? ps2gpu::GsRenderer::kMeshGeneric
+               : rw      ? ps2gpu::GsRenderer::kMeshRenderWare
+                         : ps2gpu::GsRenderer::kMeshCharacters;
     mc.header = header.data();
     mc.header_floats = header.size();
     mc.indices = n.words + 7 + quads * 4;
@@ -1536,7 +1617,7 @@ void NoteDeclined(const char* why, const ps2gpu::GsDrawState& state, const Nativ
     std::fprintf(stderr,
                  "[gpu] native draw declined (%s): %s, target %X/%u psm %02X %ux%u, texture %s%X, sprite %d, alpha test %d "
                  "(atst %u afail %u), %u words\n",
-                 why, (n.words[0] & 0x100) ? "characters" : "room", unsigned(state.fbp), unsigned(state.fbw),
+                 why, (n.words[0] & 0x400) ? "generic" : (n.words[0] & 0x200) ? "rw" : (n.words[0] & 0x100) ? "characters" : "room", unsigned(state.fbp), unsigned(state.fbw),
                  unsigned(state.psm), unsigned(state.width), unsigned(state.height),
                  state.texture_target ? "target " : "memory ", unsigned(state.texture_target ? state.tex_fbp : 0),
                  int(state.sprite), int(state.alpha_test), unsigned(state.atst), unsigned(state.afail), unsigned(n.count));
@@ -1945,7 +2026,41 @@ void OnEffect(u64 run, const u64* p) {
     Drew(s, *target, u32(e.x0), u32(e.x1), u32(e.y1), u32(e.y0));
 }
 
-void OnDraw(const gs::Gs::DrawCall& call) {
+// The registers of the primitive before, and nothing changed since: its
+// state, target and depth buffer again (shared by OnDraw and OnDrawRun).
+struct FastState {
+    bool valid = false;
+    u64 mutations = 0;
+    const gs::Context* context = nullptr;
+    u64 regs[12] = {};
+    u32 rows = 0, zmax = 0;
+    ps2gpu::GsDrawState state;
+    Owned* target = nullptr;
+    Owned* depth = nullptr;
+    Owned* source = nullptr;    // a target sampled as the texture: fast only while it is not stale
+    bool draws_colour = false;
+    u32 y_offset = 0, t_offset = 0, th = 1;     // Containing's: the target's rows, the texture's
+    u64 last_draw = ~0ull;      // g_draws after the last draw of this state
+    u64 generation = ~0ull;     // the GS's register writes then (DrawCall::generation)
+};
+FastState g_fast;
+
+void GatherFastRegs(u64 regs[12], u64 prim, const gs::Context& c, u64 texa, u64 fogcol, bool pabe) {
+    regs[0] = prim;
+    regs[1] = c.frame;
+    regs[2] = c.scissor;
+    regs[3] = c.tex0;
+    regs[4] = c.tex1;
+    regs[5] = c.clamp;
+    regs[6] = c.alpha;
+    regs[7] = c.test;
+    regs[8] = c.zbuf;
+    regs[9] = texa;
+    regs[10] = fogcol | (u64(pabe) << 63);
+    regs[11] = c.miptbp1 ^ (c.miptbp2 * 31);
+}
+
+void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
     // Timed only past the fast path below: two clock reads a primitive were
     // a twentieth of the GS thread.
     std::optional<Timed> timed;
@@ -1994,40 +2109,24 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     const int scissor_y0 = int(Bits(c.scissor, 32, 11)), scissor_y1 = int(Bits(c.scissor, 48, 11));
     const bool fst = (call.prim >> 8) & 1;
     const u32 tw = 1u << std::min(Bits(c.tex0, 26, 4), 10u), th = 1u << std::min(Bits(c.tex0, 30, 4), 10u);
-    // The primitive as triangles, and the pixels it can reach.
+    // The primitive as triangles, and the pixels it can reach (single min/max pass).
     ps2gpu::GsVertex v[6];
     bool gouraud = (call.prim >> 3) & 1;
     const std::size_t n = Triangles(call, fst, tw, th, v, &gouraud);
     if (!n) return;
-    // The vertices' extremes, then rounded once (floor, ceil and the clamp
-    // keep order: the same bounds as rounding each vertex).
-    float low_x = float(frame_width), high_x = 0, low_y = float(frame_height), high_y = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        low_x = std::min(low_x, v[i].x);
-        high_x = std::max(high_x, v[i].x);
-        low_y = std::min(low_y, v[i].y);
-        high_y = std::max(high_y, v[i].y);
+    float lo_x = v[0].x, hi_x = v[0].x, lo_y = v[0].y, hi_y = v[0].y;
+    for (std::size_t i = 1; i < n; ++i) {
+        lo_x = std::min(lo_x, v[i].x);
+        hi_x = std::max(hi_x, v[i].x);
+        lo_y = std::min(lo_y, v[i].y);
+        hi_y = std::max(hi_y, v[i].y);
     }
-    u32 x0 = u32(std::clamp(std::floor(low_x), 0.0f, float(frame_width)));
-    // Exclusive: the GS draws the pixels whose centres lie before the far edge.
-    u32 x1 = u32(std::clamp(std::ceil(high_x), 0.0f, float(frame_width)));
-    u32 y0 = u32(std::clamp(std::floor(low_y), 0.0f, float(frame_height)));
-    u32 y1 = u32(std::clamp(std::ceil(high_y), 0.0f, float(frame_height)));
-    y0 = std::max(y0, u32(std::max(scissor_y0, 0)));
-    x0 = std::max(x0, u32(std::max(scissor_x0, 0)));
-    x1 = std::min(x1, u32(scissor_x1 + 1));
-    y1 = std::min(y1, u32(scissor_y1 + 1));
+    const float fl_lo_x = std::floor(lo_x), cl_hi_x = std::ceil(hi_x);
+    const float fl_lo_y = std::floor(lo_y), cl_hi_y = std::ceil(hi_y);
     if (s.primary) {
         // Wholly outside the scissor (or the buffer): nothing to draw, and no
         // image to bring up to date for it. Burnout 3's garage sends thousands
         // a frame to FRAME 0, FBW 1, whose colour and Z alias the same page.
-        float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
-        for (std::size_t i = 1; i < n; ++i) {
-            lo_x = std::min(lo_x, v[i].x);
-            lo_y = std::min(lo_y, v[i].y);
-            hi_x = std::max(hi_x, v[i].x);
-            hi_y = std::max(hi_y, v[i].y);
-        }
         const float left = float(std::max(scissor_x0, 0)), top = float(std::max(scissor_y0, 0));
         const float right = float(std::min(scissor_x1, int(frame_width) - 1));
         const float bottom = float(std::min(scissor_y1, int(frame_height) - 1));
@@ -2035,40 +2134,25 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             return;
         if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) == 0) return;    // ZTST NEVER: every pixel fails
     }
+    u32 x0 = u32(std::clamp(fl_lo_x, 0.0f, float(frame_width)));
+    // Exclusive: the GS draws the pixels whose centres lie before the far edge.
+    u32 x1 = u32(std::clamp(cl_hi_x, 0.0f, float(frame_width)));
+    u32 y0 = u32(std::clamp(fl_lo_y, 0.0f, float(frame_height)));
+    u32 y1 = u32(std::clamp(cl_hi_y, 0.0f, float(frame_height)));
+    y0 = std::max(y0, u32(std::max(scissor_y0, 0)));
+    x0 = std::max(x0, u32(std::max(scissor_x0, 0)));
+    x1 = std::min(x1, u32(scissor_x1 + 1));
+    y1 = std::min(y1, u32(scissor_y1 + 1));
     if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && Shuffle(s, call, c, frame_psm))
         return;
-    const u32 rows = std::max(1u, y1);
-    // The registers of the primitive before, and nothing changed since: its
-    // state, target and depth buffer again (most of a frame's tens of
-    // thousands of primitives; the lookups and checks were half the GS
-    // thread's time).
-    struct Fast {
-        bool valid = false;
-        u64 mutations = 0;
-        const gs::Context* context = nullptr;
-        u64 regs[12] = {};
-        u32 rows = 0, zmax = 0;
-        ps2gpu::GsDrawState state;
-        Owned* target = nullptr;
-        Owned* depth = nullptr;
-        Owned* source = nullptr;    // a target sampled as the texture: fast only while it is not stale
-        bool draws_colour = false;
-        u32 y_offset = 0, t_offset = 0, th = 1;     // Containing's: the target's rows, the texture's
-        u64 last_draw = ~0ull;      // g_draws after the last draw of this state
-        u64 generation = ~0ull;     // the GS's register writes then (DrawCall::generation)
-    };
-    static Fast fast;
+    const u32 rows = std::max({1u, y1, std::min(min_rows, frame_height)});
+    FastState& fast = g_fast;
     // No register written since the fast state's (a strip's primitives, most
     // of a frame's): its registers are these, without gathering and
     // comparing them each primitive.
     const bool same_registers = fast.valid && fast.generation == call.generation;
     u64 regs[12];
-    auto gather = [&] {
-        const u64 now[12] = {call.prim, c.frame, c.scissor, c.tex0, c.tex1, c.clamp, c.alpha, c.test, c.zbuf,
-                             call.texa, call.fogcol | (u64(call.pabe) << 63), c.miptbp1 ^ (c.miptbp2 * 31)};
-        std::memcpy(regs, now, sizeof regs);
-    };
-    if (!same_registers) gather();
+    if (!same_registers) GatherFastRegs(regs, call.prim, c, call.texa, call.fogcol, call.pabe);
     if (s.primary && fast.valid && fast.mutations == g_mutations && fast.context == call.context &&
         rows <= fast.rows && (same_registers || std::memcmp(regs, fast.regs, sizeof regs) == 0) && !s.Dumping() &&
         (!fast.source || !fast.source->stale)) {
@@ -2107,7 +2191,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         if (fast.depth) Drew(s, *fast.depth, x0, x1, y1, y0);
         return;
     }
-    if (same_registers) gather();
+    if (same_registers) GatherFastRegs(regs, call.prim, c, call.texa, call.fogcol, call.pabe);
     fast.valid = false;
     timed.emplace(Section::GpuBridge);
     ps2gpu::GsDrawState state;
@@ -2192,7 +2276,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             for (std::size_t i = 0; i < n; ++i) v[i].y += float(y_offset);
             y0 += y_offset;
             y1 += y_offset;
-            draw_rows = std::max(1u, y1);
+            draw_rows = std::max({1u, y1, rows + y_offset});
         }
     }
     if (s.primary) target = &Use(s, state.fbp, state.fbw, state.psm, false, state.width, state.height, draw_rows, true);
@@ -2539,6 +2623,193 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     blocks = std::max(blocks, std::max(1u, state.fbw * 64 * e.y1 * PixelBits(state.psm) / 8 / 256));
 }
 
+void OnDraw(const gs::Gs::DrawCall& call) { OnDrawSingle(call, 0); }
+
+/* A homogeneous PACKED primitive run (Gs::on_draw_run): converts and scissor-
+   culls all primitives in one tight loop, reuses or establishes `g_fast` once,
+   submits the entire run with one DrawTriangleRun call, and updates Drew once.
+   Rare per-primitive states (shadow, dump, 16-bit shuffle, self-feedback,
+   z_as_colour, texture-over-target) fall back cleanly to OnDrawSingle. */
+void OnDrawRun(const gs::Gs::DrawRunCall& call) {
+    if (!call.prims) return;
+    Bridge& s = *g_bridge;
+    const u32 type = u32(call.prim & 7);
+    if (type == 7) return;
+    const gs::Context& c = *call.context;
+    const u32 frame_psm = Bits(c.frame, 24, 6);
+    if (!s.primary || s.Dumping() || (type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1))) {
+        for (u32 p = 0; p < call.prims; ++p)
+            OnDrawSingle(gs::Gs::DrawCall{call.prim, call.context, call.texa, call.vertices + std::size_t(p) * call.per,
+                                          call.per, call.fogcol, call.pabe, call.generation});
+        return;
+    }
+    if (g_present_waits) {
+        u32 fbp = 0, fbw = 0, psm = 0;
+        if (!gs::TheGs().Displayed(&fbp, &fbw, &psm) || Bits(c.frame, 0, 9) != fbp) PresentWaiting();
+    }
+    switch (frame_psm) {
+        case gs::PSMCT32: case gs::PSMCT24: case gs::PSMCT16: case gs::PSMCT16S:
+        case gs::PSMZ32: case gs::PSMZ24: case gs::PSMZ16: case gs::PSMZ16S:
+            break;
+        default:
+            OnDrawSingle(gs::Gs::DrawCall{call.prim, call.context, call.texa, call.vertices, call.per, call.fogcol,
+                                          call.pabe, call.generation});
+            return;
+    }
+    if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) == 0) return;    // ZTST NEVER
+
+    const u32 frame_width = std::min(2048u, std::max(1u, Bits(c.frame, 16, 6)) * 64);
+    const u32 frame_height = Is16(frame_psm) ? 1024 : 512;
+    const int scissor_x0 = int(Bits(c.scissor, 0, 11)), scissor_x1 = int(Bits(c.scissor, 16, 11));
+    const int scissor_y0 = int(Bits(c.scissor, 32, 11)), scissor_y1 = int(Bits(c.scissor, 48, 11));
+    const float left = float(std::max(scissor_x0, 0)), top = float(std::max(scissor_y0, 0));
+    const float right = float(std::min(scissor_x1, int(frame_width) - 1));
+    const float bottom = float(std::min(scissor_y1, int(frame_height) - 1));
+    const bool fst = (call.prim >> 8) & 1;
+    const u32 tw = 1u << std::min(Bits(c.tex0, 26, 4), 10u), th = 1u << std::min(Bits(c.tex0, 30, 4), 10u);
+    const float inv_u = 1.0f / float(16 * tw), inv_v = 1.0f / float(16 * th);
+    const u32 zpsm = 0x30 | Bits(c.zbuf, 24, 4);
+    const u32 zmax = zpsm == gs::PSMZ32 ? 0xFFFFFFFFu : zpsm == gs::PSMZ24 ? 0xFFFFFFu : 0xFFFFu;
+    const bool sprite = (type == 6);
+    const bool gouraud = sprite ? true : (((call.prim >> 3) & 1) != 0);
+    const std::size_t per_out = sprite ? 6 : 3;
+
+    static thread_local std::vector<ps2gpu::GsVertex> run_v;
+    run_v.clear();
+    run_v.reserve(std::size_t(call.prims) * per_out);
+
+    auto conv = [&](const gs::Vertex& in) {
+        ps2gpu::GsVertex out{};
+        out.x = in.x;
+        out.y = in.y;
+        out.z = std::min(in.z, zmax);
+        out.r = in.r;
+        out.g = in.g;
+        out.b = in.b;
+        out.a = in.a;
+        out.fog = in.fog;
+        if (fst) {
+            out.s = float(in.u) * inv_u;
+            out.t = float(in.v) * inv_v;
+            out.q = 1.0f;
+        } else {
+            out.s = in.s;
+            out.t = in.t;
+            out.q = in.q;
+        }
+        return out;
+    };
+
+    float run_lo_x = float(frame_width), run_hi_x = 0.0f;
+    float run_lo_y = float(frame_height), run_hi_y = 0.0f;
+    u32 surviving = 0;
+    u32 first_surviving = 0;
+
+    for (u32 p = 0; p < call.prims; ++p) {
+        const gs::Vertex* src = call.vertices + std::size_t(p) * call.per;
+        float lo_x, hi_x, lo_y, hi_y;
+        if (sprite) {
+            lo_x = std::min(src[0].x, src[1].x);
+            hi_x = std::max(src[0].x, src[1].x);
+            lo_y = std::min(src[0].y, src[1].y);
+            hi_y = std::max(src[0].y, src[1].y);
+        } else {
+            lo_x = std::min({src[0].x, src[1].x, src[2].x});
+            hi_x = std::max({src[0].x, src[1].x, src[2].x});
+            lo_y = std::min({src[0].y, src[1].y, src[2].y});
+            hi_y = std::max({src[0].y, src[1].y, src[2].y});
+        }
+        if (std::floor(hi_x) < left || std::ceil(lo_x) > right || std::floor(hi_y) < top || std::ceil(lo_y) > bottom)
+            continue;
+        if (surviving == 0) first_surviving = p;
+        ++surviving;
+        run_lo_x = std::min(run_lo_x, lo_x);
+        run_hi_x = std::max(run_hi_x, hi_x);
+        run_lo_y = std::min(run_lo_y, lo_y);
+        run_hi_y = std::max(run_hi_y, hi_y);
+        if (sprite) {
+            ps2gpu::GsVertex a = conv(src[0]), b = conv(src[1]);
+            ps2gpu::GsVertex ab = b, ba = b;
+            ab.x = b.x; ab.y = a.y; ab.t = a.t;
+            ba.x = a.x; ba.y = b.y; ba.s = a.s;
+            a.r = b.r; a.g = b.g; a.b = b.b; a.a = b.a; a.fog = b.fog; a.z = b.z;
+            run_v.push_back(a); run_v.push_back(ab); run_v.push_back(ba);
+            run_v.push_back(ab); run_v.push_back(b); run_v.push_back(ba);
+        } else {
+            run_v.push_back(conv(src[0]));
+            run_v.push_back(conv(src[1]));
+            run_v.push_back(conv(src[2]));
+        }
+    }
+    if (!surviving) return;
+
+    u32 x0 = u32(std::clamp(std::floor(run_lo_x), 0.0f, float(frame_width)));
+    u32 x1 = u32(std::clamp(std::ceil(run_hi_x), 0.0f, float(frame_width)));
+    u32 y0 = u32(std::clamp(std::floor(run_lo_y), 0.0f, float(frame_height)));
+    u32 y1 = u32(std::clamp(std::ceil(run_hi_y), 0.0f, float(frame_height)));
+    x0 = std::max(x0, u32(std::max(scissor_x0, 0)));
+    y0 = std::max(y0, u32(std::max(scissor_y0, 0)));
+    x1 = std::min(x1, u32(scissor_x1 + 1));
+    y1 = std::min(y1, u32(scissor_y1 + 1));
+    const u32 rows = std::max(1u, y1);
+
+    auto fast_matches = [&](const u64 regs[12], bool same_regs) {
+        return g_fast.valid && g_fast.mutations == g_mutations && g_fast.context == call.context &&
+               rows <= g_fast.rows && (same_regs || std::memcmp(regs, g_fast.regs, sizeof g_fast.regs) == 0) &&
+               (!g_fast.source || !g_fast.source->stale);
+    };
+
+    auto submit_run = [&](std::size_t start_prim) {
+        const std::size_t count = surviving - start_prim;
+        if (!count) return;
+        ps2gpu::GsVertex* ptr = run_v.data() + start_prim * per_out;
+        const std::size_t vcount = count * per_out;
+        if (g_fast.y_offset) {
+            for (std::size_t i = 0; i < vcount; ++i) ptr[i].y += float(g_fast.y_offset);
+        }
+        if (g_fast.t_offset) {
+            const float inv_th = 1.0f / float(g_fast.th);
+            for (std::size_t i = 0; i < vcount; ++i) ptr[i].t += float(g_fast.t_offset) * ptr[i].q * inv_th;
+        }
+        g_fast.generation = call.generation;
+        g_fast.state.gouraud = gouraud;
+        ++g_draws;
+        s.renderer->DrawTriangleRun(g_fast.state, ptr, per_out, count);
+        g_fast.last_draw = g_draws;
+        const u32 dy0 = y0 + g_fast.y_offset, dy1 = y1 + g_fast.y_offset;
+        if (g_fast.draws_colour) Drew(s, *g_fast.target, x0, x1, dy1, dy0);
+        if (g_fast.depth) Drew(s, *g_fast.depth, x0, x1, dy1, dy0);
+    };
+
+    const bool same_regs = g_fast.valid && g_fast.generation == call.generation;
+    u64 regs[12];
+    if (!same_regs) GatherFastRegs(regs, call.prim, c, call.texa, call.fogcol, call.pabe);
+    if (fast_matches(regs, same_regs)) {
+        submit_run(0);
+        return;
+    }
+
+    // Establish state (Use/CachedTexture/Containing/etc.) on the first surviving primitive,
+    // growing targets to `rows` once so the rest of the run can batch through DrawTriangleRun.
+    OnDrawSingle(gs::Gs::DrawCall{call.prim, call.context, call.texa,
+                                  call.vertices + std::size_t(first_surviving) * call.per, call.per, call.fogcol,
+                                  call.pabe, call.generation},
+                 rows);
+    if (surviving <= 1) return;
+
+    const bool after_same = g_fast.valid && g_fast.generation == call.generation;
+    if (!after_same) GatherFastRegs(regs, call.prim, c, call.texa, call.fogcol, call.pabe);
+    if (fast_matches(regs, after_same)) {
+        submit_run(1);
+        return;
+    }
+
+    // Non-batchable state (self-feedback, z_as_colour, texture-over-target, x_offset): per-primitive fallback.
+    for (u32 p = first_surviving + 1; p < call.prims; ++p)
+        OnDrawSingle(gs::Gs::DrawCall{call.prim, call.context, call.texa, call.vertices + std::size_t(p) * call.per,
+                                      call.per, call.fogcol, call.pabe, call.generation});
+}
+
 /* PS2HOST_NATIVE_VERIFY=1: each native draw's triangles made on the CPU as
    gs_mesh.vert makes them (culled as it culls), set against those its held
    packet would have drawn (the GS's vertices, in order). */
@@ -2748,7 +3019,37 @@ void VerifyEnd() {
 bool OnNative(const gs::Gs::NativeCall& call) {
     Bridge& s = *g_bridge;
     if (!s.primary || call.count < 7) return false;
+    static u64 generation = 0;
     const u32 flags = call.words[0];
+    // Direct pre-transformed triangle/sprite batch (generic_native::kFlagDirectBatch):
+    // bypasses GIF tag encoding/decoding and routes straight into OnDrawRun while
+    // inheriting all current GS registers.
+    if (flags & generic_native::kFlagDirectBatch) {
+        const u32 per = call.words[5], prims = call.words[6];
+        if ((per != 2 && per != 3) || !prims) return false;
+        const std::size_t total = std::size_t(per) * prims;
+        if (call.count < 7 + total * 8) return false;
+        static thread_local std::vector<gs::Vertex> verts;
+        verts.resize(total);
+        const u32* w = call.words + 7;
+        for (std::size_t i = 0; i < total; ++i, w += 8) {
+            gs::Vertex& v = verts[i];
+            std::memcpy(&v.x, w + 0, 4);
+            std::memcpy(&v.y, w + 1, 4);
+            v.z = w[2];
+            v.r = u8(w[3]);
+            v.g = u8(w[3] >> 8);
+            v.b = u8(w[3] >> 16);
+            v.a = u8(w[3] >> 24);
+            std::memcpy(&v.s, w + 4, 4);
+            std::memcpy(&v.t, w + 5, 4);
+            std::memcpy(&v.q, w + 6, 4);
+            v.fog = u8(w[7]);
+        }
+        OnDrawRun(gs::Gs::DrawRunCall{call.prim, call.context, call.texa, verts.data(), per, prims,
+                                      call.fogcol, call.pabe, ~0ull - ++generation});
+        return true;
+    }
     const u64 key = u64(call.words[1]) | u64(call.words[2]) << 32;
     if (flags & 2) {
         // (every mesh of the payload's kind: the room's, or the characters')
@@ -2792,7 +3093,6 @@ bool OnNative(const gs::Gs::NativeCall& call) {
     v[0].x = x0, v[0].y = y0;
     v[1].x = x0 + 2.0f * w, v[1].y = y0;
     v[2].x = x0, v[2].y = y0 + 2.0f * h;
-    static u64 generation = 0;
     const bool no_packet = (flags & 4) != 0;
     {
         // (the CPU's copy of the mesh, for a draw declined with no packet after it, and the check)
@@ -2828,7 +3128,38 @@ bool OnNative(const gs::Gs::NativeCall& call) {
         OnDraw(gs::Gs::DrawCall{call.prim, call.context, call.texa, v, 3, call.fogcol, call.pabe, ~0ull - ++generation});
         g_native = nullptr;
     }
-    if (no_packet && (flags & 0x200) && !draw.drawn) {
+    if (no_packet && (flags & generic_native::kFlagGenericMesh) && !draw.drawn) {
+        // Generic native mesh declined (or PS2HOST_NATIVE_FALLBACK=1): evaluate on
+        // the CPU via generic_native::EvaluateVertex and submit in one OnDrawRun.
+        static thread_local std::vector<gs::Vertex> tris;
+        tris.clear();
+        auto found = TheVerify().meshes.find(key);
+        const u32 quads = call.words[5], indices = call.words[6];
+        if (found != TheVerify().meshes.end() && quads >= generic_native::kHeaderQuads &&
+            call.count >= 7 + quads * 4 + indices) {
+            const float* h = reinterpret_cast<const float*>(call.words + 7);
+            const u32* index = call.words + 7 + quads * 4;
+            const std::vector<u32>& m = found->second;
+            const float* mesh_f = reinterpret_cast<const float*>(m.data());
+            const std::size_t num_verts = m.size() / 16;
+            tris.reserve(indices);
+            for (u32 i = 0; i + 2 < indices; i += 3) {
+                if (index[i] >= num_verts || index[i + 1] >= num_verts || index[i + 2] >= num_verts) continue;
+                gs::Vertex tv[3];
+                if (!generic_native::EvaluateVertex(h, mesh_f + std::size_t(index[i + 0]) * 16, call.ofx, call.ofy, &tv[0]) ||
+                    !generic_native::EvaluateVertex(h, mesh_f + std::size_t(index[i + 1]) * 16, call.ofx, call.ofy, &tv[1]) ||
+                    !generic_native::EvaluateVertex(h, mesh_f + std::size_t(index[i + 2]) * 16, call.ofx, call.ofy, &tv[2]))
+                    continue;
+                tris.push_back(tv[0]);
+                tris.push_back(tv[1]);
+                tris.push_back(tv[2]);
+            }
+        }
+        if (!tris.empty())
+            OnDrawRun(gs::Gs::DrawRunCall{call.prim, call.context, call.texa, tris.data(), 3, u32(tris.size() / 3),
+                                          call.fogcol, call.pabe, ~0ull - ++generation});
+        draw.drawn = true;
+    } else if (no_packet && (flags & 0x200) && !draw.drawn) {
         // RenderWare's declined: its triangles made on the CPU (rw_native.h, the shader's twin).
         static std::vector<gs::Vertex> tris;
         tris.clear();
@@ -3367,8 +3698,10 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     if (const char* dir = std::getenv("PS2HOST_GPU_DUMP_DIR")) bridge.dump_passes = dir;
     bridge.targets_as_textures = mode == GpuMode::ShadowRtt;
     gs::Gs& g = gs::TheGs();
+    g_fast.valid = false;
     g.on_draw = OnDraw;
     if (bridge.primary) {
+        g.on_draw_run = OnDrawRun;
         g.on_native = OnNative;
         // (a capture's replay.bin: the meshes held now, which its native draws may use without sending)
         g.on_record_begin = [](std::FILE* out) {
@@ -3404,6 +3737,9 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             SyncWrite(*g_bridge, begin, end, cover);
         };
         g.on_clut_load = [](u64 tex0, u64 texa) { return LoadClut(*g_bridge, tex0, texa); };
+        g.on_local_copy = [](u64 bitbltbuf, u64 trxpos, u64 trxreg) {
+            return OnLocalCopy(*g_bridge, bitbltbuf, trxpos, trxreg);
+        };
         g.on_transfer_done = [] { ApplyPatch(*g_bridge); };
     }
     if (show || bridge.primary) {

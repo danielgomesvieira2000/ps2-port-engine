@@ -73,6 +73,7 @@
 #include "swizzle_depth_comp.h"
 #include "decode_comp.h"
 #include "decode_image_comp.h"
+#include "local_copy_comp.h"
 #include "upscale_comp.h"
 #include "upscale_mip_comp.h"
 #include "patch_comp.h"
@@ -91,6 +92,7 @@
 #include "gs_mesh_chars_vert.h"
 #include "gs_mesh_rw_nofma_vert.h"
 #include "gs_mesh_rw_gen_nofma_vert.h"
+#include "gs_mesh_generic_vert.h"
 #include "gs_mesh_enh_vert.h"
 #include "gs_mesh_chars_enh_vert.h"
 #include "gs_frag_lit.h"
@@ -102,6 +104,7 @@
 #include "d3d_gs_mesh_chars_vert_dxbc.h"
 #include "d3d_gs_mesh_rw_vert_dxbc.h"
 #include "d3d_gs_mesh_rw_gen_vert_dxbc.h"
+#include "d3d_gs_mesh_generic_vert_dxbc.h"
 #include "d3d_gs_mesh_enh_vert_dxbc.h"
 #include "d3d_gs_mesh_chars_enh_vert_dxbc.h"
 #include "d3d_gs_frag_lit_dxbc.h"
@@ -120,6 +123,7 @@
 #include "d3d_swizzle_depth_dxbc.h"
 #include "d3d_decode_dxbc.h"
 #include "d3d_decode_image_dxbc.h"
+#include "d3d_local_copy_dxbc.h"
 #include "d3d_upscale_dxbc.h"
 #include "d3d_upscale_mip_dxbc.h"
 #include "d3d_patch_dxbc.h"
@@ -583,6 +587,7 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_gs_mesh_chars_vert, dxbc_d3d_gs_mesh_chars_vert),
     PS2GPU_SHADER(spirv_gs_mesh_rw_nofma_vert, dxbc_d3d_gs_mesh_rw_vert),
     PS2GPU_SHADER(spirv_gs_mesh_rw_gen_nofma_vert, dxbc_d3d_gs_mesh_rw_gen_vert),     // (PS2HOST_MESH_GENERATED)
+    PS2GPU_SHADER(spirv_gs_mesh_generic_vert, dxbc_d3d_gs_mesh_generic_vert),
     PS2GPU_SHADER(spirv_gs_mesh_enh_vert, dxbc_d3d_gs_mesh_enh_vert),
     PS2GPU_SHADER(spirv_gs_mesh_chars_enh_vert, dxbc_d3d_gs_mesh_chars_enh_vert),
     PS2GPU_SHADER(spirv_gs_frag_lit, dxbc_d3d_gs_frag_lit),
@@ -600,6 +605,7 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_swizzle_depth_comp, dxbc_d3d_swizzle_depth),
     PS2GPU_SHADER(spirv_decode_comp, dxbc_d3d_decode),
     PS2GPU_SHADER(spirv_decode_image_comp, dxbc_d3d_decode_image),
+    PS2GPU_SHADER(spirv_local_copy_comp, dxbc_d3d_local_copy),
     PS2GPU_SHADER(spirv_upscale_comp, dxbc_d3d_upscale),
     PS2GPU_SHADER(spirv_upscale_mip_comp, dxbc_d3d_upscale_mip),
     PS2GPU_SHADER(spirv_patch_comp, dxbc_d3d_patch),

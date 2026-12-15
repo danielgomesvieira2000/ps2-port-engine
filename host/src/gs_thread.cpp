@@ -387,6 +387,10 @@ struct RingSink {
         std::memcpy(e + 1, &v, sizeof v);
         f.Append(1 + kVertexWords);
     }
+    bool CanDrawRun() const { return false; }
+    void TakeVertexQueue(gs::Vertex[3], u32* queued) const { *queued = 0; }
+    void PutVertexQueue(const gs::Vertex[3], u32) {}
+    void PushDrawRun(const gs::Vertex*, u32, u32) {}
     void Image(const gs::u8* data, u32 qwords) {
         while (qwords) {
             const u32 run = std::min(qwords, kMaxRun / 4);

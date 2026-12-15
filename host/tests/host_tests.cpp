@@ -20,6 +20,7 @@
 #include "ps2host/disc.h"
 #include "ps2host/dma.h"
 #include "ps2host/gs.h"
+#include "ps2host/generic_native.h"
 #include "ps2host/bindings.h"
 #include "ps2host/custom_songs.h"
 #include "ps2host/high_fps.h"
@@ -3558,10 +3559,284 @@ void HighFpsCapsAndUnlocked() {
     ps2host::SetSetting("frame_rate", "60");
 }
 
+// Batched GIF PACKED fast-run decoder (GifDecode::PackedGeometryRun) vs scalar
+// per-vertex decoding: must emit identical primitives, vertex fields, queue
+// continuation across arbitrary chunk splits, field-mode offset masking, and
+// register_writes counts across tri list, tri strip (with ADC + fog), tri fan,
+// and sprites.
+void GsPackedGeometryRunMatchesScalar() {
+    using namespace ps2host::gs;
+    struct Captured {
+        u64 prim;
+        u32 count;
+        Vertex v[3];
+    };
+    auto same_v = [](const Vertex& a, const Vertex& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a &&
+               a.s == b.s && a.t == b.t && a.q == b.q && a.fog == b.fog;
+    };
+    auto push_tag = [](std::vector<u32>& out, u32 nloop, bool pre, u32 prim, u32 nreg, u64 regs) {
+        const u64 lo = u64(nloop & 0x7FFFu) | (pre ? (1ull << 46) : 0ull) | (u64(prim & 0x7FFu) << 47) |
+                       (u64(nreg & 0xFu) << 60);
+        out.push_back(u32(lo));
+        out.push_back(u32(lo >> 32));
+        out.push_back(u32(regs));
+        out.push_back(u32(regs >> 32));
+    };
+    auto push_st = [](std::vector<u32>& out, float s, float t, float q) {
+        u32 ws, wt, wq;
+        std::memcpy(&ws, &s, 4);
+        std::memcpy(&wt, &t, 4);
+        std::memcpy(&wq, &q, 4);
+        out.insert(out.end(), {ws, wt, wq, 0u});
+    };
+    auto push_uv = [](std::vector<u32>& out, u32 u, u32 v) { out.insert(out.end(), {u, v, 0u, 0u}); };
+    auto push_rgba = [](std::vector<u32>& out, u32 r, u32 g, u32 b, u32 a) { out.insert(out.end(), {r, g, b, a}); };
+    auto push_xyzf = [](std::vector<u32>& out, u32 x, u32 y, u32 z, u32 fog, bool adc) {
+        out.insert(out.end(), {x, y, z << 4, ((fog & 0xFFu) << 4) | (adc ? 0x8000u : 0u)});
+    };
+    auto push_xyz = [](std::vector<u32>& out, u32 x, u32 y, u32 z, bool adc) {
+        out.insert(out.end(), {x, y, z, adc ? 0x8000u : 0u});
+    };
+
+    std::vector<u32> stream;
+    // 1. Triangle list (prim = 3 | IIP | TME = 0x1B): 6 vertices = 2 triangles, REGS = ST(2), RGBAQ(1), XYZ2(5)
+    push_tag(stream, 6, true, 3 | 0x08 | 0x10, 3, 0x512ull);
+    for (u32 i = 0; i < 6; ++i) {
+        push_st(stream, 0.1f * float(i + 1), 0.2f * float(i + 1), 0.5f + 0.1f * float(i));
+        push_rgba(stream, 10 + i * 20, 20 + i * 15, 30 + i * 10, 0x80);
+        push_xyz(stream, (2048 + i * 16) << 4, (2048 + (i % 3) * 16) << 4, 1000 + i * 100, false);
+    }
+    // 2. Triangle strip (prim = 4 | IIP | FGE = 0x2C): 6 vertices with ADC kick skip at vertex 3, REGS = RGBAQ(1), XYZF2(4)
+    push_tag(stream, 6, true, 4 | 0x08 | 0x20, 2, 0x41ull);
+    for (u32 i = 0; i < 6; ++i) {
+        push_rgba(stream, 40 + i * 10, 80, 120, 0x80);
+        push_xyzf(stream, (2048 + i * 12) << 4, (2048 + (i & 1) * 20) << 4, 2000 + i * 50, 0x40 + i * 16, i == 3);
+    }
+    // 3. Triangle fan (prim = 5 | IIP = 0x0D): 5 vertices = 3 triangles, REGS = RGBAQ(1), XYZ2(5)
+    push_tag(stream, 5, true, 5 | 0x08, 2, 0x51ull);
+    for (u32 i = 0; i < 5; ++i) {
+        push_rgba(stream, 200, 100 + i * 10, 50, 0x80);
+        push_xyz(stream, (2048 + i * 10) << 4, (2048 + i * 8) << 4, 3000, false);
+    }
+    // 4. Sprites (prim = 6 | TME | FST = 0x56): 6 vertices = 3 sprites, REGS = UV(3), RGBAQ(1), XYZ2(5)
+    push_tag(stream, 6, true, 6 | 0x10 | 0x40, 3, 0x513ull);
+    for (u32 i = 0; i < 6; ++i) {
+        push_uv(stream, (i * 8) << 4, (i * 4) << 4);
+        push_rgba(stream, 0x80, 0x80, 0x80, 0x80);
+        push_xyz(stream, (2048 + i * 16) << 4, (2048 + (i & 1) * 16) << 4, 500, false);
+    }
+
+    auto run = [&](bool use_run, u32 chunk_words, bool field_mode, u64* out_prims, std::vector<u64>* out_reg_writes) {
+        Gs g;
+        g.rasterize = false;
+        g.WriteRegister(0x18, u64(2048 << 4) | (u64((2048 << 4) + 8) << 32));  // XYOFFSET_1 with half-pixel OFY
+        if (field_mode) g.SetPrivileged(0x12000020u, 3ull);                    // SMODE2 INT|FFMD
+        std::vector<Captured> got;
+        g.on_draw = [&](const Gs::DrawCall& d) {
+            Captured c{d.prim, d.count, {}};
+            for (u32 i = 0; i < d.count; ++i) c.v[i] = d.vertices[i];
+            got.push_back(c);
+        };
+        if (use_run) {
+            g.on_draw_run = [&](const Gs::DrawRunCall& d) {
+                for (u32 p = 0; p < d.prims; ++p) {
+                    Captured c{d.prim, d.per, {}};
+                    for (u32 i = 0; i < d.per; ++i) c.v[i] = d.vertices[p * d.per + i];
+                    got.push_back(c);
+                }
+            };
+        }
+        for (std::size_t off = 0; off < stream.size(); off += chunk_words) {
+            const u32 n = u32(std::min<std::size_t>(chunk_words, stream.size() - off));
+            g.Words(1, stream.data() + off, n);
+        }
+        *out_prims = g.primitives();
+        out_reg_writes->assign(g.gif.register_writes.begin(), g.gif.register_writes.end());
+        return got;
+    };
+
+    for (bool field : {false, true}) {
+        u64 ref_prims = 0;
+        std::vector<u64> ref_regs;
+        const auto ref = run(false, u32(stream.size()), field, &ref_prims, &ref_regs);
+        Check(ref.size() == 2 + 3 + 3 + 3 && ref_prims == ref.size(),
+              field ? "GIF scalar reference primitive count (field mode)" : "GIF scalar reference primitive count");
+        for (u32 chunk : {u32(stream.size()), 32u, 13u, 7u, 3u}) {
+            u64 fast_prims = 0;
+            std::vector<u64> fast_regs;
+            const auto fast = run(true, chunk, field, &fast_prims, &fast_regs);
+            bool ok = fast.size() == ref.size() && fast_prims == ref_prims && fast_regs == ref_regs;
+            for (std::size_t i = 0; ok && i < ref.size(); ++i) {
+                ok = fast[i].prim == ref[i].prim && fast[i].count == ref[i].count;
+                for (u32 k = 0; ok && k < ref[i].count; ++k) ok = same_v(fast[i].v[k], ref[i].v[k]);
+            }
+            char msg[128];
+            std::snprintf(msg, sizeof msg, "GIF PackedGeometryRun matches scalar (field=%d, chunk=%u)", int(field),
+                          unsigned(chunk));
+            Check(ok, msg);
+        }
+    }
+}
+
+// Gs::Touch whole-page fast path must produce the exact same cover[] bytes as
+// the per-block Memory::Address loop for CT32, CT16, T8, and T4 at y=0 and y>0.
+void GsTouchFastPathMatchesBlockLoop() {
+    using namespace ps2host::gs;
+    struct Case { u32 psm, bw, y, w, h, cw, ch; const char* name; };
+    const Case cases[] = {
+        {PSMCT32, 4, 0, 256, 64, 8, 8, "CT32 y=0"},
+        {PSMCT32, 4, 32, 256, 64, 8, 8, "CT32 y=32"},
+        {PSMCT16, 2, 0, 128, 128, 16, 8, "CT16 y=0"},
+        {PSMCT16, 2, 64, 128, 64, 16, 8, "CT16 y=64"},
+        {PSMT8, 4, 0, 256, 128, 16, 16, "T8 y=0"},
+        {PSMT8, 4, 64, 256, 64, 16, 16, "T8 y=64"},
+        {PSMT4, 4, 0, 256, 128, 32, 16, "T4 y=0"},
+        {PSMT4, 4, 128, 256, 128, 32, 16, "T4 y=128"},
+    };
+    for (const Case& c : cases) {
+        Gs g;
+        u32 got_begin = 0, got_end = 0;
+        std::vector<u8> got_cover;
+        g.on_memory = [](u32, u32, bool) {};
+        g.on_write = [&](u32 begin, u32 end, const u8* cover) {
+            got_begin = begin;
+            got_end = end;
+            got_cover.assign(cover, cover + (end - begin));
+        };
+        const u32 bp = 0x100;
+        // Trigger Touch via BITBLTBUF + TRXPOS + TRXREG + TRXDIR=0
+        g.WriteRegister(0x50, (u64(bp) << 32) | (u64(c.bw) << 48) | (u64(c.psm) << 56));
+        g.WriteRegister(0x51, u64(c.y) << 48);
+        g.WriteRegister(0x52, u64(c.w) | (u64(c.h) << 32));
+        g.WriteRegister(0x53, 0ull);
+        // Compute reference via per-block Memory::Address loop
+        std::vector<u8> want(got_end - got_begin, 0);
+        for (u32 cy = c.y / c.ch * c.ch; cy < c.y + c.h; cy += c.ch)
+            for (u32 cx = 0; cx < c.w; cx += c.cw) {
+                u32 nibble = 0;
+                const u32 block = Memory::Address(bp, c.bw, cx, cy, c.psm, &nibble) / 256;
+                const bool whole = cx + c.cw <= c.w && cy >= c.y && cy + c.ch <= c.y + c.h;
+                want[block - got_begin] = std::max<u8>(want[block - got_begin], whole ? 2 : 1);
+            }
+        Check(!got_cover.empty() && got_cover == want,
+              (std::string("Gs::Touch fast path matches block loop: ") + c.name).c_str());
+    }
+}
+
+#if PS2HOST_VULKAN
+// GPU LocalCopy (local_copy.comp) must match software GS LocalToLocal byte-for-byte
+// across CT32 (including overlapping src/dst), CT24 (preserving top byte), CT16, T8, and T4.
+void GpuLocalCopyMatchesSoftwareGs() {
+    using namespace ps2host::gs;
+    std::string error;
+    auto gpu = ps2gpu::CreateGpu(&error);
+    if (!gpu) return;
+    auto renderer = ps2gpu::CreateGsRenderer(*gpu, &error);
+    if (!renderer || !renderer->CanLocalCopy()) return;
+
+    Memory ref;
+    u32 seed = 0x13572468u;
+    auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed; };
+    for (u32 i = 0; i < 4096 * 256; i += 4) {
+        const u32 v = next();
+        std::memcpy(ref.data() + i, &v, 4);
+    }
+    renderer->MemoryWrite(0, 4096, ref.data());
+
+    auto run_copy = [&](u32 sbp, u32 sbw, u32 spsm, u32 sx, u32 sy, u32 dbp, u32 dbw, u32 dpsm, u32 dx, u32 dy, u32 w,
+                        u32 h, const char* name) {
+        // Software GS LocalToLocal reference on `ref`
+        std::vector<u32> tmp(std::size_t(w) * h);
+        for (u32 y = 0; y < h; ++y)
+            for (u32 x = 0; x < w; ++x)
+                tmp[y * w + x] = ref.Read(sbp, sbw, (sx + x) % 2048, (sy + y) % 2048, spsm);
+        for (u32 y = 0; y < h; ++y)
+            for (u32 x = 0; x < w; ++x)
+                ref.Write(dbp, dbw, (dx + x) % 2048, (dy + y) % 2048, dpsm, tmp[y * w + x]);
+
+        // GPU LocalCopy
+        renderer->LocalCopy(ps2gpu::GsLocalCopy{sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h});
+        std::vector<u8> gpu_bytes(4096 * 256);
+        renderer->MemoryRead(0, 4096, gpu_bytes.data());
+        Check(std::memcmp(gpu_bytes.data(), ref.data(), gpu_bytes.size()) == 0,
+              (std::string("GPU LocalCopy matches software GS: ") + name).c_str());
+    };
+
+    run_copy(0x000, 2, PSMCT32, 5, 3, 0x200, 2, PSMCT32, 7, 9, 43, 29, "CT32 disjoint");
+    run_copy(0x200, 2, PSMCT32, 7, 9, 0x200, 2, PSMCT32, 11, 12, 43, 29, "CT32 overlapping (+4,+3)");
+    run_copy(0x000, 2, PSMCT24, 2, 1, 0x400, 2, PSMCT24, 3, 5, 37, 25, "CT24 preserves dst top byte");
+    run_copy(0x000, 2, PSMCT16, 3, 4, 0x600, 2, PSMCT16, 9, 6, 51, 33, "CT16 sub-rect");
+    run_copy(0x000, 2, PSMT8, 5, 7, 0x800, 2, PSMT8, 13, 11, 47, 31, "T8 sub-rect");
+    run_copy(0x000, 2, PSMT4, 3, 5, 0xA00, 2, PSMT4, 15, 9, 53, 35, "T4 sub-rect");
+}
+#endif
+
+// Generic native mesh CPU evaluator & payload helpers (generic_native.h).
+void GenericNativeCpuAndDirectBatch() {
+    using namespace ps2host::generic_native;
+    MeshHeader h;
+    SetHeaderFlags(&h, kGenericLit | kGenericFog | kGenericPerspectiveTex);
+    h.mvp[0][0] = 1.0f;
+    h.mvp[1][1] = 1.0f;
+    h.mvp[2][2] = 1.0f;
+    h.mvp[3][3] = 2.0f;  // clip.w = 2 -> q = 0.5
+    h.viewport[0] = 320.0f * 16.0f;
+    h.viewport[1] = 224.0f * 16.0f;
+    h.viewport[2] = 2048.0f * 16.0f;
+    h.viewport[3] = 2048.0f * 16.0f;
+    h.depth_fog[0] = 1000.0f;
+    h.depth_fog[1] = 5000.0f;
+    h.depth_fog[2] = 200.0f;
+    h.depth_fog[3] = 20.0f;  // fog = 0.5 * 200 + 20 = 120
+    h.light_dir[0][2] = 1.0f;
+    h.light_col[0][0] = 100.0f;
+    h.light_col[0][1] = 60.0f;
+    h.light_col[0][2] = 20.0f;
+    h.ambient[0] = 28.0f;
+    h.ambient[1] = 40.0f;
+    h.ambient[2] = 80.0f;
+    h.ambient[3] = 1.0f;
+
+    MeshVertex mv{};
+    mv.pos[0] = 0.5f; mv.pos[1] = -0.5f; mv.pos[2] = 1.0f; mv.pos[3] = 1.0f;
+    mv.normal_fog[2] = 1.0f;
+    mv.uv_extra[0] = 0.5f; mv.uv_extra[1] = 0.25f;
+    mv.color[0] = 128.0f; mv.color[1] = 128.0f; mv.color[2] = 128.0f; mv.color[3] = 0x80;
+
+    ps2host::gs::Vertex out{};
+    const bool ok = EvaluateVertex(reinterpret_cast<const float*>(&h), reinterpret_cast<const float*>(&mv),
+                                   2048u << 4, 2048u << 4, &out);
+    Check(ok && out.x == 80.0f && out.y == -56.0f && out.z == 5500u && out.r == 128 && out.g == 100 && out.b == 100 &&
+              out.a == 128 && out.s == 0.25f && out.t == 0.125f && out.q == 0.5f && out.fog == 120,
+          "generic_native::EvaluateVertex computes exact lit/fogged/projected GS vertex");
+
+    // Payload round-trip for DirectBatch through Gs::Native callback
+    DirectVertex dv[3] = {
+        {10.0f, 10.0f, 100u, 0x80204060u, 0.0f, 0.0f, 1.0f, 255u},
+        {30.0f, 10.0f, 100u, 0x80204060u, 1.0f, 0.0f, 1.0f, 255u},
+        {10.0f, 30.0f, 100u, 0x80204060u, 0.0f, 1.0f, 1.0f, 255u},
+    };
+    std::vector<u32> payload;
+    BuildDirectBatchPayload(3ull, 3u, dv, 1u, &payload);
+    ps2host::gs::Gs g;
+    bool got_native = false;
+    g.on_native = [&](const ps2host::gs::Gs::NativeCall& call) {
+        got_native = (call.words[0] & kFlagDirectBatch) != 0 && call.words[5] == 3u && call.words[6] == 1u &&
+                     call.prim == 3ull;
+        return true;
+    };
+    g.Native(payload.data(), u32(payload.size()));
+    Check(got_native, "Gs::Native delivers DirectBatch payload with tag PRIM");
+}
+
 int main() {
     DiscSha256AndVerifyBoot();
     HighFpsCapsAndUnlocked();
     GsTouchHighByteUses32RowPages();
+    GsPackedGeometryRunMatchesScalar();
+    GsTouchFastPathMatchesBlockLoop();
+    GenericNativeCpuAndDirectBatch();
     EeFloatDivByZeroSaturates();
     SettingsReadPastAByteOrderMark();
     BlanksLockToTheScreen();
@@ -3601,6 +3876,7 @@ int main() {
     GpuMemorySwizzlesAsTheGs();
     GpuScaledColourTransfersAsTheGs();
     GpuDecodesTexturesAsTheGs();
+    GpuLocalCopyMatchesSoftwareGs();
 #endif
     VifRunsMicroprogramsOnAVu();
     MemoryCardKeepsSaves();

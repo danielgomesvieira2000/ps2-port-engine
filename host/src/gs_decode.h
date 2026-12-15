@@ -79,10 +79,156 @@ struct GifDecode {
        locals (a quadword's descriptor shifted out of the tag, and the tag's
        fields read again, each time were most of the decoding). Returns
        where it stopped. */
+    static bool HalfOffsetEnabled() {
+        static const bool on = std::getenv("PS2HOST_HALF_OFFSET") != nullptr;
+        return on;
+    }
+
+    /* Homogeneous PACKED geometry run: when every descriptor in the tag is
+       vertex data (ST, RGBAQ, UV, FOG, XYZF2/3, XYZ2/3, NOP — no A+D or state
+       registers) and the sink accepts batched runs, decode all available loops
+       directly into a contiguous primitive buffer with hoisted XYOFFSET/PRIM
+       and submit them in one PushDrawRun call. Returns the new word index, or
+       `i` unchanged if the tag is not eligible. */
+    static u32 PackedGeometryRun(GifState& s, Sink& k, GifState::Path& p, const u32 descriptors[16], u32 nregs,
+                                 const u32* words, u32 count, u32 i) {
+        for (u32 r = 0; r < nregs; ++r) {
+            switch (descriptors[r]) {
+                case 0x1: case 0x2: case 0x3: case 0x4: case 0x5:
+                case 0xA: case 0xC: case 0xD: case 0xF:
+                    break;
+                default:
+                    return i;
+            }
+        }
+        const u64 prim = (s.prmodecont & 1) ? s.prim : ((s.prim & 7) | (s.prmode & ~7ull));
+        const u32 type = u32(prim & 7);
+        if (type < 3 || type > 6) return i;
+        const u32 loop_words = 4 * nregs;
+        const u32 avail = (count - i) / loop_words;
+        const u32 run_loops = p.loops < avail ? p.loops : avail;
+        if (run_loops < 2) return i;
+
+        const u64 xyoffset = s.xyoffset[(prim >> 9) & 1];
+        const bool field_mode = Bits(s.smode2, 0, 1) && Bits(s.smode2, 1, 1);
+        const float ofx = float(Bits(xyoffset, 0, 16));
+        const float ofy = float(field_mode && !HalfOffsetEnabled() ? Bits(xyoffset, 32, 16) & ~15u : Bits(xyoffset, 32, 16));
+
+        float q = s.q;
+        u64 rgbaq = s.rgbaq, st = s.st, uv = s.uv;
+        u8 fog = s.fog;
+        Vertex queue[3];
+        u32 queued = 0;
+        k.TakeVertexQueue(queue, &queued);
+
+        static thread_local std::vector<Vertex> out_verts;
+        out_verts.clear();
+        const u32 per = type == 6 ? 2u : 3u;
+        out_verts.reserve(std::size_t(run_loops) * per);
+        u32 prims = 0;
+        u64 reg_counts[16] = {};
+
+        for (u32 l = 0; l < run_loops; ++l) {
+            for (u32 r = 0; r < nregs; ++r) {
+                const u64 low = u64(words[i]) | u64(words[i + 1]) << 32;
+                const u64 high = u64(words[i + 2]) | u64(words[i + 3]) << 32;
+                i += 4;
+                const u32 d = descriptors[r];
+                switch (d) {
+                    case 0x1: {
+                        u32 qbits;
+                        std::memcpy(&qbits, &q, 4);
+                        rgbaq = Bits(low, 0, 8) | Bits(low, 32, 8) << 8 | u64(Bits(high, 0, 8)) << 16 |
+                                u64(Bits(high, 32, 8)) << 24 | u64(qbits) << 32;
+                        break;
+                    }
+                    case 0x2:
+                        st = low;
+                        q = AsFloat(u32(high));
+                        break;
+                    case 0x3:
+                        uv = Bits(low, 0, 14) | u64(Bits(low, 32, 14)) << 16;
+                        break;
+                    case 0xA:
+                        fog = u8(Bits(high, 36, 8));
+                        ++reg_counts[0xA];
+                        break;
+                    case 0x4: case 0xC: case 0x5: case 0xD: {
+                        const bool f = d == 0x4 || d == 0xC;
+                        const bool adc = d == 0xC || d == 0xD || Bits(high, 47, 1) != 0;
+                        ++reg_counts[f ? (adc ? 0xC : 0x4) : (adc ? 0xD : 0x5)];
+                        Vertex v;
+                        v.x = (float(Bits(low, 0, 16)) - ofx) * (1.0f / 16.0f);
+                        v.y = (float(Bits(low, 32, 16)) - ofy) * (1.0f / 16.0f);
+                        v.z = f ? Bits(high, 4, 24) : u32(high);
+                        v.fog = f ? u8(Bits(high, 36, 8)) : fog;
+                        v.r = u8(rgbaq); v.g = u8(rgbaq >> 8); v.b = u8(rgbaq >> 16); v.a = u8(rgbaq >> 24);
+                        v.q = AsFloat(u32(rgbaq >> 32));
+                        v.s = AsFloat(u32(st));
+                        v.t = AsFloat(u32(st >> 32));
+                        v.u = Bits(uv, 0, 14);
+                        v.v = Bits(uv, 16, 14);
+                        if (queued == 3) {
+                            queue[0] = queue[1];
+                            queue[1] = queue[2];
+                            queued = 2;
+                        }
+                        queue[queued++] = v;
+                        if (type == 6) {
+                            if (queued == 2) {
+                                if (!adc) {
+                                    out_verts.push_back(queue[0]);
+                                    out_verts.push_back(queue[1]);
+                                    ++prims;
+                                }
+                                queued = 0;
+                            }
+                        } else if (queued == 3) {
+                            if (!adc) {
+                                out_verts.push_back(queue[0]);
+                                out_verts.push_back(queue[1]);
+                                out_verts.push_back(queue[2]);
+                                ++prims;
+                            }
+                            if (type == 3) {
+                                queued = 0;
+                            } else if (type == 4) {
+                                queue[0] = queue[1];
+                                queue[1] = queue[2];
+                                queued = 2;
+                            } else {
+                                queue[1] = queue[2];
+                                queued = 2;
+                            }
+                        }
+                        break;
+                    }
+                    default: break;
+                }
+            }
+        }
+        s.q = q;
+        s.rgbaq = rgbaq;
+        s.st = st;
+        s.uv = uv;
+        s.fog = fog;
+        for (u32 r = 0; r < 16; ++r)
+            if (reg_counts[r]) s.register_writes[r] += reg_counts[r];
+        p.loops -= run_loops;
+        p.reg = 0;
+        k.PutVertexQueue(queue, queued);
+        if (prims) k.PushDrawRun(out_verts.data(), per, prims);
+        return i;
+    }
+
     static u32 PackedRun(GifState& s, Sink& k, GifState::Path& p, const u32* words, u32 count, u32 i) {
         u32 descriptors[16];
         const u32 nregs = p.nregs;
         for (u32 r = 0; r < nregs; ++r) descriptors[r] = u32(p.tag_high >> (4 * r)) & 15;
+        if (p.reg == 0 && p.loops >= 2 && count - i >= 8 * nregs && k.CanDrawRun()) {
+            const u32 next = PackedGeometryRun(s, k, p, descriptors, nregs, words, count, i);
+            if (next != i) return next;
+        }
         u32 reg = p.reg, loops = p.loops;
         while (loops && count - i >= 4) {
             const u64 low = u64(words[i]) | u64(words[i + 1]) << 32;
@@ -212,9 +358,8 @@ struct GifDecode {
                 // the lines. Shown a field at a time on a progressive screen that
                 // shook the picture up and down; drawn on the whole pixel, both
                 // fields stand still (PS2HOST_HALF_OFFSET=1 keeps the console's).
-                static const bool half_offset = std::getenv("PS2HOST_HALF_OFFSET") != nullptr;
                 const bool field_mode = Bits(s.smode2, 0, 1) && Bits(s.smode2, 1, 1);
-                const u32 ofy = field_mode && !half_offset ? Bits(xyoffset, 32, 16) & ~15u : Bits(xyoffset, 32, 16);
+                const u32 ofy = field_mode && !HalfOffsetEnabled() ? Bits(xyoffset, 32, 16) & ~15u : Bits(xyoffset, 32, 16);
                 v.y = (float(Bits(value, 16, 16)) - float(ofy)) / 16.0f;
                 v.z = f ? Bits(value, 32, 24) : u32(value >> 32);
                 v.fog = f ? u8(value >> 56) : s.fog;

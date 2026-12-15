@@ -1,0 +1,133 @@
+#version 450
+// GS local-to-local transfer (TRXDIR = 2) directly in GPU local memory
+// (engine/host/src/gs.cpp, LocalToLocal):
+//   pass 0: read source rectangle (sx, sy, w, h) in spsm into Linear[]
+//   pass 1: write Linear[] to destination rectangle (dx, dy, w, h) in dpsm
+// Using Linear[] as an intermediate buffer handles overlapping source and
+// destination rectangles identically to CPU memmove / LocalToLocal().
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) buffer Memory { uint mem[]; };
+layout(std430, binding = 1) buffer Linear { uint lin[]; };
+layout(std430, binding = 3) buffer Tables { uint tables[768]; };
+
+layout(push_constant) uniform Params {
+    uint sbp, sbw, spsm, sx, sy;
+    uint dbp, dbw, dpsm, dx, dy;
+    uint w, h;
+    uint pass;          // 0: src -> linear, 1: linear -> dst
+} p;
+
+const uint PSMCT32 = 0x00u, PSMCT24 = 0x01u, PSMCT16 = 0x02u, PSMCT16S = 0x0Au;
+const uint PSMT8 = 0x13u, PSMT4 = 0x14u, PSMT8H = 0x1Bu, PSMT4HL = 0x24u, PSMT4HH = 0x2Cu;
+const uint PSMZ32 = 0x30u, PSMZ24 = 0x31u, PSMZ16 = 0x32u, PSMZ16S = 0x3Au;
+
+const uint kMask = (4u << 20) - 1u;
+
+// Table offsets in tables[768], initialized once by decode.comp mode 2.
+const uint kAtBlock32 = 0u, kAtBlockZ32 = 32u, kAtBlock16 = 64u, kAtBlock16S = 96u, kAtBlockZ16 = 128u,
+           kAtBlockZ16S = 160u, kAtColumn32 = 192u, kAtColumn16 = 256u, kAtColumn8 = 384u, kAtColumn4 = 512u;
+
+uint Page(uint bp, uint ppr, uint px, uint py) { return bp + 32u * (py * max(ppr, 1u) + px); }
+
+uint ReadPixel(uint bp, uint bw, uint psm, uint x, uint y) {
+    if (psm == PSMT8) {
+        const uint block = Page(bp, bw / 2u, x / 128u, y / 64u) +
+                           tables[kAtBlock32 + ((y % 64u) / 16u) * 8u + (x % 128u) / 16u];
+        const uint row = y % 16u;
+        const uint a = (block * 256u + tables[kAtColumn8 + (row % 8u) * 16u + x % 16u] + (row >= 8u ? 128u : 0u)) & kMask;
+        return (mem[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu;
+    }
+    if (psm == PSMT4) {
+        const uint block = Page(bp, bw / 2u, x / 128u, y / 128u) +
+                           tables[kAtBlock16 + ((y % 128u) / 16u) * 4u + (x % 128u) / 32u];
+        const uint row = y % 16u;
+        const uint index = tables[kAtColumn4 + (row % 8u) * 32u + x % 32u] + (row >= 8u ? 256u : 0u);
+        const uint a = (block * 256u + index / 2u) & kMask;
+        const uint shift = (a & 3u) * 8u + (index & 1u) * 4u;
+        return (mem[a >> 2] >> shift) & 0xFu;
+    }
+    if (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) {
+        const uint i = ((y % 64u) / 8u) * 4u + (x % 64u) / 16u;
+        const uint at = psm == PSMCT16 ? kAtBlock16 : psm == PSMCT16S ? kAtBlock16S : psm == PSMZ16 ? kAtBlockZ16 : kAtBlockZ16S;
+        const uint a = ((Page(bp, bw, x / 64u, y / 64u) + tables[at + i]) * 256u +
+                        tables[kAtColumn16 + (y % 8u) * 16u + x % 16u] * 2u) & kMask;
+        return (mem[a >> 2] >> ((a & 2u) * 8u)) & 0xFFFFu;
+    }
+    // 32-bit layouts: CT32, CT24, Z32, Z24, and T8H/T4HL/T4HH in the top byte.
+    const uint i = ((y % 32u) / 8u) * 8u + (x % 64u) / 8u;
+    const uint at = (psm == PSMZ32 || psm == PSMZ24) ? kAtBlockZ32 : kAtBlock32;
+    const uint a = ((Page(bp, bw, x / 64u, y / 32u) + tables[at + i]) * 256u +
+                    tables[kAtColumn32 + (y % 8u) * 8u + x % 8u] * 4u) & kMask;
+    const uint w = mem[a >> 2];
+    if (psm == PSMCT24 || psm == PSMZ24) return w & 0xFFFFFFu;
+    if (psm == PSMT8H) return w >> 24;
+    if (psm == PSMT4HL) return (w >> 24) & 0xFu;
+    if (psm == PSMT4HH) return w >> 28;
+    return w;
+}
+
+void WritePixel(uint bp, uint bw, uint psm, uint x, uint y, uint v) {
+    if (psm == PSMT8) {
+        const uint block = Page(bp, bw / 2u, x / 128u, y / 64u) +
+                           tables[kAtBlock32 + ((y % 64u) / 16u) * 8u + (x % 128u) / 16u];
+        const uint row = y % 16u;
+        const uint a = (block * 256u + tables[kAtColumn8 + (row % 8u) * 16u + x % 16u] + (row >= 8u ? 128u : 0u)) & kMask;
+        const uint shift = (a & 3u) * 8u;
+        atomicAnd(mem[a >> 2], ~(0xFFu << shift));
+        atomicOr(mem[a >> 2], (v & 0xFFu) << shift);
+        return;
+    }
+    if (psm == PSMT4) {
+        const uint block = Page(bp, bw / 2u, x / 128u, y / 128u) +
+                           tables[kAtBlock16 + ((y % 128u) / 16u) * 4u + (x % 128u) / 32u];
+        const uint row = y % 16u;
+        const uint index = tables[kAtColumn4 + (row % 8u) * 32u + x % 32u] + (row >= 8u ? 256u : 0u);
+        const uint a = (block * 256u + index / 2u) & kMask;
+        const uint shift = (a & 3u) * 8u + (index & 1u) * 4u;
+        atomicAnd(mem[a >> 2], ~(0xFu << shift));
+        atomicOr(mem[a >> 2], (v & 0xFu) << shift);
+        return;
+    }
+    if (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) {
+        const uint i = ((y % 64u) / 8u) * 4u + (x % 64u) / 16u;
+        const uint at = psm == PSMCT16 ? kAtBlock16 : psm == PSMCT16S ? kAtBlock16S : psm == PSMZ16 ? kAtBlockZ16 : kAtBlockZ16S;
+        const uint a = ((Page(bp, bw, x / 64u, y / 64u) + tables[at + i]) * 256u +
+                        tables[kAtColumn16 + (y % 8u) * 16u + x % 16u] * 2u) & kMask;
+        const uint shift = (a & 2u) * 8u;
+        atomicAnd(mem[a >> 2], ~(0xFFFFu << shift));
+        atomicOr(mem[a >> 2], (v & 0xFFFFu) << shift);
+        return;
+    }
+    const uint i = ((y % 32u) / 8u) * 8u + (x % 64u) / 8u;
+    const uint at = (psm == PSMZ32 || psm == PSMZ24) ? kAtBlockZ32 : kAtBlock32;
+    const uint a = ((Page(bp, bw, x / 64u, y / 32u) + tables[at + i]) * 256u +
+                    tables[kAtColumn32 + (y % 8u) * 8u + x % 8u] * 4u) & kMask;
+    const uint word = a >> 2;
+    if (psm == PSMCT24 || psm == PSMZ24) {
+        atomicAnd(mem[word], 0xFF000000u);
+        atomicOr(mem[word], v & 0xFFFFFFu);
+    } else if (psm == PSMT8H) {
+        atomicAnd(mem[word], 0x00FFFFFFu);
+        atomicOr(mem[word], (v & 0xFFu) << 24);
+    } else if (psm == PSMT4HL) {
+        atomicAnd(mem[word], 0xF0FFFFFFu);
+        atomicOr(mem[word], (v & 0xFu) << 24);
+    } else if (psm == PSMT4HH) {
+        atomicAnd(mem[word], 0x0FFFFFFFu);
+        atomicOr(mem[word], (v & 0xFu) << 28);
+    } else {
+        mem[word] = v;
+    }
+}
+
+void main() {
+    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.w || y >= p.h) return;
+    if (p.pass == 0u) {
+        lin[y * p.w + x] = ReadPixel(p.sbp, p.sbw, p.spsm, (p.sx + x) & 2047u, (p.sy + y) & 2047u);
+    } else {
+        WritePixel(p.dbp, p.dbw, p.dpsm, (p.dx + x) & 2047u, (p.dy + y) & 2047u, lin[y * p.w + x]);
+    }
+}

@@ -760,6 +760,173 @@ void MinifiedSpriteRange(ps2gpu::GsRenderer& renderer) {
     renderer.SetScale(1);
 }
 
+// DrawTriangleRun at >1x scale must bulk-append perspective 3D triangles while
+// still routing flat 2D quads through FlatQuadRange clamping (zero atlas bleed).
+void DrawTriangleRunAtScale(ps2gpu::GsRenderer& renderer) {
+    std::vector<std::uint32_t> tex(16 * 16, Rgba(0xFF, 0x00, 0x00, 0x80));
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) tex[std::size_t(y) * 16 + x] = Rgba(0x00, 0xE0, 0x20, 0x80);
+    renderer.SetScale(4);
+    renderer.SetScaleRule(0x2A0, 0x2A1, 1);
+    renderer.UploadTexture(952, tex.data(), 16, 16);
+
+    ps2gpu::GsDrawState clear = Target(0x2A0);
+    Rect(renderer, clear, 0, 0, 64, 64, Rgba(0x00, 0x00, 0x00, 0x80));
+
+    ps2gpu::GsDrawState st = Target(0x2A0);
+    st.textured = true;
+    st.texture = 952;
+    st.tw = 16;
+    st.th = 16;
+    st.bilinear = true;
+    st.wms = st.wmt = 1;
+    st.tfx = ps2gpu::TextureFunction::Decal;
+
+    // Mixed run: 1 perspective 3D triangle (varying z and q) + 1 flat 2D quad
+    // (2 triangles, constant z and q=1, bilinear atlas [0..8)x[0..8) next to red).
+    const ps2gpu::GsVertex run[9] = {
+        // Perspective 3D triangle in bottom-left [4..28, 36..58]
+        {4.0f, 36.0f, 0x400000u, 0x80, 0x80, 0x80, 0x80, 0.05f * 0.5f, 0.05f * 0.5f, 0.5f},
+        {28.0f, 36.0f, 0x200000u, 0x80, 0x80, 0x80, 0x80, 0.40f * 1.0f, 0.05f * 1.0f, 1.0f},
+        {4.0f, 58.0f, 0x100000u, 0x80, 0x80, 0x80, 0x80, 0.05f * 0.25f, 0.40f * 0.25f, 0.25f},
+        // Flat 2D quad in top-left [8..24, 8..24]
+        {8.0f, 8.0f, 0x1000u, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.0f, 1.0f},
+        {24.0f, 8.0f, 0x1000u, 0x80, 0x80, 0x80, 0x80, 0.5f, 0.0f, 1.0f},
+        {8.0f, 24.0f, 0x1000u, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.5f, 1.0f},
+        {24.0f, 8.0f, 0x1000u, 0x80, 0x80, 0x80, 0x80, 0.5f, 0.0f, 1.0f},
+        {24.0f, 24.0f, 0x1000u, 0x80, 0x80, 0x80, 0x80, 0.5f, 0.5f, 1.0f},
+        {8.0f, 24.0f, 0x1000u, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.5f, 1.0f},
+    };
+    renderer.DrawTriangleRun(st, run, 3, 3);
+
+    std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    Check(renderer.ReadTargetFull(0x2A0, 1, 0, &px, &w, &h) && w == 256 && h == 256,
+          "DrawTriangleRun at 4x scale readback");
+    if (px.size() == 256 * 256) {
+        // Flat 2D quad at [8..24) GS px -> [34..98) scaled px (+2 half-px offset): must have green and NO red bleed.
+        bool quad_green = false, quad_bleed = false;
+        for (int y = 34; y < 98; ++y) {
+            for (int x = 34; x < 98; ++x) {
+                const std::uint32_t p = px[std::size_t(y) * w + x];
+                if ((p & 0xFFu) > 0x10u) quad_bleed = true;
+                if (((p >> 8) & 0xFFu) > 0xC0u) quad_green = true;
+            }
+        }
+        // Perspective 3D triangle interior near (10, 42) GS px -> (42, 170) scaled px must be green.
+        const std::uint32_t p3d = px[std::size_t(170) * w + 42];
+        Check(quad_green && !quad_bleed, "DrawTriangleRun preserves FlatQuadRange clamping at 4x (no red bleed)");
+        Check(((p3d >> 8) & 0xFFu) > 0xC0u && (p3d & 0xFFu) < 0x10u,
+              "DrawTriangleRun bulk-appends perspective 3D triangle at 4x");
+    }
+    renderer.ReleaseTexture(952);
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+}
+
+// Generic native mesh shader (gs_mesh_generic.vert): MVP projection, directional
+// + ambient lighting, fog, and perspective texture coordinates.
+void GenericNativeMesh(ps2gpu::GsRenderer& renderer) {
+    if (!renderer.DrawsMeshes()) return;
+    const std::uint64_t mesh_key = (1ull << 63) | 0x47454E01ull;
+    // 4 vec4s per vertex (pos, normal_fog, uv_extra, color) matching gs_mesh_generic.vert.
+    const float vertices[3 * 16] = {
+        // v0: object (-1, -1, 0), normal (0, 0, 1), fog 128, uv (0, 0), color (128, 128, 128, 128)
+        -1.0f, -1.0f, 0.0f, 1.0f,   0.0f, 0.0f, 1.0f, 128.0f,   0.0f, 0.0f, 1.0f, 0.0f,   128.0f, 128.0f, 128.0f, 128.0f,
+        // v1: object (1, -1, 0)
+         1.0f, -1.0f, 0.0f, 1.0f,   0.0f, 0.0f, 1.0f, 128.0f,   1.0f, 0.0f, 1.0f, 0.0f,   128.0f, 128.0f, 128.0f, 128.0f,
+        // v2: object (-1, 1, 0)
+        -1.0f,  1.0f, 0.0f, 1.0f,   0.0f, 0.0f, 1.0f, 128.0f,   0.0f, 1.0f, 1.0f, 0.0f,   128.0f, 128.0f, 128.0f, 128.0f,
+    };
+    const std::uint32_t indices[3] = {0, 1, 2};
+    renderer.UploadMesh(mesh_key, vertices, 3 * 4, nullptr, 0);
+
+    // 16 vec4 header: identity MVP, viewport maps [-1,1] -> [16..48] in GS 1/16 px,
+    // lit by directional light (0, 0, 1) * (100, 160, 40) + ambient (20, 40, 20) -> (120, 200, 60).
+    float header[64] = {};
+    const std::uint32_t flags = 1u;  // kGenericLit (vertex fog = 128, screen-aligned)
+    std::memcpy(&header[2], &flags, 4);
+    // mvp columns: identity
+    header[4 + 0] = 1.0f;
+    header[8 + 1] = 1.0f;
+    header[12 + 2] = 1.0f;
+    header[16 + 3] = 1.0f;
+    // viewport: scale (16*16, 16*16), offset (32*16, 32*16) -> [-1,1] maps to [16..48]
+    header[20] = 256.0f; header[21] = 256.0f; header[22] = 512.0f; header[23] = 512.0f;
+    // depth_fog: z = 0 * 1 + 0x1000
+    header[24] = 1.0f; header[25] = 4096.0f;
+    // light_dir[0] = (0, 0, 1)
+    header[28 + 2] = 1.0f;
+    // light_col[0] = (100, 160, 40)
+    header[40 + 0] = 100.0f; header[40 + 1] = 160.0f; header[40 + 2] = 40.0f;
+    // ambient = (20, 40, 20, 1.0)
+    header[52 + 0] = 20.0f; header[52 + 1] = 40.0f; header[52 + 2] = 20.0f; header[52 + 3] = 1.0f;
+    // material = (1, 1, 1, 1)
+    header[56 + 0] = 1.0f; header[56 + 1] = 1.0f; header[56 + 2] = 1.0f; header[56 + 3] = 1.0f;
+    // uv_params = (1, 1, 0, 0)
+    header[60 + 0] = 1.0f; header[60 + 1] = 1.0f;
+
+    ps2gpu::GsDrawState st = Target(0x2B0);
+    Rect(renderer, st, 0, 0, 64, 64, Rgba(0, 0, 0, 0x80));
+    ps2gpu::GsRenderer::MeshCall mc;
+    mc.program = ps2gpu::GsRenderer::kMeshGeneric;
+    mc.header = header;
+    mc.header_floats = 64;
+    mc.indices = indices;
+    mc.index_count = 3;
+    renderer.DrawMeshWith(st, mesh_key, mc);
+
+    std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    Check(renderer.ReadTarget(0x2B0, 1, 0, &px, &w, &h) && w == 64 && h == 64,
+          "generic native mesh readback");
+    if (px.size() == 64 * 64) {
+        const std::uint32_t inside = px[std::size_t(24) * w + 24];
+        const std::uint32_t outside = px[std::size_t(48) * w + 48];
+        const int r = int(inside & 0xFF), g = int((inside >> 8) & 0xFF), b = int((inside >> 16) & 0xFF),
+                  a = int((inside >> 24) & 0xFF);
+        Check(std::abs(r - 120) <= 1 && std::abs(g - 200) <= 1 && std::abs(b - 60) <= 1 && std::abs(a - 128) <= 1,
+              "generic native mesh computes exact lit RGBA on GPU");
+        Check(outside == Rgba(0, 0, 0, 0x80), "generic native mesh leaves outside pixels untouched");
+    }
+    renderer.ReleaseMesh(mesh_key);
+}
+
+// Scissored DateSetup: DATE pass clipped to the batch's scissor box at >1x scale
+// must evaluate destination alpha accurately inside scissor and touch nothing outside.
+void ScissoredDateSetup(ps2gpu::GsRenderer& renderer) {
+    renderer.SetScale(2);
+    renderer.SetScaleRule(0x2C0, 0x2C1, 1);
+    ps2gpu::GsDrawState st = Target(0x2C0);
+    // Left half [0..32): alpha 0x80 (bit 7 = 1); right half [32..64): alpha 0x00 (bit 7 = 0).
+    Rect(renderer, st, 0, 0, 32, 64, Rgba(0x10, 0x10, 0x10, 0x80));
+    Rect(renderer, st, 32, 0, 64, 64, Rgba(0x10, 0x10, 0x10, 0x00));
+
+    // Draw bright green with DATE=1, DATM=1, scissored to [16..47] x [16..47].
+    st.date = true;
+    st.datm = 1;
+    st.scissor_x0 = 16;
+    st.scissor_y0 = 16;
+    st.scissor_x1 = 47;
+    st.scissor_y1 = 47;
+    Rect(renderer, st, 0, 0, 64, 64, Rgba(0x00, 0xFF, 0x00, 0x80));
+
+    std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    Check(renderer.ReadTarget(0x2C0, 1, 0, &px, &w, &h) && w == 64 && h == 64,
+          "scissored DATE readback at 2x");
+    if (px.size() == 64 * 64) {
+        Check(px[std::size_t(24) * w + 24] == Rgba(0x00, 0xFF, 0x00, 0x80),
+              "scissored DATE passes where alpha bit == DATM inside scissor");
+        Check(px[std::size_t(24) * w + 40] == Rgba(0x10, 0x10, 0x10, 0x00),
+              "scissored DATE rejects where alpha bit != DATM inside scissor");
+        Check(px[std::size_t(8) * w + 8] == Rgba(0x10, 0x10, 0x10, 0x80),
+              "scissored DATE leaves pixels outside scissor untouched");
+    }
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+}
+
 void HdrColorMath() {
     using namespace ps2gpu::hdr;
     auto near = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
@@ -848,6 +1015,9 @@ int main() {
     TallerThanDepth(*renderer);
     TextureUpscaling(*renderer);
     MinifiedSpriteRange(*renderer);
+    DrawTriangleRunAtScale(*renderer);
+    GenericNativeMesh(*renderer);
+    ScissoredDateSetup(*renderer);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

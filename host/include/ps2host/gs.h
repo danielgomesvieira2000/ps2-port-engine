@@ -169,6 +169,13 @@ public:
     GifState gif;
     void Apply(u32 address, u64 value);
     void PushVertex(const Vertex& v, bool draw);
+    /* Fast batched PACKED geometry path (gs_decode.h): active when !rasterize
+       and on_draw_run is installed, decoding homogeneous vertex runs directly
+       without per-primitive PushVertex/Kick/Draw/OnDraw dispatch. */
+    bool CanDrawRun() const;
+    void TakeVertexQueue(Vertex out[3], u32* queued) const;
+    void PutVertexQueue(const Vertex in[3], u32 queued);
+    void PushDrawRun(const Vertex* vertices, u32 per, u32 prims);
     void Image(const u8* data, u32 qwords) { TransferBlock(data, qwords); }
     void ApplyPrivileged(u32 address, u64 value);
     void Record(int path, const u32* words, u32 count) {
@@ -229,6 +236,21 @@ public:
         u64 generation;     // Apply's count of register writes: the same, no register changed
     };
     std::function<void(const DrawCall&)> on_draw;
+    /* A homogeneous run of primitives (same registers, no A+D in the loop)
+       decoded from a PACKED GIF tag directly into `vertices` (`prims` of
+       `per` vertices each: 3 for triangles/strips/fans, 2 for sprites). */
+    struct DrawRunCall {
+        u64 prim;
+        const Context* context;
+        u64 texa;
+        const Vertex* vertices;
+        u32 per;
+        u32 prims;
+        u64 fogcol;
+        bool pabe;
+        u64 generation;
+    };
+    std::function<void(const DrawRunCall&)> on_draw_run;
     /* A native draw (docs/NATIVE_RENDERER.md: a microprogram's batch drawn by
        the GPU from its mesh and header): its payload, the PRIM its packet's
        tag sets (or the PRIM as it is), the context that PRIM picks. True: drawn
@@ -270,6 +292,10 @@ public:
        model's CLUT then keeps its old entries for those (on_memory is not
        called, and nothing reads them but that renderer). */
     std::function<bool(u64 tex0, u64 texa)> on_clut_load;
+    /* --gpu: a local-to-local transfer (TRXDIR = 2) about to happen; true if
+       the second renderer performed it directly in GPU local memory without
+       bringing source or destination back to the CPU. */
+    std::function<bool(u64 bitbltbuf, u64 trxpos, u64 trxreg)> on_local_copy;
     /* A transfer into local memory that Touch announced is done: its last
        pixel written (the GPU bridge patches what it holds newer then). */
     std::function<void()> on_transfer_done;

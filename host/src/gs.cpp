@@ -243,6 +243,32 @@ void Gs::PushVertex(const Vertex& v, bool draw) {
     Kick(draw);
 }
 
+bool Gs::CanDrawRun() const {
+    static const bool enabled = [] {
+        const char* e = std::getenv("PS2HOST_GS_FAST_RUN");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return enabled && !rasterize && on_draw_run && !trace && !hold_draws_;
+}
+
+void Gs::TakeVertexQueue(Vertex out[3], u32* queued) const {
+    for (u32 i = 0; i < 3; ++i) out[i] = queue_[i];
+    *queued = queued_;
+}
+
+void Gs::PutVertexQueue(const Vertex in[3], u32 queued) {
+    for (u32 i = 0; i < 3; ++i) queue_[i] = in[i];
+    queued_ = queued;
+}
+
+void Gs::PushDrawRun(const Vertex* vertices, u32 per, u32 prims) {
+    if (!prims) return;
+    primitives_ += prims;
+    setup_stale_ = true;
+    Finish();
+    on_draw_run(DrawRunCall{Prim(), &Ctx(), texa_, vertices, per, prims, fogcol_, (pabe_ & 1) != 0, register_writes_});
+}
+
 /* The registers the GS keeps (every one but those only the decoding reads). */
 void Gs::Apply(u32 address, u64 value) {
     ++register_writes_;
@@ -293,6 +319,14 @@ void Gs::Apply(u32 address, u64 value) {
                              Bits(trxpos_, 0, 11), Bits(trxpos_, 16, 11), Bits(bitbltbuf_, 32, 14), Bits(bitbltbuf_, 48, 6),
                              Bits(bitbltbuf_, 56, 6), Bits(trxpos_, 32, 11), Bits(trxpos_, 48, 11), Bits(trxreg_, 0, 12),
                              Bits(trxreg_, 32, 12));
+            if (trxdir_ == 2 && on_local_copy) {
+                Finish();
+                if (on_local_copy(bitbltbuf_, trxpos_, trxreg_)) {
+                    ++uploads_;
+                    if (on_transfer_done) on_transfer_done();
+                    break;
+                }
+            }
             if (on_memory) {
                 const u32 w = Bits(trxreg_, 0, 12), h = Bits(trxreg_, 32, 12);
                 if (trxdir_ == 0 || trxdir_ == 2)       // into local memory
@@ -663,7 +697,25 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
         on_memory(begin, end, write);
         return;
     }
-    std::vector<u8> cover(end - begin, 0);
+    static thread_local std::vector<u8> cover;
+    const u32 span = end - begin;
+    // Fast path: a full-width, page-aligned transfer covers every block in its
+    // page rows whole without per-block Memory::Address lookups.
+    const u32 page_cols = (psm == PSMT8 || psm == PSMT4) ? 128 : 64;
+    if (x == 0 && w == pages_wide * page_cols && (y % page_rows) == 0 && (h % page_rows) == 0 && w > 0 && h > 0) {
+        const u32 start_block = bp + (y / page_rows) * pages_wide * 32;
+        if (start_block >= begin) {
+            if (start_block == begin) {
+                cover.assign(span, u8(2));
+            } else {
+                cover.assign(span, u8(0));
+                if (start_block < end) std::fill(cover.begin() + (start_block - begin), cover.end(), u8(2));
+            }
+            on_write(begin, end, cover.data());
+            return;
+        }
+    }
+    cover.assign(span, u8(0));
     for (u32 cy = y / ch * ch; cy < y + h; cy += ch)
         for (u32 cx = x / cw * cw; cx < x + w; cx += cw) {
             u32 nibble = 0;

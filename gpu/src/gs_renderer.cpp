@@ -43,6 +43,7 @@
 #include "gs_mesh_vert.h"
 #include "gs_mesh_chars_vert.h"
 #include "gs_mesh_rw_vert.h"
+#include "gs_mesh_generic_vert.h"
 #include "gs_mesh_enh_vert.h"
 #include "gs_mesh_clip_vert.h"
 #include "gs_mesh_nofma_vert.h"
@@ -67,6 +68,7 @@
 #include "depth_load_frag.h"
 #include "decode_comp.h"
 #include "decode_image_comp.h"
+#include "local_copy_comp.h"
 #include "mipgen_comp.h"
 #include "upscale_comp.h"
 #include "upscale_mip_comp.h"
@@ -210,6 +212,8 @@ struct Image {
     std::uint32_t pw() const { return width * scale; }
     std::uint32_t ph() const { return height * scale; }
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkAccessFlags access = 0;
     VkImageUsageFlags usage = 0;                 /* as made (MakeImage) */
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkDescriptorSet sampled = VK_NULL_HANDLE;   /* a target read by the DATE setup pass */
@@ -288,18 +292,67 @@ void Transition(VkCommandBuffer cmd, Image& t, VkImageLayout to, VkAccessFlags d
         (to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || to == VK_IMAGE_LAYOUT_GENERAL ||
          to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
         t.msaa_stale = true;
-    if (t.layout == to) return;
+    VkPipelineStageFlags effective_dst = dst_stage;
+    if (to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        effective_dst |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    if (t.layout == to) {
+        t.stage |= effective_dst;
+        t.access |= dst_access;
+        return;
+    }
     ++g_transitions;
+    VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkAccessFlags src_access = 0;
+    switch (t.layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+            src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            src_access = 0;
+            break;
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            src_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            src_access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access = 0;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+            src_stage = t.stage ? t.stage
+                                : (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            src_access = 0;
+            break;
+        case VK_IMAGE_LAYOUT_GENERAL:
+            src_stage = t.stage ? t.stage : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            src_access = t.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            break;
+        default:
+            src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+            break;
+    }
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = t.layout;
     b.newLayout = to;
-    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.srcAccessMask = src_access;
     b.dstAccessMask = dst_access;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = t.image;
     b.subresourceRange = {t.aspect, 0, t.levels, 0, 1};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+    vkCmdPipelineBarrier(cmd, src_stage, effective_dst, 0, 0, nullptr, 0, nullptr, 1, &b);
     t.layout = to;
+    t.stage = effective_dst;
+    t.access = dst_access;
 }
 
 /* Everything written so far, visible to everything after. */
@@ -317,6 +370,14 @@ struct DecodeParams {
     std::uint32_t tbp, tbw, psm, tw, th, wms, wmt, minu, maxu, minv, maxv, texa_lo, ta1, csa;
     std::uint32_t mode = 0;     // 0 a texture, 1 a CLUT load
     std::uint32_t row0 = 0;     // into the image (decode_image_pipeline_): the level's first row
+};
+
+/* local_copy.comp's push constants (LocalCopy: TRXDIR = 2 in GPU memory). */
+struct LocalCopyParams {
+    std::uint32_t sbp, sbw, spsm, sx, sy;
+    std::uint32_t dbp, dbw, dpsm, dx, dy;
+    std::uint32_t w, h;
+    std::uint32_t pass;
 };
 
 /* upscale.comp's push constants (2x neural-EASU upscale and alpha-weighted mip downsample). */
@@ -475,6 +536,8 @@ constexpr std::uint32_t kMeshEnhancedKey = 1u << 30;
 constexpr std::uint32_t kMsaaKey = 1u << 31;
 // ...RenderWare's (gs_mesh_rw.vert): both of the bits above.
 constexpr std::uint32_t kMeshRenderWareKey = kMeshVertices | kMeshCharactersKey;
+// ...Generic native mesh (gs_mesh_generic.vert): all three mesh bits (distinct from enhanced).
+constexpr std::uint32_t kMeshGenericKey = kMeshVertices | kMeshCharactersKey | kMeshEnhancedKey;
 // A key's bits that pick its vertex stage (and its samples): kept in a stand-in's key.
 constexpr std::uint32_t kMeshKeys = kMeshVertices | kMeshCharactersKey | kMeshEnhancedKey | kMsaaKey;
 // The bits of a key that pick its shaders (modules, features): VulkanGsRenderer::ShaderGroup.
@@ -601,7 +664,7 @@ public:
     void UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, const std::uint32_t* pixels,
                       std::uint32_t width, std::uint32_t height) override;
     void ReleaseTexture(std::uint64_t key) override;
-    bool DrawsMeshes() const override { return mesh_vert_ && mesh_pool_; }
+    bool DrawsMeshes() const override { return (mesh_vert_ || mesh_generic_vert_) && mesh_pool_; }
     bool MakesTextureLevels() const override { return decode_image_pipeline_ && mipgen_pipeline_; }
     bool CanUpscaleTextures() const override {
         return decode_image_pipeline_ && upscale_pipeline_ && upscale_mip_pipeline_;
@@ -695,6 +758,8 @@ public:
     void ClutRows(const std::uint32_t* clut, std::uint32_t rows) override;
     bool CanShuffle() const override { return shuffle_pipeline_ != VK_NULL_HANDLE; }
     void ChannelShuffle(const GsShuffle& shuffle) override;
+    bool CanLocalCopy() const override { return local_copy_pipeline_ != VK_NULL_HANDLE; }
+    void LocalCopy(const GsLocalCopy& copy) override;
     bool CanRunEffects() const override { return effects_.ready(); }
     void RunEffect(const GsEffect& effect) override;
     bool ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::vector<std::uint32_t>* pixels,
@@ -781,7 +846,7 @@ private:
     /* The destination alpha test's setup pass: stencil 1 where the target's
        alpha bit equals DATM. */
     bool MakeDatePipeline();
-    void DateSetup(VkCommandBuffer cmd, Image& target, Image& depth, std::uint32_t datm);
+    void DateSetup(VkCommandBuffer cmd, Image& target, Image& depth, std::uint32_t datm, const VkRect2D& area);
     /* A target's descriptor for sampling it. */
     VkDescriptorSet SampledSet(Image& image);
     /* Copies of the target being drawn, when it is also the texture: one a
@@ -1031,7 +1096,8 @@ private:
     /* A native microprogram's mesh drawn (gs_mesh.vert; docs/NATIVE_RENDERER.md): its vertex stage, and set 3 -
        the mesh and the header, storage buffers (the module where the device has shaderCullDistance). Not drawn
        with yet. */
-    VkShaderModule mesh_vert_ = VK_NULL_HANDLE, mesh_chars_vert_ = VK_NULL_HANDLE, mesh_rw_vert_ = VK_NULL_HANDLE;
+    VkShaderModule mesh_vert_ = VK_NULL_HANDLE, mesh_chars_vert_ = VK_NULL_HANDLE, mesh_rw_vert_ = VK_NULL_HANDLE,
+                   mesh_generic_vert_ = VK_NULL_HANDLE;
     // (the enhanced draws': gs_mesh_enhanced.glsl - where the device has shaderClipDistance too)
     VkShaderModule mesh_enh_vert_ = VK_NULL_HANDLE, mesh_chars_enh_vert_ = VK_NULL_HANDLE,
                    frag_lit_ = VK_NULL_HANDLE, frag_blend_lit_ = VK_NULL_HANDLE;
@@ -1262,6 +1328,8 @@ private:
     void MakeUpscalePipeline();
     bool EnsureUpscaleScratch(std::uint32_t width, std::uint32_t height);
     VkPipeline decode_pipeline_ = VK_NULL_HANDLE;
+    VkShaderModule local_copy_ = VK_NULL_HANDLE;
+    VkPipeline local_copy_pipeline_ = VK_NULL_HANDLE;
     VkShaderModule swizzle_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout swizzle_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool swizzle_pool_ = VK_NULL_HANDLE;
@@ -2026,6 +2094,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
     if (generated_rw)
         std::fprintf(stderr, "[gpu] native meshes: RenderWare's instanced strips', world's and cars' values by the generated "
                              "functions (PS2HOST_MESH_GENERATED)\n");
+    mesh_generic_vert_ = module(spirv_gs_mesh_generic_vert, sizeof spirv_gs_mesh_generic_vert);
     frag_ = g_.dual_source ? module(spirv_gs_frag, sizeof spirv_gs_frag)
                            : module(spirv_gs_frag_single, sizeof spirv_gs_frag_single);
     g_dual_source_blend = g_.dual_source;
@@ -2097,7 +2166,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
     mli.bindingCount = 2;
     mli.pBindings = mesh_bindings;
     vkCreateDescriptorSetLayout(g_.device, &mli, nullptr, &mesh_set_layout_);
-    if (mesh_vert_) {
+    if (mesh_vert_ || mesh_generic_vert_) {
         VkDescriptorPoolSize mesh_sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                               {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096}};
         VkDescriptorPoolCreateInfo mpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -2233,7 +2302,7 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
     }
     vkUpdateDescriptorSets(g_.device, 4, writes, 0, nullptr);
     VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                             std::uint32_t(std::max(sizeof(SwizzleParams), sizeof(DecodeParams)))};
+                             std::uint32_t(std::max({sizeof(SwizzleParams), sizeof(DecodeParams), sizeof(LocalCopyParams)}))};
     VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     lci.setLayoutCount = 1;
     lci.pSetLayouts = &swizzle_set_layout_;
@@ -2335,6 +2404,13 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
         if (error) *error = "the texture decode shader did not load";
         return false;
     }
+    ci.codeSize = sizeof spirv_local_copy_comp;
+    ci.pCode = spirv_local_copy_comp;
+    vkCreateShaderModule(g_.device, &ci, nullptr, &local_copy_);
+    cpi.stage.module = local_copy_;
+    if (!local_copy_ ||
+        vkCreateComputePipelines(g_.device, cache_, 1, &cpi, nullptr, &local_copy_pipeline_) != VK_SUCCESS)
+        local_copy_pipeline_ = VK_NULL_HANDLE;
     if (swizzle_image_layout_) {
         VkShaderModuleCreateInfo di{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         di.codeSize = sizeof spirv_decode_image_comp;
@@ -3583,8 +3659,10 @@ VkPipeline VulkanGsRenderer::MakePipeline(std::uint32_t key, std::uint32_t baked
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    const bool enhanced = (key & kMeshEnhancedKey) != 0;
-    stages[0].module = (key & kMeshRenderWareKey) == kMeshRenderWareKey ? (enhanced ? VK_NULL_HANDLE : mesh_rw_vert_)
+    const bool generic_mesh = (key & kMeshGenericKey) == kMeshGenericKey;
+    const bool enhanced = !generic_mesh && (key & kMeshEnhancedKey) != 0;
+    stages[0].module = generic_mesh ? mesh_generic_vert_
+                       : (key & kMeshRenderWareKey) == kMeshRenderWareKey ? (enhanced ? VK_NULL_HANDLE : mesh_rw_vert_)
                        : (key & kMeshCharactersKey) ? (enhanced ? mesh_chars_enh_vert_ : mesh_chars_vert_)
                        : (key & kMeshVertices)    ? (enhanced ? mesh_enh_vert_ : mesh_vert_)
                                                   : vert_;
@@ -3796,8 +3874,9 @@ void VulkanGsRenderer::WriteTextureSet(VkDescriptorSet set, VkSampler sampler, c
     vkUpdateDescriptorSets(g_.device, words ? 2 : 1, writes, 0, nullptr);
 }
 
-void VulkanGsRenderer::DateSetup(VkCommandBuffer cmd, Image& target, Image& depth, std::uint32_t datm) {
-    if (!SampledSet(target)) return;
+void VulkanGsRenderer::DateSetup(VkCommandBuffer cmd, Image& target, Image& depth, std::uint32_t datm,
+                                 const VkRect2D& area) {
+    if (!SampledSet(target) || !area.extent.width || !area.extent.height) return;
     depth.msaa_stale = true;
     if (g_vk_labels) {
         char label[64];
@@ -3815,23 +3894,27 @@ void VulkanGsRenderer::DateSetup(VkCommandBuffer cmd, Image& target, Image& dept
     z.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingAttachmentInfo stencil = z;
-    stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;   // 0 everywhere first
+    stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;   // 0 over the scissored area first
     stencil.clearValue.depthStencil = {0.0f, 0};
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    // The depth buffer's own pixels, whatever the target's: a target taller than it (a depth buffer is
-    // kDepthRows tall, Flush) tests no destination alpha below - nor is drawn there by the batch (its pass's
-    // area the same). Over the target's size the pass wrote past the depth buffer's memory.
-    ri.renderArea = {{0, 0}, {std::min(target.pw(), depth.pw()), std::min(target.ph(), depth.ph())}};
+    // Scissored to the batch's clip rectangle inside the common target/depth
+    // extent: avoids clearing/shading the entire high-res target for small DATE draws.
+    const VkExtent2D whole{std::min(target.pw(), depth.pw()), std::min(target.ph(), depth.ph())};
+    ri.renderArea = Clip(area, VkRect2D{{0, 0}, whole});
+    if (!ri.renderArea.extent.width || !ri.renderArea.extent.height) {
+        VkLabelEnd(cmd);
+        return;
+    }
     ri.layerCount = 1;
     ri.pDepthAttachment = &z;
     ri.pStencilAttachment = &stencil;
-    BeginRendering(cmd, ri, ri.renderArea.extent);
+    BeginRendering(cmd, ri, whole);
     drawn_ = DrawState{};           // its own pipeline, sets, viewport and scissor
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, date_pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &target.sampled, 0, nullptr);
     VkViewport vp{0, 0, float(target.pw()), float(target.ph()), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
-    SetScissor(cmd, VkRect2D{{0, 0}, {target.pw(), target.ph()}});
+    SetScissor(cmd, ri.renderArea);
     FragmentParams params{};
     params.textured = datm;                         // the setup shader's first word is DATM
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, kFragmentOffset, sizeof params, &params);
@@ -4301,6 +4384,33 @@ void VulkanGsRenderer::ClutFromMemory(const GsClutLoad& load) {
     });
 }
 
+void VulkanGsRenderer::LocalCopy(const GsLocalCopy& copy) {
+    if (!local_copy_pipeline_ || !copy.w || !copy.h) return;
+    if (VkDeviceSize(copy.w) * copy.h * 4 > kLinear) return;
+    Flush();
+    const std::uint32_t gx = (copy.w + 7) / 8, gy = (copy.h + 7) / 8;
+    LocalCopyParams params{copy.sbp, copy.sbw, copy.spsm, copy.sx, copy.sy,
+                           copy.dbp, copy.dbw, copy.dpsm, copy.dx, copy.dy,
+                           copy.w, copy.h, 0};
+    g_.Record([&](VkCommandBuffer cmd) {
+        MemoryBarrier(cmd);
+        drawn_ = DrawState{};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, local_copy_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, swizzle_layout_, 0, 1, &swizzle_set_, 0,
+                                nullptr);
+        vkCmdPushConstants(cmd, swizzle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+        ++g_dispatches;
+        vkCmdDispatch(cmd, gx, gy, 1);
+        MemoryBarrier(cmd);
+        params.pass = 1;
+        vkCmdPushConstants(cmd, swizzle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+        ++g_dispatches;
+        vkCmdDispatch(cmd, gx, gy, 1);
+        g_.Mark(cmd, kProfSwizzle);
+        MemoryBarrier(cmd);
+    });
+}
+
 void VulkanGsRenderer::ClutRows(const std::uint32_t* clut, std::uint32_t rows) {
     rows &= 0xFFFF;
     if (!rows) return;
@@ -4485,8 +4595,10 @@ void VulkanGsRenderer::RetireMesh(Mesh mesh) {
 void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) {
     auto found = meshes_.find(key);
     if (found == meshes_.end() || !DrawsMeshes() || !call.header) return;
+    if (call.program == kMeshRoom && !mesh_vert_) return;
     if (call.program == kMeshCharacters && !mesh_chars_vert_) return;
     if (call.program == kMeshRenderWare && !mesh_rw_vert_) return;
+    if (call.program == kMeshGeneric && !mesh_generic_vert_) return;
     Mesh& mesh = found->second;
     RecordShuffle();
     Flush();                            // (what was drawn before it, first)
@@ -4505,7 +4617,7 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     const std::size_t ext = large ? kMeshCharactersExt : kMeshRoomExt;
     std::uint32_t enhancements = 0;
     if (floats > ext + 1) std::memcpy(&enhancements, call.header + ext + 1, 4);
-    if (!DrawsEnhancedMeshes() || call.program == kMeshRenderWare) enhancements = 0;    // (RenderWare's: none yet)
+    if (!DrawsEnhancedMeshes() || call.program == kMeshRenderWare || call.program == kMeshGeneric) enhancements = 0;
     auto& sets = large ? mesh.large_sets : mesh.sets;
     VkDescriptorSet set = VK_NULL_HANDLE;
     for (const auto& e : sets)
@@ -4941,9 +5053,34 @@ void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex*
     const bool depth_written = state.depth && state.depth_write;
     const bool two_pass = state.alpha_test && state.atst != 1 &&
                           (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
-    if (per < 3 || per % 3 || feedback || ShaderBlend(state) || two_pass || state.sprite ||
-        (scale_ > 1 && state.textured && !state.texture_target)) {
+    if (per < 3 || per % 3 || feedback || ShaderBlend(state) || two_pass || state.sprite) {
         for (std::size_t i = 0; i < prims; ++i) DrawTriangles(state, v + i * per, per);
+        return;
+    }
+    if (scale_ > 1 && state.textured && !state.texture_target && per == 3) {
+        // At >1x internal resolution, only flat 2D quads (constant Z and Q per
+        // triangle) need per-triangle FlatQuadRange clamping; bulk-append all
+        // perspective 3D runs directly.
+        auto is_flat = [v](std::size_t idx) {
+            const GsVertex* t = v + idx * 3;
+            return t[0].z == t[1].z && t[1].z == t[2].z && t[0].q == t[1].q && t[1].q == t[2].q;
+        };
+        std::size_t i = 0;
+        while (i < prims) {
+            if (is_flat(i)) {
+                DrawTriangles(state, v + i * 3, 3);
+                ++i;
+                continue;
+            }
+            std::size_t j = i + 1;
+            while (j < prims && !is_flat(j)) ++j;
+            RecordShuffle();
+            if (!SameBatch(state, state_)) Flush();
+            state_ = state;
+            last_flat_valid_ = false;
+            Append(state, v + i * 3, (j - i) * 3, kNoRange.range);
+            i = j;
+        }
         return;
     }
     RecordShuffle();
@@ -5292,7 +5429,17 @@ void VulkanGsRenderer::Flush() {
             if (outside || open_target_ != t || open_depth_ != depth || open_msaa_ != msaa)
                 EndPass(cmd, state_.date ? kEndDate : copy_first ? kEndFeedback : outside ? kEndSource
                              : open_target_ != t ? kEndTarget : kEndDepth);
-            if (state_.date) DateSetup(cmd, *t, *depth, state_.datm);
+            if (state_.date) {
+                const std::int32_t k = std::int32_t(t->scale);
+                const std::int32_t dx0 = std::max(0, state_.scissor_x0), dy0 = std::max(0, state_.scissor_y0);
+                const std::int32_t dx1 = std::min(std::int32_t(t->width) - 1, state_.scissor_x1);
+                const std::int32_t dy1 =
+                    std::min(std::int32_t(std::min(t->height, depth->height)) - 1, state_.scissor_y1);
+                const VkRect2D date_area{{dx0 * k, dy0 * k},
+                                         {std::uint32_t(std::max(0, dx1 - dx0 + 1) * k),
+                                          std::uint32_t(std::max(0, dy1 - dy0 + 1) * k)}};
+                DateSetup(cmd, *t, *depth, state_.datm, date_area);
+            }
             if (copy_first) {
                 ++g_feedback;
                 if (shader_blend && source != t) ++g_feedback_blend;
@@ -5560,7 +5707,8 @@ void VulkanGsRenderer::Flush() {
                         static const bool whole = std::getenv("PS2HOST_GPU_UBERSHADER") != nullptr;
                         const std::uint32_t full_key =
                             (whole ? op_key : op_key | ((~Features(params) & kFeatureBits) << kFeatureShift)) |
-                            (!mesh ? 0u : mesh_draw_.program == kMeshCharacters ? kMeshCharactersKey
+                            (!mesh ? 0u : mesh_draw_.program == kMeshGeneric ? kMeshGenericKey
+                                        : mesh_draw_.program == kMeshCharacters ? kMeshCharactersKey
                                         : mesh_draw_.program == kMeshRenderWare ? kMeshRenderWareKey : kMeshVertices) |
                             (mesh && mesh_draw_.enhanced ? kMeshEnhancedKey : 0u) | (msaa ? kMsaaKey : 0u);
                         const int depth_write = pass.depth_write && op != 1 ? 1 : 0;
@@ -5805,6 +5953,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     if (mesh_vert_) vkDestroyShaderModule(g_.device, mesh_vert_, nullptr);
     if (mesh_chars_vert_) vkDestroyShaderModule(g_.device, mesh_chars_vert_, nullptr);
     if (mesh_rw_vert_) vkDestroyShaderModule(g_.device, mesh_rw_vert_, nullptr);
+    if (mesh_generic_vert_) vkDestroyShaderModule(g_.device, mesh_generic_vert_, nullptr);
     for (VkShaderModule m : {mesh_enh_vert_, mesh_chars_enh_vert_, frag_lit_, frag_blend_lit_})
         if (m) vkDestroyShaderModule(g_.device, m, nullptr);
     for (VkPipeline p : msaa_expand_)
@@ -5843,6 +5992,8 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     if (swizzle_) vkDestroyShaderModule(g_.device, swizzle_, nullptr);
     if (decode_pipeline_) vkDestroyPipeline(g_.device, decode_pipeline_, nullptr);
     if (decode_) vkDestroyShaderModule(g_.device, decode_, nullptr);
+    if (local_copy_pipeline_) vkDestroyPipeline(g_.device, local_copy_pipeline_, nullptr);
+    if (local_copy_) vkDestroyShaderModule(g_.device, local_copy_, nullptr);
     for (auto [buffer, memory] : {std::pair{gsmem_, gsmem_memory_}, std::pair{linear_, linear_memory_},
                                   std::pair{clut_, clut_memory_}, std::pair{tables_, tables_memory_},
                                   std::pair{no_range_, no_range_memory_}}) {

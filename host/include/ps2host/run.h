@@ -653,6 +653,9 @@ std::string HeavyThreadLoad();
    it. A copy - the guest's packets stay as the game wrote them - on the EE
    thread, in order. Widescreen: a port places its HUD in a wider picture. */
 void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter);
+/* Optional fast predicate for SetPath2Filter: when set and returning false,
+   VIF1 DIRECT blocks bypass the copy and go straight to GsWords. */
+void SetPath2FilterActive(std::function<bool()> active);
 /* The window's display, null when there is none (or no Vulkan one). */
 ps2gpu::Display* WindowDisplay();
 /* What the window shows instead of the software GS's picture (BGRA, as
