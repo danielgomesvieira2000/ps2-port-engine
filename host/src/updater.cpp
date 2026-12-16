@@ -622,6 +622,10 @@ constexpr std::chrono::seconds kCheckS{4};       // the start held for the check
 
 bool CheckForUpdate(const fs::path& folder, const UpdateGame& game) {
     if (game.github.empty() || game.release_name.empty()) return false;
+    if (const char* rl = std::getenv("RECOMPLAUNCHER"); rl && *rl && std::string(rl) != "0") {
+        std::fprintf(stderr, "[update] skipped: managed by RecompLauncher\n");
+        return false;
+    }
     Tidy(folder);
     if (!SettingOn("update_check", true)) {
         std::fprintf(stderr, "[update] the check is off (update_check=0)\n");

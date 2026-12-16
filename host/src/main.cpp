@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/stat.h>
@@ -287,17 +288,31 @@ std::string FindDiscBeside(const std::filesystem::path& primary, const std::file
 }
 
 void ResolvePlayerPaths(std::filesystem::path* out_exe, std::filesystem::path* out_program,
-                        std::filesystem::path* out_here) {
+                        std::filesystem::path* out_here, const std::string& data_override = {}) {
 #ifdef _WIN32
     wchar_t exe_buf[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
     *out_exe = std::filesystem::path(exe_buf);
     *out_program = out_exe->parent_path();
-    *out_here = *out_program;
 #else
     std::error_code error;
     *out_exe = std::filesystem::read_symlink("/proc/self/exe", error);
     *out_program = error ? std::filesystem::current_path() : out_exe->parent_path();
+#endif
+    std::string data_dir = data_override;
+    if (data_dir.empty()) {
+        if (const char* env_data = std::getenv("RECOMPLAUNCHER_DATA"); env_data && *env_data)
+            data_dir = env_data;
+    }
+    if (!data_dir.empty()) {
+        std::error_code ec;
+        *out_here = std::filesystem::u8path(data_dir);
+        std::filesystem::create_directories(*out_here, ec);
+        return;
+    }
+#ifdef _WIN32
+    *out_here = *out_program;
+#else
     *out_here = PlayerFolder(*out_program);
 #endif
 }
@@ -306,14 +321,15 @@ void ResolvePlayerPaths(std::filesystem::path* out_exe, std::filesystem::path* o
 /* Started without arguments when the port provides a native in-window launcher:
    loads settings, discovers any existing disc image without blocking on an OS
    dialog, and boots straight into the launcher inside the game window. */
-std::vector<std::string> LauncherPlayArguments(const char* self) {
+std::vector<std::string> LauncherPlayArguments(const char* self, const std::string& disc_override = {},
+                                               const std::string& data_override = {}) {
 #if defined(PS2HOST_GAME_EXECUTABLE) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
     std::filesystem::path exe, program, here;
-    ResolvePlayerPaths(&exe, &program, &here);
+    ResolvePlayerPaths(&exe, &program, &here, data_override);
     ps2host::LoadSettings((here / "pc_settings.ini").string());
     ps2host::SetGameIdentity(PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION, PS2HOST_GAME_EXECUTABLE,
                              PS2HOST_GAME_EXECUTABLE_SHA256, here.string(), program.string());
-    std::string disc = ps2host::Setting("disc");
+    std::string disc = !disc_override.empty() ? disc_override : ps2host::Setting("disc");
     if (!disc.empty()) {
         std::filesystem::path dp(disc);
         if (dp.is_relative()) disc = (program / dp).lexically_normal().string();
@@ -331,67 +347,94 @@ std::vector<std::string> LauncherPlayArguments(const char* self) {
     }
     return args;
 #else
+    (void)disc_override;
+    (void)data_override;
     return {self};
 #endif
 }
 
-/* Started without arguments - from Explorer, a shortcut - the port plays its
-   game from the player's own disc image: the one chosen before (kept in the
-   PC settings, beside the executable), or asked for and checked to be the
-   game's disc; the memory card a directory beside it too. In a window, with
-   sound, on the GPU, with no time limit (the default is for test runs).
-   An empty list: the player gave none. */
-std::vector<std::string> PlayArguments(const char* self) {
+/* Started without arguments - from Explorer, a shortcut - or with player launch
+   flags (--no-launcher, --game, --data): the port plays its game from the
+   player's own disc image (the one passed via --game, chosen before in
+   pc_settings.ini, or asked for and checked to be the game's disc); the memory
+   card a directory in the player data folder too. In a window, with sound, on
+   the GPU, with no time limit (the default is for test runs).
+   An empty list: the player gave none (exit_code is set on explicit errors). */
+std::vector<std::string> PlayArguments(const char* self, const std::string& disc_override = {},
+                                       const std::string& data_override = {}, int* exit_code = nullptr) {
 #if defined(PS2HOST_GAME_EXECUTABLE) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
     std::filesystem::path exe, program, here;
-    ResolvePlayerPaths(&exe, &program, &here);
+    ResolvePlayerPaths(&exe, &program, &here, data_override);
     ps2host::LoadSettings((here / "pc_settings.ini").string());     // where --memcard puts them
-    std::string disc = ps2host::Setting("disc");
+    ps2host::SetGameIdentity(PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION, PS2HOST_GAME_EXECUTABLE,
+                             PS2HOST_GAME_EXECUTABLE_SHA256, here.string(), program.string());
+    std::string disc = !disc_override.empty() ? disc_override : ps2host::Setting("disc");
     if (!disc.empty()) {
         std::filesystem::path dp(disc);
         if (dp.is_relative()) disc = (program / dp).lexically_normal().string();
     }
     // None chosen yet, or gone: an image of the game's disc beside the
     // executable (or beside the .AppImage on Linux) is taken without asking.
-    if (!IsGameDisc(disc)) {
+    if (disc_override.empty() && !IsGameDisc(disc)) {
         const std::string beside = FindDiscBeside(here, program);
         if (!beside.empty()) disc = beside;
     }
+    g_log = std::filesystem::path(exe).stem().string() + ".log";     // (on Linux: the program's name, .log)
+    g_here = here;
     std::string problem;
-    while (!IsGameDisc(disc, &problem)) {
-#ifdef _WIN32
-        const bool there = !disc.empty() && GetFileAttributesA(disc.c_str()) != INVALID_FILE_ATTRIBUTES;
-#else
-        std::error_code missing;
-        const bool there = !disc.empty() && std::filesystem::exists(disc, missing);
-#endif
-        if (there) {
-            std::string text = "This disc image cannot be used for " PS2HOST_GAME_NAME
-                               " (" PS2HOST_GAME_EXECUTABLE ")";
-            if (!problem.empty()) text += ":\n" + problem;
-            text += "\n\n" + disc;
-#ifdef _WIN32
-            MessageBoxA(nullptr, text.c_str(), PS2HOST_GAME_NAME, MB_OK | MB_ICONWARNING);
-#else
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, PS2HOST_GAME_NAME, text.c_str(), nullptr);
-#endif
+    if (!disc_override.empty()) {
+        if (!IsGameDisc(disc, &problem)) {
+            LogTo((here / g_log).string());
+            std::error_code ec;
+            const bool exists = std::filesystem::exists(std::filesystem::u8path(disc), ec);
+            std::fprintf(stderr, "[port] %s cannot be used for %s (%s): %s\n", disc.c_str(), PS2HOST_GAME_NAME,
+                         PS2HOST_GAME_EXECUTABLE,
+                         problem.empty() ? (exists ? "invalid disc image" : "file not found") : problem.c_str());
+            if (exit_code) *exit_code = exists ? 65 : 66;
+            return {};
         }
-        disc = PickDisc();
-        if (disc.empty()) return {};
+    } else {
+        while (!IsGameDisc(disc, &problem)) {
+#ifdef _WIN32
+            const bool there = !disc.empty() && GetFileAttributesA(disc.c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+            std::error_code missing;
+            const bool there = !disc.empty() && std::filesystem::exists(disc, missing);
+#endif
+            if (there) {
+                std::string text = "This disc image cannot be used for " PS2HOST_GAME_NAME
+                                   " (" PS2HOST_GAME_EXECUTABLE ")";
+                if (!problem.empty()) text += ":\n" + problem;
+                text += "\n\n" + disc;
+#ifdef _WIN32
+                MessageBoxA(nullptr, text.c_str(), PS2HOST_GAME_NAME, MB_OK | MB_ICONWARNING);
+#else
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, PS2HOST_GAME_NAME, text.c_str(), nullptr);
+#endif
+            }
+            disc = PickDisc();
+            if (disc.empty()) return {};
+        }
     }
     if (disc != ps2host::Setting("disc")) ps2host::SetSetting("disc", disc);
     // No terminal to read: what the run says goes to a log beside it. Opened
     // once, shared (fopen's would lock the file to one stream), and given to
     // both: their lines in the order they were written.
-    g_log = std::filesystem::path(exe).stem().string() + ".log";     // (on Linux: the program's name, .log)
-    g_here = here;
     LogTo((here / g_log).string());
     std::fprintf(stderr, "[port] disc %s\n", disc.c_str());
     return {self, "--disc", disc, "--memcard", (here / "memcard").string(), "--window", "--gpu",
             "--audio", "--timeout", "315360000"};     // ten years
 #else
+    (void)disc_override;
+    (void)data_override;
+    (void)exit_code;
     return {self};
 #endif
+}
+
+bool UnderRecompLauncher() {
+    const char* v = std::getenv("RECOMPLAUNCHER");
+    return v && *v && std::strcmp(v, "0") != 0;
 }
 
 }  // namespace
@@ -497,22 +540,58 @@ int main(int argc, char** argv) {
     ps2host::RegisterFunctions(kGuestFunctions, kGuestFunctionCount);
     ps2host::RegisterOverlays(kGuestOverlays, kGuestOverlayCount);
     RegisterGameOverrides();
-    const bool direct_play = (argc == 2 && std::string(argv[1]) == "--no-launcher");
-    const bool explicit_launcher = (argc == 2 && std::string(argv[1]) == "--launcher");
-    if (argc == 1 || direct_play || explicit_launcher) {
+    bool direct_play = false;
+    bool explicit_launcher = false;
+    bool has_player_flag = false;
+    std::string game_override;
+    std::string data_override;
+    std::vector<std::string> extra_args;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--no-launcher") {
+            direct_play = true;
+            has_player_flag = true;
+        } else if (arg == "--launcher") {
+            explicit_launcher = true;
+            has_player_flag = true;
+        } else if (arg == "--game" && i + 1 < argc) {
+            game_override = argv[++i];
+            has_player_flag = true;
+        } else if (arg.rfind("--game=", 0) == 0) {
+            game_override = arg.substr(7);
+            has_player_flag = true;
+        } else if (arg == "--data" && i + 1 < argc) {
+            data_override = argv[++i];
+            has_player_flag = true;
+        } else if (arg.rfind("--data=", 0) == 0) {
+            data_override = arg.substr(7);
+            has_player_flag = true;
+        } else {
+            extra_args.push_back(arg);
+        }
+    }
+    const bool under_rl = UnderRecompLauncher();
+    if (argc == 1 || has_player_flag) {
         const char* no_launcher_env = std::getenv("PS2HOST_NO_LAUNCHER");
-        const bool skip_launcher = direct_play || (no_launcher_env && no_launcher_env[0] != '\0' && no_launcher_env[0] != '0');
+        const bool skip_launcher = direct_play || !game_override.empty() ||
+                                   (no_launcher_env && no_launcher_env[0] != '\0' && no_launcher_env[0] != '0');
         const bool use_launcher = explicit_launcher || (!skip_launcher && ps2host::HasCustomLauncher());
-        play = use_launcher ? LauncherPlayArguments(argv[0]) : PlayArguments(argv[0]);
-        if (play.empty()) return 0;
+        int setup_exit = 0;
+        play = use_launcher ? LauncherPlayArguments(argv[0], game_override, data_override)
+                            : PlayArguments(argv[0], game_override, data_override, &setup_exit);
+        if (play.empty()) return setup_exit;
+        for (const std::string& extra : extra_args) play.push_back(extra);
 #if defined(_WIN32) && defined(PS2HOST_GAME_GITHUB)
         // A player's run: its crashes reported, and a newer release offered
         // (ps2host/crash_report.h, ps2host/updater.h) - installed, it starts
-        // in this one's place.
-        ps2host::ArmCrashReports(g_here, g_log, report);
-        if (ps2host::CheckForUpdate(g_here, {PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION, PS2HOST_GAME_TARGET,
-                                             PS2HOST_GAME_GITHUB, PS2HOST_GAME_RELEASE}))
-            return 0;
+        // in this one's place. Under RecompLauncher, the launcher owns updates
+        // and crash reporting.
+        if (!under_rl) {
+            ps2host::ArmCrashReports(g_here, g_log, report);
+            if (ps2host::CheckForUpdate(g_here, {PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION, PS2HOST_GAME_TARGET,
+                                                 PS2HOST_GAME_GITHUB, PS2HOST_GAME_RELEASE}))
+                return 0;
+        }
 #endif
         for (std::string& arg : play) play_argv.push_back(arg.data());
         play_argv.push_back(nullptr);
@@ -523,7 +602,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[port] %s, version %s\n", PS2HOST_GAME_TITLE, PS2HOST_GAME_VERSION);
 #endif
     const int code = ps2host::Main(argc, argv);
-    if (!play.empty() && code != 0) {         // closing the window ends a run with 0
+    if (!play.empty() && code != 0 && !under_rl) {         // closing the window ends a run with 0
         std::fflush(nullptr);
         const std::string text = "The game stopped because of an error. What happened is in " +
                                  g_log + ", beside the game.";

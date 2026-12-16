@@ -893,11 +893,15 @@ int Run(const Options& options) {
     // with the settings a player keeps beside the executable - the defaults,
     // unless it brings a memory card (and so settings) of its own, or goes on
     // in real time (--real-time-from: measured as played).
-    if (!options.virtual_time || !options.memcard.empty() || options.real_time_from) {
-        // The PC settings: beside the memory card (its directory's parent),
-        // or the executable, so they go where the player's saves go.
+    if (!options.virtual_time || !options.memcard.empty() || !options.data_dir.empty() || options.real_time_from) {
+        // The PC settings: in --data, beside the memory card (its directory's
+        // parent), or beside the executable, so they go where the player's saves go.
         std::filesystem::path where;
-        if (!options.memcard.empty()) {
+        if (!options.data_dir.empty()) {
+            where = std::filesystem::u8path(options.data_dir);
+            std::error_code ec;
+            std::filesystem::create_directories(where, ec);
+        } else if (!options.memcard.empty()) {
             where = std::filesystem::absolute(options.memcard).parent_path();
         } else {
 #ifdef _WIN32
@@ -951,6 +955,7 @@ int Run(const Options& options) {
     }
     if (!options.vu_record.empty()) Vu::RecordPrograms(options.vu_record);
     if (!options.memcard.empty()) mc2::SetCardDirectory(options.memcard);
+    else if (!options.data_dir.empty()) mc2::SetCardDirectory((std::filesystem::u8path(options.data_dir) / "memcard").string());
     if (options.vu_interpret) Vu1().use_compiled = Vu0().use_compiled = false;
     Vu1().fast = options.vu_fast || (g_vu_fast_default && !options.vu_exact && SettingOn("vu_fast", true));
     if (Vu1().fast && !options.vu_fast) std::fprintf(stderr, "[host] VU1 fast mode (the game's default; --vu-exact for the exact flags)\n");
@@ -1169,7 +1174,11 @@ int Main(int argc, char** argv) {
         else if (arg == "--limit" && i + 1 < argc) options.report_limit = std::stoi(argv[++i]);
         else if (arg == "--timeout" && i + 1 < argc) options.timeout_seconds = std::stoi(argv[++i]);
         else if (arg == "--discover" && i + 1 < argc) options.discover_path = argv[++i];
-        else if (arg == "--disc" && i + 1 < argc) options.disc_path = argv[++i];
+        else if ((arg == "--disc" || arg == "--game") && i + 1 < argc) options.disc_path = argv[++i];
+        else if (arg.rfind("--disc=", 0) == 0) options.disc_path = arg.substr(7);
+        else if (arg.rfind("--game=", 0) == 0) options.disc_path = arg.substr(7);
+        else if (arg == "--data" && i + 1 < argc) options.data_dir = argv[++i];
+        else if (arg.rfind("--data=", 0) == 0) options.data_dir = arg.substr(7);
         else if (arg == "--watch" && i + 1 < argc)
             options.watch.push_back(u32(std::stoul(argv[++i], nullptr, 16)));
         else if (arg == "--watch-write" && i + 1 < argc)

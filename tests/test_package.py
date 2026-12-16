@@ -271,6 +271,64 @@ class TestPackageLinux(unittest.TestCase):
                 "AC2-PC-0.2.0-alpha/THIRD-PARTY-NOTICES.txt",
             })
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX executable stub test")
+    def test_package_bundles_recomplauncher_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "repo")
+            game = os.path.join(root, "games", "ac2")
+            build = os.path.join(game, "build")
+            os.makedirs(os.path.join(game, "port", "release"))
+            os.makedirs(os.path.join(build, "linux"))
+            os.makedirs(os.path.join(root, "assets"))
+
+            with open(os.path.join(game, "port", "release", "README.txt"), "w", encoding="utf-8") as handle:
+                handle.write("AC2 version {version}\n")
+            with open(os.path.join(root, "assets", "icon.png"), "wb") as handle:
+                handle.write(b"\x89PNG\r\n\x1a\n")
+            with open(os.path.join(root, "recomplauncher.json"), "w", encoding="utf-8") as handle:
+                handle.write('{"format": 1, "repo": "Zexyen/Phobos"}\n')
+
+            elf = make_elf64(["libc.so.6", "libm.so.6"])
+            for name in ("ac2", "ac2-sse4"):
+                with open(os.path.join(build, "linux", name), "wb") as handle:
+                    handle.write(elf)
+
+            cmake_dir = os.path.join(build, "linux", "cmake")
+            _write_fake_licences(cmake_dir)
+
+            fake_tool = os.path.join(tmp, "fake-appimagetool")
+            with open(fake_tool, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\n"
+                    "set -e\n"
+                    '[ -f "$2/recomplauncher.json" ]\n'
+                    'printf "FAKEAPPIMAGE" > "$3"\n'
+                )
+            os.chmod(fake_tool, 0o755)
+
+            outputs = pkg.package_linux(
+                game, "ac2", "Armored Core 2", "0.2.0",
+                {"name": "AC2-PC"}, build, cmake_dir, root,
+                fmt="all", appimagetool=fake_tool,
+            )
+            tarball, _appimage = outputs
+            with tarfile.open(tarball, "r:gz") as tar:
+                names = set(tar.getnames())
+                self.assertIn("AC2-PC-0.2.0/recomplauncher.json", names)
+                content = tar.extractfile("AC2-PC-0.2.0/recomplauncher.json").read().decode("utf-8")
+                self.assertIn('"Zexyen/Phobos"', content)
+
+    def test_load_recomplauncher_manifest_rejects_invalid_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "repo")
+            game = os.path.join(root, "games", "ac2")
+            os.makedirs(game)
+            with open(os.path.join(root, "recomplauncher.json"), "w", encoding="utf-8") as handle:
+                handle.write("{bad json")
+            with self.assertRaises(SystemExit) as caught:
+                pkg.load_recomplauncher_manifest(game, root, {})
+            self.assertIn("invalid JSON", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

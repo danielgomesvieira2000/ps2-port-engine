@@ -371,7 +371,9 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         g_display->SetVrr(SettingOn("vrr"));
         g_display->SetGpuBoost(SettingOn("gpu_boost", true));      // (the GPU's clocks kept up)
         g_display->SetKeepRefresh(KeepRefresh(FrameRateKeepsRefresh()));
-        if (SettingOn("fullscreen")) g_display->SetFullscreen(true);
+        const char* rl_mode = std::getenv("RECOMPLAUNCHER_MODE");
+        const bool big_picture_default = !HasSetting("fullscreen") && rl_mode && std::string(rl_mode) == "bigpicture";
+        if (SettingOn("fullscreen", big_picture_default)) g_display->SetFullscreen(true);
         ApplyCursorArt();
         g_display->SetPresentObserver([](std::uint64_t due_ns, std::uint64_t shown_ns, bool dropped) {
             // Shown on the display's own thread (its lane named so); dropped

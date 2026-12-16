@@ -3815,8 +3815,17 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     // The pipeline cache beside the PC settings - a player's only: a scripted
     // run's settings are beside its memory card, in %TEMP% (what every
     // game's runs there would share), and it makes every pipeline at once.
-    if (!SettingsPath().empty() && !VirtualClock())
-        ps2gpu::SetPipelineCacheDir(std::filesystem::path(SettingsPath()).parent_path().u8string());
+    if (!SettingsPath().empty() && !VirtualClock()) {
+        std::filesystem::path cache_dir = std::filesystem::path(SettingsPath()).parent_path();
+        const char* rl_data = std::getenv("RECOMPLAUNCHER_DATA");
+        const char* rl = std::getenv("RECOMPLAUNCHER");
+        if ((rl_data && *rl_data) || (rl && *rl && std::strcmp(rl, "0") != 0)) {
+            cache_dir /= "cache";
+            std::error_code ec;
+            std::filesystem::create_directories(cache_dir, ec);
+        }
+        ps2gpu::SetPipelineCacheDir(cache_dir.u8string());
+    }
     // Made on a thread of its own, the loading screen up meanwhile (a first
     // start's, behind which the window answers): its first pipelines took
     // half a minute on a cold driver, the window "not responding".

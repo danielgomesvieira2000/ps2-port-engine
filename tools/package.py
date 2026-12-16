@@ -389,7 +389,33 @@ def write_linux_icon(game, root, release, dest_png):
     fail("no clean-room PNG icon found (expected port/icon.png or assets/icon.png)")
 
 
-def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png, extras=None):
+def load_recomplauncher_manifest(game, root, release):
+    """Read and validate recomplauncher.json if present (game dir, repo root, or release.recomplauncher)."""
+    explicit = release.get("recomplauncher")
+    if explicit:
+        for base in (game, root):
+            candidate = os.path.join(base, explicit)
+            if os.path.isfile(candidate):
+                text = open(candidate, encoding="utf-8").read().replace("\r\n", "\n")
+                try:
+                    json.loads(text)
+                except ValueError as exc:
+                    fail("invalid JSON in %s: %s" % (candidate, exc))
+                return text
+        fail("release.recomplauncher not found: %s" % explicit)
+    for candidate in (os.path.join(game, "recomplauncher.json"), os.path.join(root, "recomplauncher.json")):
+        if os.path.isfile(candidate):
+            text = open(candidate, encoding="utf-8").read().replace("\r\n", "\n")
+            try:
+                json.loads(text)
+            except ValueError as exc:
+                fail("invalid JSON in %s: %s" % (candidate, exc))
+            return text
+    return None
+
+
+def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png,
+                 extras=None, recomplauncher_json=None):
     """Populate a standard AppDir ready for appimagetool."""
     bin_dir = os.path.join(appdir, "usr", "bin")
     doc_dir = os.path.join(appdir, "usr", "share", "doc", target)
@@ -444,15 +470,20 @@ def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, ico
         )
     os.chmod(apprun, 0o755)
 
+    if recomplauncher_json is not None:
+        with open(os.path.join(appdir, "recomplauncher.json"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(recomplauncher_json)
+
 
 def build_appimage(out, game, root, release, target, title, exe, exe_sse4, readme, notices_text,
-                   extras=None, appimagetool=None):
+                   extras=None, appimagetool=None, recomplauncher_json=None):
     tool = ensure_appimagetool(appimagetool)
     with tempfile.TemporaryDirectory(prefix=f"{target}-appdir-") as tmp:
         icon_png = os.path.join(tmp, f"{target}.png")
         write_linux_icon(game, root, release, icon_png)
         appdir = os.path.join(tmp, f"{target}.AppDir")
-        stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png, extras=extras)
+        stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png,
+                     extras=extras, recomplauncher_json=recomplauncher_json)
         env = dict(os.environ)
         env.setdefault("ARCH", "x86_64")
         env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
@@ -523,6 +554,7 @@ def main():
     text = notices(title, os.path.join(cmake, "_deps"), os.path.join(cmake, "ps2host", "third_party"))
     with open(os.path.join(game, "port", "release", "README.txt"), encoding="utf-8") as f:
         readme = f.read().replace("{version}", version)
+    manifest = load_recomplauncher_manifest(game, root, release)
     name = "%s-%s" % (release.get("name") or re.sub(r"[^A-Za-z0-9]", "", title) + "-PC", version)
     out_dir = os.path.join(build, "release")
     os.makedirs(out_dir, exist_ok=True)
@@ -532,6 +564,8 @@ def main():
         z.write(exe_sse4, "%s/%s-sse4.exe" % (name, target))
         z.writestr("%s/README.txt" % name, readme.replace("\n", "\r\n"))
         z.writestr("%s/THIRD-PARTY-NOTICES.txt" % name, text)
+        if manifest is not None:
+            z.writestr("%s/recomplauncher.json" % name, manifest.encode("utf-8"))
         for inside, source in (release.get("extras") or {}).items():
             with open(os.path.join(game, source), encoding="utf-8") as f:
                 z.writestr("%s/%s" % (name, inside), f.read().replace("\n", "\r\n"))
@@ -565,6 +599,7 @@ def package_linux(game, target, title, version, release, build, cmake, root, fmt
     for inside, source in (release.get("extras") or {}).items():
         with open(os.path.join(game, source), encoding="utf-8") as f:
             extras_text[inside] = f.read()
+    manifest = load_recomplauncher_manifest(game, root, release)
     name = "%s-%s" % (release.get("name") or re.sub(r"[^A-Za-z0-9]", "", title) + "-PC", version)
     out_dir = os.path.join(build, "release")
     os.makedirs(out_dir, exist_ok=True)
@@ -587,6 +622,8 @@ def package_linux(game, target, title, version, release, build, cmake, root, fmt
                     add_bytes(tar, "%s/%s" % (name, inside), f.read(), 0o755)
             add_bytes(tar, "%s/README.txt" % name, readme.encode("utf-8"))
             add_bytes(tar, "%s/THIRD-PARTY-NOTICES.txt" % name, text.replace("\r\n", "\n").encode("utf-8"))
+            if manifest is not None:
+                add_bytes(tar, "%s/recomplauncher.json" % name, manifest.encode("utf-8"))
             for inside, content in extras_text.items():
                 add_bytes(tar, "%s/%s" % (name, inside), content.encode("utf-8"))
         print("package: %s (%.1f MB; needs %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(needed)))
@@ -595,7 +632,7 @@ def package_linux(game, target, title, version, release, build, cmake, root, fmt
     if fmt in ("appimage", "all"):
         out = os.path.join(out_dir, "%s-linux-x64.AppImage" % name)
         build_appimage(out, game, root, release, target, title, exe, exe_sse4, readme, text,
-                       extras=extras_text, appimagetool=appimagetool)
+                       extras=extras_text, appimagetool=appimagetool, recomplauncher_json=manifest)
         print("package: %s (%.1f MB; needs %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(needed)))
         outputs.append(out)
 

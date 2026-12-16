@@ -250,9 +250,12 @@ bool SdlWindowDisplay::OpenWindow(const char* title, int width, int height, SDL_
     }
     // Controllers: optional (the keyboard still plays), and read whichever
     // window has focus - the console's pad does not care either. With
-    // PS2HOST_PAD_FOCUS=1, only while this window has it: two instances on
-    // one PC each take the pad in turn.
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, std::getenv("PS2HOST_PAD_FOCUS") ? "0" : "1");
+    // PS2HOST_PAD_FOCUS=1 or under RecompLauncher (so its overlay doesn't
+    // fight the game for controller input), only while this window has focus.
+    const char* rl = std::getenv("RECOMPLAUNCHER");
+    const bool focus_only = (std::getenv("PS2HOST_PAD_FOCUS") != nullptr) ||
+                            (rl && *rl && std::string(rl) != "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, focus_only ? "0" : "1");
     if (!g_use_controllers) {
         std::fprintf(stderr, "[window] the PC's controllers not read (a scripted run)\n");
     } else if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
