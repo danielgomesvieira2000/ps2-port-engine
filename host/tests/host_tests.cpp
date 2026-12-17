@@ -4509,6 +4509,163 @@ void GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement() {
 
     tp::ClearOverrides();
 }
+
+// Regression test for sampling a target found inside another via Containing()
+// (t_offset > 0) when CLAMP.WMT is REPEAT (0) or CLAMP (1) and t_offset + rows > th:
+// e.g. AC2 pause copies 640x224 framebuffer into fbp=0x8C (224 rows inside fbp=0x46)
+// and draws a 1024x256 CLAMP=0 sprite sampling tbp=0x1180.
+void GpuBridgeContainingOffsetRepeatAndClamp() {
+    using namespace ps2host::gs;
+
+    Gs& g = TheGs();
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1 = (0, 0)
+    g.WriteRegister(0x47, 0);               // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | (u64(y) << 4) << 16; };
+    const auto fbits = [](float f) {
+        u32 u = 0;
+        std::memcpy(&u, &f, sizeof u);
+        return u;
+    };
+    const u64 q1 = u64(fbits(1.0f)) << 32;
+
+    // 1. Establish standalone fbp=0x46 (640x512 image, cleared to black in rows 0..224)
+    //    before fbp=0's 512-row clear (matching AC2's boot layout so 0x8C lands inside 0x46).
+    g.WriteRegister(0x4C, u64(0x46) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, q1 | 0x80000000ull);   // black
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(640, 224));
+
+    // Draw 640x512 into fbp=0 so drawn_end reaches past 0x8C, then paint distinct bands
+    // into fbp=0 rows 0..224: top 32 rows red, rows 32..224 blue.
+    g.WriteRegister(0x4C, u64(0x00) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(511) << 48));
+    g.WriteRegister(0x01, q1 | 0x8000FF00ull);   // green in rows 0..511 of fbp=0
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(640, 512));
+
+    g.WriteRegister(0x01, q1 | 0x800000FFull);   // red (rows 0..32)
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(640, 32));
+    g.WriteRegister(0x01, q1 | 0x80FF0000ull);   // blue (rows 32..224)
+    g.WriteRegister(0x05, xy(0, 32));
+    g.WriteRegister(0x05, xy(640, 224));
+
+    // 2. Local-to-local copy (TRXDIR=2) from fbp=0 (0x0000) to fbp=0x8C (0x1180), 640x224 PSMCT24.
+    g.WriteRegister(0x50, u64(0x0000) | (u64(10) << 16) | (u64(PSMCT24) << 24) |
+                              (u64(0x1180) << 32) | (u64(10) << 48) | (u64(PSMCT24) << 56));
+    g.WriteRegister(0x51, 0ull);
+    g.WriteRegister(0x52, u64(640) | (u64(224) << 32));
+    g.WriteRegister(0x53, 2ull);
+
+    // 3. Draw into fbp=0x46 sampling tbp=0x1180 (fbp=0x8C), 1024x256, PSMCT24, CLAMP=0 (REPEAT).
+    const u64 tex0 = u64(0x1180) | (u64(10) << 14) | (u64(PSMCT24) << 20) | (u64(10) << 26) | (u64(8) << 30) |
+                     (u64(1) << 34) | (u64(0) << 35);
+    g.WriteRegister(0x4C, u64(0x46) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x06, tex0);
+    g.WriteRegister(0x08, 0ull);            // CLAMP_1 = REPEAT
+    g.WriteRegister(0x14, 0x60ull);         // TEX1_1 = bilinear
+    g.WriteRegister(0x00, 6ull | (1ull << 4));  // textured STQ sprite
+    g.WriteRegister(0x01, q1 | 0x80808080ull);
+    g.WriteRegister(0x02, u64(fbits(0.0f)) | (u64(fbits(0.0f)) << 32));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x02, u64(fbits(640.0f / 1024.0f)) | (u64(fbits(224.0f / 256.0f)) << 32));
+    g.WriteRegister(0x05, xy(640, 224));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0x8C0, 0x1180, false);
+    const u32 px_top = g.memory.Read(0x8C0, 10, 320, 10, PSMCT32);
+    const u32 px_mid = g.memory.Read(0x8C0, 10, 320, 100, PSMCT32);
+    std::printf("  containing REPEAT: y=10 -> %08X (expect red), y=100 -> %08X (expect blue)\n", px_top, px_mid);
+    Check((px_top & 0xFFu) > 200u && ((px_top >> 16) & 0xFFu) < 40u,
+          "Containing+REPEAT row 10 samples top red band");
+    Check(((px_mid >> 16) & 0xFFu) > 200u && (px_mid & 0xFFu) < 40u,
+          "Containing+REPEAT row 100 samples blue band instead of wrapping to black");
+
+    // 4. Repeat with CLAMP_1 = CLAMP (5): row 100 must still sample blue, not clamp to row 31 (red).
+    g.WriteRegister(0x08, 5ull);            // CLAMP_1 = CLAMP
+    g.WriteRegister(0x01, q1 | 0x80808080ull);
+    g.WriteRegister(0x02, u64(fbits(0.0f)) | (u64(fbits(0.0f)) << 32));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x02, u64(fbits(640.0f / 1024.0f)) | (u64(fbits(224.0f / 256.0f)) << 32));
+    g.WriteRegister(0x05, xy(640, 224));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0x8C0, 0x1180, false);
+    const u32 px_mid_clamp = g.memory.Read(0x8C0, 10, 320, 100, PSMCT32);
+    std::printf("  containing CLAMP:  y=100 -> %08X (expect blue)\n", px_mid_clamp);
+    Check(((px_mid_clamp >> 16) & 0xFFu) > 200u && (px_mid_clamp & 0xFFu) < 40u,
+          "Containing+CLAMP row 100 samples blue band instead of clamping to row 31");
+
+    // 5. Second LocalCopy with a different color (simulating a second pause after fbp=0x46's
+    //    Owned::end already spans 0x8C0..0x1A40): SampledPages(t_offset) must detect the stale
+    //    pages in rows 224..448 and reload the fresh magenta color instead of stale blue.
+    g.WriteRegister(0x4C, u64(0x00) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, q1 | 0x80FF00FFull);   // magenta (R+B)
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(640, 224));
+    g.WriteRegister(0x50, u64(0x0000) | (u64(10) << 16) | (u64(PSMCT24) << 24) |
+                              (u64(0x1180) << 32) | (u64(10) << 48) | (u64(PSMCT24) << 56));
+    g.WriteRegister(0x51, 0ull);
+    g.WriteRegister(0x52, u64(640) | (u64(224) << 32));
+    g.WriteRegister(0x53, 2ull);
+
+    g.WriteRegister(0x4C, u64(0x46) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x06, tex0);
+    g.WriteRegister(0x08, 0ull);
+    g.WriteRegister(0x00, 6ull | (1ull << 4));
+    g.WriteRegister(0x01, q1 | 0x80808080ull);
+    g.WriteRegister(0x02, u64(fbits(0.0f)) | (u64(fbits(0.0f)) << 32));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x02, u64(fbits(640.0f / 1024.0f)) | (u64(fbits(224.0f / 256.0f)) << 32));
+    g.WriteRegister(0x05, xy(640, 224));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0x8C0, 0x1180, false);
+    const u32 px_second = g.memory.Read(0x8C0, 10, 320, 100, PSMCT32);
+    std::printf("  containing 2nd copy: y=100 -> %08X (expect magenta)\n", px_second);
+    Check((px_second & 0xFFu) > 200u && ((px_second >> 16) & 0xFFu) > 200u && ((px_second >> 8) & 0xFFu) < 40u,
+          "Containing+REPEAT second LocalCopy reloads updated rows 224..448");
+
+    // 6. Wrapping REPEAT (t=0..2.0): must skip Containing() and wrap modulo th=256
+    //    instead of clamping to row 255. Fill 8C rows 0..32 red and 32..256 blue;
+    //    at screen y=112 (t=1.0) it wraps back to texel row 0..32 (red).
+    g.WriteRegister(0x4C, u64(0x00) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(255) << 48));
+    g.WriteRegister(0x00, 6ull);
+    g.WriteRegister(0x01, q1 | 0x800000FFull);   // red rows 0..32
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(640, 32));
+    g.WriteRegister(0x01, q1 | 0x80FF0000ull);   // blue rows 32..256
+    g.WriteRegister(0x05, xy(0, 32));
+    g.WriteRegister(0x05, xy(640, 256));
+    g.WriteRegister(0x50, u64(0x0000) | (u64(10) << 16) | (u64(PSMCT24) << 24) |
+                              (u64(0x1180) << 32) | (u64(10) << 48) | (u64(PSMCT24) << 56));
+    g.WriteRegister(0x51, 0ull);
+    g.WriteRegister(0x52, u64(640) | (u64(256) << 32));
+    g.WriteRegister(0x53, 2ull);
+
+    g.WriteRegister(0x4C, u64(0x46) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(639) << 16) | (u64(223) << 48));
+    g.WriteRegister(0x06, tex0);
+    g.WriteRegister(0x08, 0ull);            // CLAMP_1 = REPEAT
+    g.WriteRegister(0x00, 6ull | (1ull << 4));
+    g.WriteRegister(0x01, q1 | 0x80808080ull);
+    g.WriteRegister(0x02, u64(fbits(0.0f)) | (u64(fbits(0.0f)) << 32));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x02, u64(fbits(640.0f / 1024.0f)) | (u64(fbits(2.0f)) << 32));
+    g.WriteRegister(0x05, xy(640, 224));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0x8C0, 0x1180, false);
+    const u32 px_wrap = g.memory.Read(0x8C0, 10, 320, 114, PSMCT32);  // t ~ 1.02 -> wrapped to red band
+    std::printf("  wrapping REPEAT: y=114 -> %08X (expect red)\n", px_wrap);
+    Check((px_wrap & 0xFFu) > 200u && ((px_wrap >> 16) & 0xFFu) < 40u,
+          "Wrapping REPEAT (t > 1) skips Containing and wraps modulo th");
+}
 #endif
 
 int main() {
@@ -4640,6 +4797,7 @@ int main() {
     Vif1WorkerOrdersBurstCleanly();
 #if PS2HOST_VULKAN
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
+    GpuBridgeContainingOffsetRepeatAndClamp();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

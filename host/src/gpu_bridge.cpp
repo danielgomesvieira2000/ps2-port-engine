@@ -853,7 +853,8 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         // Depth buffers come back whole: the renderer keeps one a target
         // size over the same memory, and a part of one reloaded left the
         // race's garage a few pixels off the software GS.
-        if ((r0 == 0 && r1 >= o.height) || depth) {
+        const bool full_reload = (r0 == 0 && r1 >= o.height) || depth;
+        if (full_reload) {
             if (depth) b.renderer->DepthFromMemory(o.fbp, o.width, o.height, o.fbw, o.psm);
             else b.renderer->TargetFromMemory(o.fbp, o.fbw, o.psm, o.width, o.height);
         } else if (r0 < r1) {
@@ -873,7 +874,8 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         o.stale_row1 = ~0u;
         o.stale_pages.reset();
         ++o.reloads[o.why];
-        o.stale = o.stale_beyond = false;
+        o.stale = false;
+        if (full_reload || r1 >= o.height) o.stale_beyond = false;
     }
     return o;
 }
@@ -970,13 +972,27 @@ u32 SampledRows(u64 clamp, u32 th, const ps2gpu::GsVertex* v, std::size_t n) {
     return u32(std::clamp(std::ceil(t1 * float(th)), 1.0f, float(th)));
 }
 
-bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVertex* v, std::size_t n, Pages* out) {
+bool CanOffsetSampleV(u64 clamp, const ps2gpu::GsVertex* v, std::size_t n) {
+    const u32 wmt = u32((clamp >> 2) & 3);
+    if (wmt == 1 || wmt == 2) return true;
+    if (wmt == 3 || !n) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(v[i].q > 0.0f)) return false;
+        const float t = v[i].t / v[i].q;
+        if (!std::isfinite(t) || t < 0.0f || t > 1.0f) return false;
+    }
+    return true;
+}
+
+bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVertex* v, std::size_t n, Pages* out,
+                  u32 t_offset = 0) {
     const u32 wms = u32(clamp & 3), wmt = u32(clamp >> 2 & 3);
     if (wms > 1 || wmt > 1 || tw > std::max(1u, o.fbw) * 64 || !n) return false;
+    const float t_bias = t_offset ? float(t_offset) / float(th) : 0.0f;
     float s0 = 0, s1 = 0, t0 = 0, t1 = 0;
     for (std::size_t i = 0; i < n; ++i) {
         if (!(v[i].q > 0)) return false;
-        const float s = v[i].s / v[i].q, t = v[i].t / v[i].q;
+        const float s = v[i].s / v[i].q, t = v[i].t / v[i].q - t_bias;
         if (!std::isfinite(s) || !std::isfinite(t)) return false;
         if (i == 0 || s < s0) s0 = s;
         if (i == 0 || s > s1) s1 = s;
@@ -997,7 +1013,9 @@ bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVer
     u32 x0, x1, y0, y1;
     span(s0, s1, tw, wms, &x0, &x1);
     span(t0, t1, th, wmt, &y0, &y1);
-    *out = PagesOf(o, x0, x1, y0, y1);
+    const u32 oy0 = y0 + t_offset;
+    const u32 oy1 = o.height ? std::min(y1 + t_offset, o.height) : y1 + t_offset;
+    *out = PagesOf(o, x0, x1, oy0, std::max(oy1, oy0 + 1));
     return true;
 }
 
@@ -2513,13 +2531,14 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
                                        tex_format == 2 ? tex_psm : tex_format == 4 ? gs::PSMCT32 : gs::PSMCT24};
             const u32 tex_fbw = Bits(c.tex0, 14, 6);
             const u32 sampled_v = SampledRows(c.clamp, th, v, n);
+            const bool can_contain_v = CanOffsetSampleV(c.clamp, v, n);
             for (u32 psm : candidates) {
                 u32 tex_fbp = tbp_blocks / 32;
                 // Inside another target (Containing): that one, its rows lower,
                 // only when the sampled rows fit inside that target's height and
                 // the GPU holds newer drawing there (not a CPU-uploaded image
                 // like a 640x448 FMV placed in memory after a 224-row buffer).
-                if (s.primary && !s.owned.count(std::make_tuple(tex_fbp, tex_fbw, psm, false))) {
+                if (s.primary && can_contain_v && !s.owned.count(std::make_tuple(tex_fbp, tex_fbw, psm, false))) {
                     u32 offset = 0;
                     const auto tex_blocks = Blocks(tex_fbp, tex_fbw, psm, sampled_v);
                     if (GpuHolds(s, tex_blocks.first, tex_blocks.second)) {
@@ -2552,7 +2571,7 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
                         else
                             Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);
                     } else if (!(source.stale_beyond && past_end) &&
-                               SampledPages(source, c.clamp, tw, th, v, n, &sampled)) {
+                               SampledPages(source, c.clamp, tw, th, v, n, &sampled, t_offset)) {
                         Sample(s, source, sampled);
                     } else {
                         Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height,
@@ -2650,9 +2669,19 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
         state.maxu = Bits(c.clamp, 14, 10);
         state.minv = Bits(c.clamp, 24, 10);
         state.maxv = Bits(c.clamp, 34, 10);
-        if (t_offset && state.wmt == 2) {       // REGION_CLAMP's rows, as far down
-            state.minv += t_offset;
-            state.maxv += t_offset;
+        if (t_offset) {
+            if (state.wmt == 2) {       // REGION_CLAMP's rows, as far down
+                state.minv += t_offset;
+                state.maxv += t_offset;
+            } else {                    // CLAMP or non-wrapping REPEAT: bound inside [t_offset, t_offset + th)
+                state.wmt = 2;
+                state.minv = t_offset;
+                state.maxv = t_offset + th - 1;
+            }
+            if (tex_source && tex_source->height) {
+                state.maxv = std::min(state.maxv, tex_source->height - 1);
+                state.minv = std::min(state.minv, state.maxv);
+            }
         }
     }
     state.alpha_test = Bits(c.test, 0, 1) != 0;
@@ -2762,8 +2791,10 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
         // makes it stale), or its Z goes in as colour.
         bool may = !z_as_colour && !x_offset && !s.Dumping();
         // A target that samples itself (feedback) sees each primitive's
-        // drawing in the next: those go the whole way.
+        // drawing in the next: those go the whole way. Non-wrapping REPEAT
+        // promoted to REGION_CLAMP also depends on each primitive's vertex T.
         if (state.texture_target && tex_source == target) may = false;
+        if (t_offset && Bits(c.clamp, 2, 2) == 0) may = false;
         if (may && state.textured && !state.texture_target) {
             const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), tpsm = Bits(c.tex0, 20, 6);
             const u32 tend = std::min(16384u, tbp + std::max(1u, tbw * 64 * th * PixelBits(tpsm) / 8 / 256 + 32));
