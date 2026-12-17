@@ -192,6 +192,37 @@ class TestScheduledEntry(unittest.TestCase):
                  self.ADDIU_SP_BACK]
         self.assertNotIn(BASE + 8, self.run_on(words))
 
+    def test_prologue_in_entry_conditional_branch_delay_slot(self):
+        # Armored Core 2's 0x001FE1D8: GCC schedules `addiu $sp, $sp, -N` into
+        # the delay slot of an entry-block forward conditional branch so both
+        # paths open the frame and share the epilogue.
+        BEQ_V0_ZERO_FWD = (0x04 << 26) | (2 << 21) | (0 << 16) | 3  # to shared epilogue
+        LW_V0_GP = (0x23 << 26) | (28 << 21) | (2 << 16) | 0xC100
+        words = [
+            JR_RA, NOP,                                       # 00..04 previous function
+            LW_V0_GP, BEQ_V0_ZERO_FWD, self.ADDIU_SP,         # 08..10 entry + beq + delay-slot prologue
+            self.LW_V1_V0,                                    # 14 fall-through path
+            JR_RA, self.ADDIU_SP_BACK,                        # 18..1C shared epilogue (branch target)
+        ]
+        a = analyzer(words)
+        a.run()
+        self.assertIn(BASE + 8, a.functions)
+        self.assertNotIn(BASE + 16, a.functions)
+        self.assertEqual(a.functions[BASE + 8].end, BASE + 0x20)
+
+    def test_prologue_in_branch_likely_or_backward_branch_is_not_taken_in(self):
+        BEQL_V0_ZERO_FWD = (0x14 << 26) | (2 << 21) | (0 << 16) | 3
+        BEQ_V0_ZERO_BACK = (0x04 << 26) | (2 << 21) | (0 << 16) | 0xFFFE
+        LW_V0_GP = (0x23 << 26) | (28 << 21) | (2 << 16) | 0xC100
+        for branch in (BEQL_V0_ZERO_FWD, BEQ_V0_ZERO_BACK):
+            words = [
+                JR_RA, NOP,
+                LW_V0_GP, branch, self.ADDIU_SP,
+                self.LW_V1_V0,
+                JR_RA, self.ADDIU_SP_BACK,
+            ]
+            self.assertNotIn(BASE + 8, self.run_on(words))
+
 
 if __name__ == "__main__":
     unittest.main()

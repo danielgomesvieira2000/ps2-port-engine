@@ -536,14 +536,19 @@ class ImageAnalyzer:
         CodeWarrior schedules an instruction or two above the `addiu $sp`: a
         `lui` of a global's address (`lui $v0, 0x21; addiu $sp, $sp, -0x30;
         lw $v1, -0x6208($v0)`, Resident Evil Outbreak's 0x0011B920), an `srl`.
-        Taking the frame setup for the entry left them out, and the function
-        read a register it never set. Plain instructions between the previous
+        GCC also schedules `addiu $sp, $sp, -N` into the delay slot of an
+        entry-block conditional branch (`lw $v0, -0x3f00($gp);
+        beq $v0, $zero, 0x1fe3c8; addiu $sp, $sp, -0x60`, Armored Core 2's
+        0x001FE1D8). Taking the frame setup for the entry left them out, and
+        the function read a register it never set or left the real entry
+        untranslated. Plain instructions (and an entry-block non-likely forward
+        conditional branch whose delay slot is `addr`) between the previous
         function's last delay slot and the setup are reachable only as this
-        function's start, so it begins there; anything else - a branch, a
+        function's start, so it begins there; anything else - another branch, a
         jump, padding, another function's code - and it begins at `addr`.
         """
         entry = addr
-        for _step in range(self.MAX_SCHEDULED + 1):
+        for step in range(self.MAX_SCHEDULED + 1):
             # After a terminator's delay slot, or the padding after it (0x00106880:
             # `lui $v0, 0x21` after a `nop`, the `addiu $sp` at 0x00106884).
             if self._follows_terminator(entry):
@@ -553,8 +558,17 @@ class ImageAnalyzer:
                 return addr
             word = self.word_at(before)
             ins = DISASM.decode(word, before)
-            if word == 0 or ins.is_branch or ins.is_jump or ins.is_return or ins.has_delay_slot:
+            if word == 0 or ins.is_jump or ins.is_return:
                 return addr
+            if ins.is_branch or ins.has_delay_slot:
+                # A prologue in the delay slot of a non-likely forward
+                # conditional branch executes on both paths, so the function
+                # begins at or above that branch rather than in its delay slot.
+                if not (step == 0 and ins.is_branch and not ins.is_call
+                        and not (ins.flags & Flags.LIKELY)
+                        and ins.target is not None and ins.target > addr
+                        and self.contains(ins.target)):
+                    return addr
             entry = before
         return addr
 
