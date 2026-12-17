@@ -797,6 +797,7 @@ def main(argv=None) -> int:
                 wanted - {os.path.basename(s[0]) for s in sources}))))
     declared = {a: (label, returns) for _p, _t, entries in sources
                 for a, label, returns in entries}
+    file_of = {a: os.path.basename(path) for path, _t, entries in sources for a, _l, _r in entries}
     if args.only:
         declared = {a: v for a, v in declared.items() if a in set(args.only)}
     if not declared:
@@ -880,7 +881,8 @@ def main(argv=None) -> int:
         if ok:
             verified.append(address)
         report["0x%08X" % address] = {"name": label, "original": first, "lifted": second,
-                                      "decompiled": ok}
+                                      "decompiled": ok, "file": file_of[address],
+                                      "bytes": size_of(by_address[address])}
         print("%s 0x%08X %-*s  %s; %s" % ("OK  " if ok else "FAIL", address, width, label,
                                           first, second))
     size = sum(size_of(by_address[a]) for a in verified)
