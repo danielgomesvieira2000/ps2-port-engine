@@ -1147,10 +1147,25 @@ def draft(program, address, constants):
         returns = "float"
     elif address in program.returns_int:
         returns = "int"
-    elif v0_set_on_return(blocks, start, program.returns_int, program.sets_v0):
-        returns = "int"
-        notes.append("no caller is seen reading its result, but it sets $v0 on every path: "
-                     "drafted as int")
+    elif (set_on_return(blocks, start, program.returns_int, program.sets_v0)
+          or (set_on_return(blocks, start, program.returns_float, (), "f0")
+              and set_on_return(blocks, start, (), (), "f0", unread=True))):
+        # No caller says. A result left undeclared is never compared, one
+        # declared needlessly only compares more: so a register set on every
+        # path counts, $f0 as much as $v0 - $f0 only when nothing in the
+        # function reads its last value again (else it is a temporary). Both
+        # set, $f0 wins when $v0's last value is read again ($v0 is often an
+        # address on the way to a float).
+        v0 = set_on_return(blocks, start, program.returns_int, program.sets_v0)
+        f0 = set_on_return(blocks, start, program.returns_float, (), "f0") and             set_on_return(blocks, start, (), (), "f0", unread=True)
+        if f0 and (not v0 or not set_on_return(blocks, start, (), (), "v0", unread=True)):
+            returns = "float"
+            notes.append("no caller is seen reading its result, but it sets $f0 on every path%s: "
+                         "drafted as float" % (" (and $v0, which it reads again)" if v0 else ""))
+        else:
+            returns = "int"
+            notes.append("no caller is seen reading its result, but it sets $v0 on every path%s: "
+                         "drafted as int" % (" (and $f0: check which)" if f0 else ""))
     else:
         returns = "void"
         if address in program.address_taken or not program.has_callers(address):
@@ -1669,18 +1684,28 @@ def float_save_slots(code):
     return slots
 
 
-def v0_set_on_return(blocks, start, int_returning, sets_v0):
-    """Whether every path from the entry to a return sets $v0 itself after
-    its last call (or calls a function returning an int last, or ends in a
-    jump to one that sets $v0 - handing its result back)."""
+def set_on_return(blocks, start, returning, sets, register="v0", unread=False):
+    """Whether every path from the entry to a return sets `register` ($v0 or
+    $f0) itself after its last call (or calls a function returning one last, or
+    ends in a jump to one that sets it - handing its result back). `unread`:
+    and nothing reads that value again before the return."""
+    assign = re.compile(r"^%s = " % register)
+    mention = re.compile(r"\b%s\b" % register)
     def transfer(block, state):
         for x in block.code:
             if isinstance(x, tuple):
-                state = x[1] in int_returning
-            elif re.match(r"^v0 = ", x):
+                if unread and mention.search(str(x[2:])):
+                    state = False
+                state = x[1] in returning
+            elif assign.match(x):
                 state = True
-        if block.slot and not block.likely and re.match(r"^v0 = ", block.slot):
-            state = True
+            elif unread and mention.search(x):
+                state = False
+        if block.slot and not block.likely:
+            if assign.match(block.slot):
+                state = True
+            elif unread and mention.search(block.slot):
+                state = False
         return state
     succs = {a: structure._successors(b, blocks) for a, b in blocks.items()}
     state_in = {a: True for a in blocks}
@@ -1697,7 +1722,7 @@ def v0_set_on_return(blocks, start, int_returning, sets_v0):
     returns = [a for a, b in blocks.items() if b.kind == "return"]
     tails = [b for b in blocks.values() if b.kind == "tail"]
     return bool(returns or tails) and all(transfer(blocks[a], state_in[a]) for a in returns) \
-        and all(b.tail in int_returning or b.tail in sets_v0 for b in tails)
+        and all(b.tail in returning or b.tail in sets for b in tails)
 
 
 def _register_order(name):
