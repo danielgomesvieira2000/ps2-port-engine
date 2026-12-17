@@ -275,22 +275,60 @@ def check_linux(exe, roots):
     return needed
 
 
+def _fetchcontent_source_dirs(cmake_dir):
+    """Read FETCHCONTENT_SOURCE_DIR_<UPPER> overrides from CMakeCache.txt, if present."""
+    if not cmake_dir:
+        return {}
+    cache_path = os.path.join(cmake_dir, "CMakeCache.txt")
+    if not os.path.isfile(cache_path):
+        return {}
+    mapping = {}
+    with open(cache_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            m = re.match(r"^FETCHCONTENT_SOURCE_DIR_([A-Za-z0-9_]+):[A-Za-z]+=(.+)$", line.strip())
+            if m and m.group(2).strip():
+                mapping[m.group(1).lower()] = m.group(2).strip()
+    return mapping
+
+
+def _resolve_dep_path(deps, rel_path, source_dirs):
+    """Resolve a path under `_deps/` (falling back to FETCHCONTENT_SOURCE_DIR_*)."""
+    direct = os.path.join(deps, rel_path)
+    if os.path.exists(direct):
+        return direct
+    norm = rel_path.replace("\\", "/")
+    head, _, tail = norm.partition("/")
+    if head.endswith("-src"):
+        dep_name = head[:-4].lower()
+        base = source_dirs.get(dep_name)
+        if base:
+            candidate = os.path.join(base, *tail.split("/")) if tail else base
+            if os.path.exists(candidate):
+                return candidate
+    return direct
+
+
 def notices(title, deps, headers):
+    cmake_dir = os.path.dirname(deps) if os.path.basename(deps) == "_deps" else None
+    source_dirs = _fetchcontent_source_dirs(cmake_dir)
     heading = "Third-party software in the %s PC port" % title
     lines = [heading, "=" * len(heading), ""]
     for name, folder, files, optional in LICENCES:
-        path = next((os.path.join(deps, folder, f) for f in files if os.path.exists(os.path.join(deps, folder, f))),
+        folder_path = _resolve_dep_path(deps, folder, source_dirs)
+        path = next((os.path.join(folder_path, f) for f in files if os.path.exists(os.path.join(folder_path, f))),
                     None)
         if not path:
             if optional:
                 continue
-            fail("no licence for %s in %s" % (name, os.path.join(deps, folder)))
+            fail("no licence for %s in %s" % (name, folder_path))
         with open(path, encoding="utf-8", errors="replace") as f:
             lines += ["-" * 72, name, "-" * 72, f.read().strip(), ""]
     for name, header, start in HEADER_LICENCES:
         lines += ["-" * 72, name, "-" * 72, header_licence(headers, header, start), ""]
     for name, source, start in DEP_HEADER_LICENCES:
-        lines += ["-" * 72, name, "-" * 72, header_licence(deps, source, start), ""]
+        resolved = _resolve_dep_path(deps, source, source_dirs)
+        lines += ["-" * 72, name, "-" * 72,
+                  header_licence(os.path.dirname(resolved), os.path.basename(resolved), start), ""]
     for name, relative in FILE_LICENCES:
         path = os.path.join(ENGINE, relative)
         if not os.path.exists(path):
@@ -301,17 +339,19 @@ def notices(title, deps, headers):
 
 
 def find_linux_cmake(build):
-    """Locate a CMake build directory carrying _deps and ps2host/third_party for notices."""
+    """Locate a CMake build directory carrying _deps (or CMakeCache.txt) and ps2host/third_party for notices."""
     candidates = (
         os.path.join(build, "linux", "cmake"),
         os.path.join(build, "port", "cmake"),
         os.path.join(build, "win-cross", "cmake"),
     )
+    def has_deps(path):
+        return os.path.isdir(os.path.join(path, "_deps")) or os.path.isfile(os.path.join(path, "CMakeCache.txt"))
     for path in candidates:
-        if os.path.isdir(os.path.join(path, "_deps")) and os.path.isdir(os.path.join(path, "ps2host", "third_party")):
+        if has_deps(path) and os.path.isdir(os.path.join(path, "ps2host", "third_party")):
             return path
     for path in candidates:
-        if os.path.isdir(os.path.join(path, "_deps")):
+        if has_deps(path):
             return path
     return os.path.join(build, "port", "cmake")
 
@@ -530,7 +570,8 @@ def main():
     if os.path.exists(cross_exe) and (not os.path.exists(native_exe) or os.path.getmtime(cross_exe) >= os.path.getmtime(native_exe)):
         exe = cross_exe
         exe_sse4 = os.path.join(build, "windows", target + "-sse4.exe")
-        if os.path.isdir(os.path.join(build, "win-cross", "cmake", "_deps")):
+        if (os.path.isdir(os.path.join(build, "win-cross", "cmake", "_deps"))
+                or os.path.isfile(os.path.join(build, "win-cross", "cmake", "CMakeCache.txt"))):
             cmake = os.path.join(build, "win-cross", "cmake")
         hint_cmd = "python engine/tools/win_cross.py --game %s build --sse4" % args.game
     else:
