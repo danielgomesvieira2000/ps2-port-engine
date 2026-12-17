@@ -179,9 +179,9 @@ def _build(sources, work_dir: str, parallel: int) -> str:
         handle.write('cd /d "%s"\n' % work_dir)
         # /O2 for the same reason as the derived code's check; /EHsc for Abort;
         # /bigobj because a lifted file has far more sections than the default allows.
-        handle.write('cl /nologo /std:c++17 /O2 /EHsc /bigobj /MP%d /W3 /LD /I"%s" %s /Fe"%s" '
+        handle.write('cl /nologo /std:c++17 /O2 /EHsc /bigobj /MP%d /W3 /LD /I"%s"%s %s /Fe"%s" '
                      '>lift_build.log 2>&1\n'
-                     % (parallel, os.path.join(cppcheck.RUNTIME, "include"),
+                     % (parallel, os.path.join(cppcheck.RUNTIME, "include"), cppcheck.include_flags(),
                         " ".join('"%s"' % p for p in all_sources), dll))
         handle.write("exit /b %errorlevel%\n")
     result = subprocess.run(["cmd", "/c", script], capture_output=True, text=True)

@@ -49,6 +49,7 @@ import argparse
 import ctypes
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -136,26 +137,138 @@ def view(state, returns: int):
             tuple(fpr[i] for i in range(20, 32)))
 
 
-def against_original(func, machine, library, returns: int) -> str:
-    """'verified (N cases)', or why not: liftverify's cases and its way of
-    running the original, compared at the calling convention."""
+def _against_original(func, machine, library, returns: int, cases_of) -> str:
     mark = machine.memory.page_mark()
+    cases = cases_of()
+    if not cases:
+        return "untestable: " + testplan.failure_reason()
+    tested, failure = _check(func, machine, library, returns, cases)
+    if failure is None and tested < liftverify.MIN_CASES:
+        more, failure = _check(func, machine, library, returns,
+                               liftverify._search(func, machine, liftverify.CASES))
+        tested += more
+    if failure is not None:
+        return failure
+    if tested < liftverify.MIN_CASES:
+        return "untestable: only %d cases ran" % tested
+    return "verified (%d cases)" % tested
+
+
+def against_original(func, machine, library, returns: int, pool=(0, 1, -1), seeds=()) -> str:
+    """'verified (N cases)', or why not: liftverify's cases and its way of
+    running the original, compared at the calling convention. A function the
+    standard plan cannot run is tried again on inputs chosen so that its loops
+    and allocations finish (see bounded_cases); the same comparison is made."""
+    outcome = _against_original(func, machine, library, returns,
+                                lambda: liftverify._cases(func, machine))
+    if not outcome.startswith("untestable"):
+        return outcome
+    seeded = _Seeded(machine, seeds)
+    saved = testplan.VERIFY_BUDGET, library.budget
+    testplan.VERIFY_BUDGET = library.budget = BOUNDED_BUDGET
     try:
-        cases = liftverify._cases(func, machine)
-        if cases is None:
-            return "untestable: " + testplan.failure_reason()
-        tested, failure = _check(func, machine, library, returns, cases)
-        if failure is None and tested < liftverify.MIN_CASES:
-            more, failure = _check(func, machine, library, returns,
-                                   liftverify._search(func, machine, liftverify.CASES))
-            tested += more
-        if failure is not None:
-            return failure
-        if tested < liftverify.MIN_CASES:
-            return "untestable: only %d cases ran" % tested
-        return "verified (%d cases)" % tested
+        retry = _against_original(func, machine, library, returns,
+                                  lambda: bounded_cases(func, machine, pool, liftverify.CASES))
     finally:
-        pass
+        testplan.VERIFY_BUDGET, library.budget = saved
+        seeded.restore()
+    return outcome if retry.startswith("untestable") else retry + " [bounded inputs]"
+
+
+# Inputs for a function the standard plan cannot run: its arguments drawn from
+# small counts, the constants in its code and pointers into scratch, each
+# argument on its own, so that a length or a loop bound is small; the memory the
+# game gives (decomp/interpreter.json: a heap's bounds, say, so that an
+# allocation succeeds); and a longer budget, for a lookup that really is long.
+# A case counts only if the original finishes on it (as liftverify's search
+# does) and the decompiled form is compared on exactly that case, so the check
+# is no weaker: there are only more inputs to run the original on. Fewer than
+# liftverify.MIN_CASES finished cases is still untestable.
+BOUNDED_ATTEMPTS = 150
+BOUNDED_COUNTS = (0, 1, 2, 3, 4, 5, 8, 12, 16, 24, 32, 48, 64, 0x80, 0x100)
+BOUNDED_BUDGET = 3_000_000       # instructions one case may take, callees included
+BOUNDED_SEARCH = 20_000          # the first attempts' budget; those that fail grow it
+
+
+class _Seeded:
+    """Words written into memory for a retry, and the bytes they replaced."""
+
+    def __init__(self, machine, seeds) -> None:
+        self.memory, self.saved = machine.memory, []
+        for address, words in seeds:
+            old = self.memory.read(address, 4 * len(words))
+            self.saved.append((address, old))
+            self.memory.write(address, b"".join((w & 0xFFFFFFFF).to_bytes(4, "little")
+                                                for w in words))
+
+    def restore(self) -> None:
+        for address, old in reversed(self.saved):
+            self.memory.write(address, old)
+
+
+def interpreter_seeds(game) -> list:
+    """[(address, [words])] from decomp/interpreter.json of the game and of the
+    game an overlay belongs to: {"memory": [{"address": "0x..", "words": [..],
+    "why": ".."}]}."""
+    seeds = []
+    for g in (game.base, game):
+        if g is None:
+            continue
+        path = g.path(os.path.join("decomp", "interpreter.json"))
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                for item in json.load(handle).get("memory", ()):
+                    seeds.append((int(item["address"], 0), [int(w, 0) for w in item["words"]]))
+    return seeds
+
+
+def bounded_cases(func, machine, pool, want: int) -> list:
+    """Up to `want` (arguments, profile, seed) the original completes on, from
+    arguments drawn per position as a scratch pointer, a small count or a
+    constant of the function (a pointer the likeliest, as in the standard plan)."""
+    rng = random.Random(func["addr"] ^ 0xB0DED)
+    memory = machine.memory
+    scratch, size = liftverify.layout.CURRENT.scratch, liftverify.layout.CURRENT.scratch_size
+    found = []
+    for attempt in range(BOUNDED_ATTEMPTS):
+        integers = []
+        for _ in range(8):
+            pick = rng.randrange(5)
+            if pick < 2:
+                integers.append(scratch + rng.randrange(0, size // 2, 16))
+            elif pick < 4:
+                integers.append(rng.choice(BOUNDED_COUNTS))
+            else:
+                integers.append(rng.choice(pool) & 0xFFFFFFFF)
+        args = tuple(integers) + tuple(liftverify.testmem.float_bits(rng) for _ in range(8))
+        seed = func["addr"] + 2000 + attempt
+        # The first attempts are cheap; a long one is given to the argument
+        # sets of the second half only, so a function nothing finishes on costs
+        # little (as liftverify's search).
+        budget = BOUNDED_SEARCH if attempt < BOUNDED_ATTEMPTS // 2 else BOUNDED_BUDGET
+        if attempt >= BOUNDED_ATTEMPTS // 2 + 12:
+            break
+        mark = memory.page_mark()
+        ran = False
+        for profile in liftverify.testmem.PROFILES:
+            memory.end_journal()
+            memory.write(liftverify.layout.CURRENT.scratch, liftverify.testmem.build(profile, seed))
+            memory.begin_journal()
+            try:
+                machine.call(func["addr"], args, max_instructions=budget)
+                ran = True
+            except Exception:
+                ran = False
+            memory.rollback()
+            memory.end_journal()
+            if ran:
+                found.append((args, profile, seed))
+                break
+        if not ran:
+            memory.unmap_to(mark)
+        if len(found) >= want:
+            break
+    return found
 
 
 def _check(func, machine, library, returns, cases):
@@ -784,10 +897,16 @@ def main(argv=None) -> int:
                         help="write the port's list of verified decompiled functions")
     parser.add_argument("--cases", type=int, default=CASES,
                         help="native cases per function (default %(default)s)")
+    parser.add_argument("--sources", default=None,
+                        help="check the .cpp files of this directory instead of the game's "
+                             "decomp/ (drafts, say); nothing is written for the port")
     args = parser.parse_args(argv)
 
     game = game_config.from_args(args)
-    directory = game.path("decomp")
+    directory = os.path.abspath(args.sources) if args.sources else game.path("decomp")
+    # Shared headers: the game's decomp/include, and an overlay's base game's.
+    cppcheck.EXTRA_INCLUDES[:] = [g.path(os.path.join("decomp", "include"))
+                                  for g in (game, game.base) if g is not None]
     sources = read_sources(directory)
     if args.file:
         wanted = {os.path.basename(name) for name in args.file}
@@ -849,9 +968,12 @@ def main(argv=None) -> int:
     library = liftcheck.LiftedFunctions(dll, machine, testplan.VERIFY_BUDGET)
     returns = {a: RETURNS[r] for a, (_l, r) in declared.items()}
 
+    seeds = interpreter_seeds(game)
     original = {}
     for func in functions:
-        original[func["addr"]] = against_original(func, machine, library, returns[func["addr"]])
+        original[func["addr"]] = against_original(
+            func, machine, library, returns[func["addr"]],
+            constant_pool(image, section.addr, func), seeds)
 
     parameters, unknown = exact_parameters(database, image, section.addr)
     targets = set()
@@ -888,7 +1010,7 @@ def main(argv=None) -> int:
     size = sum(size_of(by_address[a]) for a in verified)
     print("decompiled and verified: %d of %d functions, %s bytes  (%.0fs)"
           % (len(verified), len(declared), format(size, ","), time.time() - started))
-    if args.only or args.file:
+    if args.only or args.file or args.sources:
         return 0 if len(verified) == len(declared) else 1
     import shutil
     shutil.rmtree(work, ignore_errors=True)

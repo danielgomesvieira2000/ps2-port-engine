@@ -63,6 +63,14 @@ CALL_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint32,
 
 _BUILDS = 0
 
+# Further include directories for the builds that compile a game's own sources
+# (tools/decomp.py: the game's decomp/include, its base game's for an overlay).
+EXTRA_INCLUDES: list = []
+
+
+def include_flags() -> str:
+    return "".join(' /I"%s"' % os.path.abspath(d) for d in EXTRA_INCLUDES)
+
 from . import layout
 
 
