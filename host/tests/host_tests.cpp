@@ -1755,6 +1755,177 @@ void MemoryCardKeepsSaves() {
     fs::remove_all(card, error);
 }
 
+// libmc's RPC server (mcserv.cpp, 0x80000400): empty slots report -12 (matching
+// real MCMAN.IRX so older SDK 1.6 wrappers like Armored Core 2 that check <= -11
+// treat an absent slot as no card rather than an access error), and a present
+// card creates directories, writes/reads files, seeks, lists, and deletes.
+void McservReturnsNoCardAndSavesFiles() {
+    namespace mc2 = ps2host::mc2;
+    namespace fs = std::filesystem;
+    const fs::path card = fs::temp_directory_path() / "ps2host_tests_mcserv";
+    std::error_code error;
+    fs::remove_all(card, error);
+    mc2::SetCardDirectory(card.u8string());
+    ps2host::InstallMcserv();
+    auto server = ps2host::HostRpcServer(0x80000400u);
+    Check(bool(server), "mcserv: RPC server 0x80000400 is installed");
+
+    auto put32 = [](std::vector<u8>& buf, std::size_t off, u32 val) {
+        std::memcpy(&buf[off], &val, 4);
+    };
+    auto put_path = [](std::vector<u8>& buf, std::size_t off, const char* path) {
+        const std::size_t n = std::strlen(path);
+        std::memcpy(&buf[off], path, std::min<std::size_t>(n, buf.size() - off - 1));
+    };
+    auto res32 = [](const std::vector<u8>& ans, std::size_t off = 0) -> s32 {
+        s32 v = 0;
+        if (off + 4 <= ans.size()) std::memcpy(&v, &ans[off], 4);
+        return v;
+    };
+
+    // 0xFE init: returns 0, mcserv >= 0x20A, mcman >= 0x20E.
+    {
+        std::vector<u8> req(0x30, 0);
+        const auto ans = server(0xFEu, req);
+        Check(ans.size() >= 12 && res32(ans, 0) == 0 && res32(ans, 4) >= 0x20A && res32(ans, 8) >= 0x20E,
+              "mcserv: init reports compatible mcserv/mcman versions");
+    }
+
+    constexpr u32 kInfo = 0x00101000, kBuf = 0x00101200, kEnds = 0x00101800, kDir = 0x00101A00;
+    ps2host::Memory& m = ps2host::GuestMemory();
+
+    // 0x01 getinfo on present slot 1 (port 0, slot 0): new card (-1) then same card (0).
+    {
+        std::vector<u8> req(0x30, 0);
+        put32(req, 4, 0);
+        put32(req, 8, 0);
+        put32(req, 0x0C, 1);
+        put32(req, 0x10, 1);
+        put32(req, 0x14, 1);
+        put32(req, 0x1C, kInfo);
+        const s32 first = res32(server(0x01u, req));
+        Check(first == -1 && m.Read(kInfo + 0, 4) == 2 && m.Read(kInfo + 4, 4) > 0 && m.Read(kInfo + 0x90, 4) == 1,
+              "mcserv: getinfo on slot 1 reports new formatted PS2 card");
+        const s32 second = res32(server(0x01u, req));
+        Check(second == 0, "mcserv: subsequent getinfo on slot 1 reports same card");
+    }
+
+    // 0x01 getinfo on absent slot 2 (port 1, slot 0): returns -12 (<= -11).
+    {
+        std::vector<u8> req(0x30, 0);
+        put32(req, 4, 1);
+        put32(req, 8, 0);
+        put32(req, 0x0C, 1);
+        put32(req, 0x10, 1);
+        put32(req, 0x14, 1);
+        put32(req, 0x1C, kInfo);
+        const s32 empty = res32(server(0x01u, req));
+        Check(empty == -12 && m.Read(kInfo + 0, 4) == 0 && m.Read(kInfo + 4, 4) == 0 && m.Read(kInfo + 0x90, 4) == 0,
+              "mcserv: getinfo on empty slot 2 returns -12 (MCMAN no-card code)");
+    }
+
+    // 0x02 mkdir + duplicate mkdir + absent-slot open.
+    {
+        std::vector<u8> req(0x414, 0);
+        put32(req, 0, 0);
+        put32(req, 4, 0);
+        put32(req, 8, 0x40);
+        put_path(req, 0x14, "/BASLUS-20014S00");
+        Check(res32(server(0x02u, req)) == 0, "mcserv: mkdir creates save directory");
+        Check(res32(server(0x02u, req)) == -4, "mcserv: mkdir on existing directory returns -4");
+
+        put32(req, 0, 1);
+        Check(res32(server(0x02u, req)) == -12, "mcserv: open on absent slot 2 returns -12");
+    }
+
+    // 0x02 open (create/write), 0x04 seek (including past EOF), 0x06 write (head + EE body), 0x03 close.
+    {
+        std::vector<u8> open_req(0x414, 0);
+        put32(open_req, 0, 0);
+        put32(open_req, 4, 0);
+        put32(open_req, 8, 0x603);
+        put_path(open_req, 0x14, "/BASLUS-20014S00/BASLUS-20014S00");
+        const s32 fd = res32(server(0x02u, open_req));
+        Check(fd >= 0, "mcserv: open creates save file");
+
+        // Write 4 inline head bytes + 128 EE bytes at offset 16 (seek past EOF on empty file).
+        std::vector<u8> seek_req(0x30, 0);
+        put32(seek_req, 0, u32(fd));
+        put32(seek_req, 0x10, 16u);
+        put32(seek_req, 0x14, 0u);
+        Check(res32(server(0x04u, seek_req)) == 16, "mcserv: seek past EOF positions file pointer");
+
+        for (u32 i = 0; i < 128; ++i) m.Write(kBuf + i, u8(0x20 + i), 1);
+        std::vector<u8> wr_req(0x30, 0);
+        put32(wr_req, 0, u32(fd));
+        put32(wr_req, 0x0C, 128u);
+        put32(wr_req, 0x14, 4u);
+        put32(wr_req, 0x18, kBuf);
+        wr_req[0x20] = 0xAA; wr_req[0x21] = 0xBB; wr_req[0x22] = 0xCC; wr_req[0x23] = 0xDD;
+        Check(res32(server(0x06u, wr_req)) == 132, "mcserv: write writes head + EE payload");
+
+        std::vector<u8> close_req(0x30, 0);
+        put32(close_req, 0, u32(fd));
+        Check(res32(server(0x03u, close_req)) == 0, "mcserv: close succeeds");
+    }
+
+    // 0x0D getdir wildcard listing and 0x05 read round-trip.
+    {
+        std::vector<u8> dir_req(0x414, 0);
+        put32(dir_req, 0, 0);
+        put32(dir_req, 4, 0);
+        put32(dir_req, 8, 0);
+        put32(dir_req, 0x0C, 8);
+        put32(dir_req, 0x10, kDir);
+        put_path(dir_req, 0x14, "/BASLUS-20014S*");
+        const s32 count = res32(server(0x0Du, dir_req));
+        char found[32] = {};
+        for (u32 i = 0; i < 31; ++i) found[i] = char(m.Read(kDir + 0x20 + i, 1));
+        Check(count == 1 && (m.Read(kDir + 0x14, 2) & 0x20u) != 0 && std::strcmp(found, "BASLUS-20014S00") == 0,
+              "mcserv: getdir wildcard finds save directory");
+
+        std::vector<u8> open_req(0x414, 0);
+        put32(open_req, 0, 0);
+        put32(open_req, 4, 0);
+        put32(open_req, 8, 1);
+        put_path(open_req, 0x14, "/BASLUS-20014S00/BASLUS-20014S00");
+        const s32 fd = res32(server(0x02u, open_req));
+        Check(fd >= 0, "mcserv: open existing save file for read succeeds");
+
+        for (u32 i = 0; i < 16; ++i) m.Write(kEnds + i, 0xFF, 1);
+        for (u32 i = 0; i < 148; ++i) m.Write(kBuf + i, 0x55, 1);
+        std::vector<u8> rd_req(0x30, 0);
+        put32(rd_req, 0, u32(fd));
+        put32(rd_req, 0x0C, 148u);
+        put32(rd_req, 0x18, kBuf);
+        put32(rd_req, 0x1C, kEnds);
+        const s32 got = res32(server(0x05u, rd_req));
+        bool ok = got == 148 && m.Read(kEnds + 0, 4) == 0 && m.Read(kEnds + 4, 4) == 0;
+        for (u32 i = 0; i < 16 && ok; ++i) ok = m.Read(kBuf + i, 1) == 0;
+        ok = ok && m.Read(kBuf + 16, 1) == 0xAA && m.Read(kBuf + 17, 1) == 0xBB &&
+             m.Read(kBuf + 18, 1) == 0xCC && m.Read(kBuf + 19, 1) == 0xDD;
+        for (u32 i = 0; i < 128 && ok; ++i) ok = m.Read(kBuf + 20 + i, 1) == u8(0x20 + i);
+        Check(ok, "mcserv: read returns zero-padded prefix, head, and EE payload");
+
+        std::vector<u8> close_req(0x30, 0);
+        put32(close_req, 0, u32(fd));
+        Check(res32(server(0x03u, close_req)) == 0, "mcserv: close after read succeeds");
+    }
+
+    // 0x0F delete file.
+    {
+        std::vector<u8> del_req(0x414, 0);
+        put32(del_req, 0, 0);
+        put32(del_req, 4, 0);
+        put_path(del_req, 0x14, "/BASLUS-20014S00/BASLUS-20014S00");
+        Check(res32(server(0x0Fu, del_req)) == 0 && !fs::exists(card / "BASLUS-20014S00" / "BASLUS-20014S00"),
+              "mcserv: delete removes save file");
+    }
+
+    mc2::SetCardDirectory("");
+    fs::remove_all(card, error);
+}
+
 // Random microprograms (vu_corpus.cpp, from engine/tools/vurecomp.py
 // --corpus), compiled ahead of time, run as the interpreter runs them: from
 // random registers and memory, every register, flag, pipeline, cycle and
@@ -4257,6 +4428,7 @@ int main() {
 #endif
     VifRunsMicroprogramsOnAVu();
     MemoryCardKeepsSaves();
+    McservReturnsNoCardAndSavesFiles();
     VuLanesAreTheModel();
     VuCompiledIsTheInterpreter();
     VuFastIsTheExactButFlags();

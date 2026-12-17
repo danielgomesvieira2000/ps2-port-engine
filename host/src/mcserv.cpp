@@ -14,7 +14,7 @@
  *   0x01  getinfo: +4 port, +8 slot, +0xC/+0x10/+0x14 whether format, free
  *         and type are wanted, +0x1C the EE buffer they go to (+0 type,
  *         +4 free KB, +0x90 format); result 0 (the same card), -1 (a new,
- *         formatted card), -10 (no card)
+ *         formatted card), -12 (no card, matching MCMAN.IRX)
  *   0x02  open: +0 port, +4 slot, +8 mode (1 read, 2 write, 3 both, 0x200
  *         create, 0x400 truncate; 0x40 makes a directory), +0x14 path;
  *         result a descriptor
@@ -61,7 +61,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr s32 kNoCard = -10, kNewFormatted = -1, kNoEntry = -4, kRefused = -5, kTooMany = -7;
+// Real MCMAN.IRX returns -12 when no card is detected; SDK 2.x games test
+// <= -10, while older SDK 1.6 wrappers (e.g. Armored Core 2) test <= -11 and
+// treat -10 as a communication/access error.
+constexpr s32 kNoCard = -12, kNewFormatted = -1, kNoEntry = -4, kRefused = -5, kTooMany = -7;
 constexpr u32 kCardKb = 8000;
 
 struct Open {
