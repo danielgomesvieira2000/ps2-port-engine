@@ -1,0 +1,114 @@
+# Decompiled functions: source a person wrote, checked at the calling convention
+
+Lifted code (METHODOLOGY.md, `lifted`) is complete and verified, but it is the
+machine code restated: `c.r[2] = c.r[4] + 5`. Derived code is readable but
+covers only what symbolic derivation can finish, with placeholder names. A
+port that is to be maintained as source - its features written against the
+game's own logic, not its registers - needs the game's functions as a
+programmer would have written them: named, typed, structured. This is that
+tier, and the path from a recompiled port to a decompiled one, one function at
+a time, with the game running throughout.
+
+## The shape of a decompiled function
+
+A game keeps its sources in `games/<name>/decomp/*.cpp` (one file per original
+source file, as far as that is known), written against `ps2rt/decomp.h`:
+
+* **Data stays in guest memory** at its PS2 addresses, where the rest of the
+  game - lifted, overridden, decompiled - expects it. A struct is a *view*: an
+  address with an accessor per field (`Field<T>`, an lvalue in guest memory).
+* **Calls go through the dispatch** by guest address (`Invoke`, `Invoke64`,
+  `InvokeFloat`, `InvokeVariadic` for printf's family), so an override, a
+  lifted function and a decompiled one all answer a call alike. (`Invoke`, not
+  `Call`: `lifted::Call` is found first for a Context by argument-dependent
+  lookup.)
+* **Floats are the EE's** (`Float`: its bit pattern, the EE FPU's arithmetic -
+  no infinities, rounding toward zero).
+* **A local whose address is passed on** lives in a `Frame` - the stack frame
+  the original allocated - so callees run on the stack pointer they had.
+* **A loop that waits** on something another thread changes calls `LoopTick`,
+  where the lifted form's loop head ticked.
+
+Each function ends in its entry and a registration:
+
+```cpp
+void D_00138F50(lifted::Context& c) {
+    Entry e(c);
+    sound_bank::Step(c);
+}
+DECOMP(0x00138F50, D_00138F50, "SoundBank_Step", void)
+```
+
+The last argument says what it returns - `void`, `int` ($v0's low word),
+`int64`, `float` ($f0) or `pair` ($v0 and $v1) - which is what is compared.
+
+## What "decompiled" means: two checks
+
+`engine/tools/decomp.py --game games/<name>` checks every function, and only
+one that passes both counts:
+
+1. **Against the original machine code**, in the interpreter, on the cases
+   the lifted form is verified on (liftverify's plan), the callees being the
+   original code.
+2. **Against the plain lifted form**, natively, on 50,000 cases (5 s at most
+   per function), the callees being stubs whose results depend on their
+   target, their place in the sequence and the arguments they read.
+
+Both compare at the calling convention, not the register file: the declared
+result, $sp, $gp, $ra, the callee-saved registers whole and $f20-$f31, every
+byte written outside the function's own frame, and the calls made in order
+with their arguments. What no caller can read - $v1 after a void function, a
+dead temporary left in $a2 at a call taking one argument - is not compared,
+since a person's source does not reproduce it.
+
+What the native check does to be worth its 50,000 cases, each learnt from a
+function that passed when it should not have:
+
+* **Arguments by what the callee reads.** A callee's stub reads the arguments
+  `calls.live_parameters` says it reads; a call that passes fewer (not being
+  variadic) is a difference. A callee the analysis says reads all eight
+  integer arguments - what it says of one that calls through a pointer or
+  makes a syscall - is compared on the arguments the call passes, and the
+  interpreter's check, with the real callee, tests the claim.
+* **Results as functions give them**: a word, sign-extended - an `int` tested
+  whole (`bgtz $v0`) reads as its low word.
+* **The function's jump tables as the image has them.** Hashed memory sent
+  the lifted form's `jr` anywhere.
+* **Its constants.** Two of six cases read memory, and take callees' results,
+  from the values the function compares with (slti, sltiu, andi, li - each one
+  off either side): random words never equal a state of 1 or a slot of 14.
+  File #2's sound bank loader with a slot compared one past its end first
+  differed at case 19,553 - hence the 50,000.
+* **A case the lifted form does not finish** (its loop budget, a fault) is set
+  aside; one where it finishes and the decompiled form does not is a
+  difference. Fewer than 200 compared cases is "untestable natively".
+
+**Loop ticks.** A `--virtual-time` run's clock advances as loops spend their
+budget (`Tick` at the lifted form's loop heads), so a function that ticks
+less shifts every event after it: File #2's sound loader and stream update,
+right in every other way, changed a scripted run's sound until they ticked
+(`LoopTick`) where the lifted form does. The native check counts the cases
+whose ticks differ and reports them with the verdict - not a difference a
+caller sees, and nothing in real time, but a recorded run will not repeat
+exactly until they match or it is recorded again.
+
+`--emit` writes `build/port/generated/decomp_verified.cpp`, the list a port
+installs: only those functions replace their lifted forms. A port installs
+them before its own overrides, so its hooks keep their addresses.
+
+## Its limits, said plainly
+
+* It is behavioural evidence on the inputs tried, as every check here is
+  (METHODOLOGY.md) - stronger than the structured forms get, weaker than a
+  byte match.
+* The original compiler may be obtainable after all: the stamp
+  `MW MIPS C Compiler (2.4.1.01)` is in Burnout 3 too, which another project
+  byte-matches with MWCC 3.0.1 - the stamp names the C front end inside the
+  3.0.x packages - and decomp.me hosts the `mwcps2` 2.3-3.0.1 builds. A
+  byte-matching check over this one would then be possible
+  (`engine/tools/matchdiff.py`), for source written as plain C with real
+  structs.
+* Views over guest memory, not C structs over a host pointer: the checks run
+  against interpreter memory and hashed memory, which no host pointer can
+  reach. Moving to real structs (as a byte-matching decompilation would have)
+  is a later step that needs the checks to give the code a host buffer.

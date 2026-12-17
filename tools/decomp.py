@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""Verify hand-decompiled functions against the original and the lifted form.
+
+    python engine/tools/decomp.py --game games/<name>             # verify, report
+    python engine/tools/decomp.py --game games/<name> --only 0x00138F50
+    python engine/tools/decomp.py --game games/<name> --emit      # + the port's list
+
+A decompiled function is source a person wrote from the machine code - named,
+typed, its control flow as a programmer wrote it - over guest memory
+(ps2rt/decomp.h). It lives in the game's `decomp/` directory, one file per
+original source file as far as that is known, each function ending in its entry
+and a DECOMP line:
+
+    void D_00138F50(lifted::Context& c) {
+        decomp::Entry e(c);
+        SoundBankStep(c);
+    }
+    DECOMP(0x00138F50, D_00138F50, "SoundBankStep", void)
+
+It is checked twice, at the calling convention - what a caller can see:
+
+1. Against the original machine code, in the interpreter, on the test cases the
+   lifted form was verified on (liftverify's plan): its callees are the
+   original code.
+2. Against the plain lifted form, natively, on equivalence.CASES random
+   inputs (as structured forms are, ps2decomp/equivalence.py): its callees are
+   stubs whose results depend on the call's target, its place in the sequence
+   and the arguments the callee reads.
+
+What is compared is the result the DECOMP line declares (nothing for void, $v0's
+low word for int, $v0 for int64, $f0 for float, $v0 and $v1 for pair), $sp, $gp,
+$ra, the callee-saved registers whole and $f20-$f31, every byte written outside
+the function's own frame, and the calls made in order with the arguments each
+callee reads (calls.live_parameters). A register the original leaves behind by
+accident - $v1 after a void function, a dead temporary in $a2 at a call that
+takes one argument - is not compared: no caller can read it, and a person's
+source does not reproduce it. A case the lifted form does not finish (its loop
+budget, a fault) is not counted; a case where the lifted form finishes and the
+decompiled one does not is a difference.
+
+Only a function that passes both is `decompiled`; --emit writes the list the
+port installs (build/port/generated/decomp_verified.cpp), so a function that
+fails, or was never checked, stays lifted in the game.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.dirname(HERE)]
+
+import lift as lift_tool  # noqa: E402  (engine/tools/lift.py)
+from ps2decomp import calls, cppcheck, equivalence, liftcheck, liftverify, testplan  # noqa: E402
+from ps2decomp import game as game_config  # noqa: E402
+from ps2decomp import lift  # noqa: E402
+from ps2decomp.emu import Machine  # noqa: E402
+
+ENTRY = re.compile(r"^void D_([0-9A-F]{8})\(lifted::Context& c\) \{$", re.M)
+LINE = re.compile(r'^DECOMP\(0x([0-9A-Fa-f]{8}),\s*D_([0-9A-F]{8}),\s*"([^"]*)",\s*'
+                  r'(void|int|int64|float|pair)\)', re.M)
+RETURNS = {"void": 0, "int": 1, "int64": 2, "float": 3, "pair": 4}
+# Fewer native cases than this, after those the lifted form did not finish are
+# set aside, and the native check has not said enough.
+MIN_NATIVE = 200
+# Native cases per function, and the time they may take. Far more than the
+# structured forms get (equivalence.CASES): a person's source differs from the
+# machine code in ways a rewrite does not, and the edge a branch tests is often
+# reached only when several of the function's constants line up - Resident
+# Evil Outbreak File #2's sound bank loader, a slot compared with 16 one past
+# its end, differed first at case 19,553.
+CASES = 50000
+SECONDS = 5.0
+
+
+def read_sources(directory: str) -> list:
+    """[(path, text, [(address, name, returns)])] for every decomp/*.cpp."""
+    found = []
+    if not os.path.isdir(directory):
+        return found
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".cpp"):
+            continue
+        path = os.path.join(directory, name)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        entries = set(int(a, 16) for a in ENTRY.findall(text))
+        declared = []
+        for address, entry, label, returns in LINE.findall(text):
+            if int(address, 16) != int(entry, 16):
+                raise SystemExit("%s: DECOMP(0x%s, D_%s): the address and the entry differ"
+                                 % (path, address, entry))
+            if int(entry, 16) not in entries:
+                raise SystemExit("%s: DECOMP names D_%s, which is not defined as "
+                                 "`void D_%s(lifted::Context& c) {`" % (path, entry, entry))
+            declared.append((int(address, 16), label, returns))
+        missing = entries - {a for a, _l, _r in declared}
+        if missing:
+            raise SystemExit("%s: no DECOMP line for %s" % (
+                path, ", ".join("D_%08X" % a for a in sorted(missing))))
+        found.append((path, text, declared))
+    return found
+
+
+def verification_text(text: str) -> str:
+    """The file as the checks compile it: entries named as lifted functions are,
+    and the registrations (the port's) left out."""
+    return "#define PS2RT_DECOMP_VERIFY\n" + ENTRY.sub(
+        lambda m: "void F_%s(lifted::Context& c) {" % m.group(1), text)
+
+
+# ---- 1. against the original, in the interpreter ----------------------------
+
+def view(state, returns: int):
+    """What a caller can see of a register state (liftcheck's tuple), for a
+    function returning `returns`."""
+    regs, upper, fpr = state[0], state[1], state[6]
+    result = ()
+    if returns == 1:
+        result = (regs[2] & 0xFFFFFFFF,)
+    elif returns == 2:
+        result = (regs[2],)
+    elif returns == 3:
+        result = (fpr[0],)
+    elif returns == 4:
+        result = (regs[2], regs[3])
+    kept = (28, 29, 31) + liftverify.CALLEE_SAVED_REGS
+    return (result, tuple(regs[i] for i in kept),
+            tuple(upper[i] for i in liftverify.CALLEE_SAVED_REGS),
+            tuple(fpr[i] for i in range(20, 32)))
+
+
+def against_original(func, machine, library, returns: int) -> str:
+    """'verified (N cases)', or why not: liftverify's cases and its way of
+    running the original, compared at the calling convention."""
+    mark = machine.memory.page_mark()
+    try:
+        cases = liftverify._cases(func, machine)
+        if cases is None:
+            return "untestable: " + testplan.failure_reason()
+        tested, failure = _check(func, machine, library, returns, cases)
+        if failure is None and tested < liftverify.MIN_CASES:
+            more, failure = _check(func, machine, library, returns,
+                                   liftverify._search(func, machine, liftverify.CASES))
+            tested += more
+        if failure is not None:
+            return failure
+        if tested < liftverify.MIN_CASES:
+            return "untestable: only %d cases ran" % tested
+        return "verified (%d cases)" % tested
+    finally:
+        pass
+
+
+def _check(func, machine, library, returns, cases):
+    memory = machine.memory
+    tested = 0
+    for args, profile, seed in cases:
+        others = tuple(p for p in liftverify.testmem.PROFILES if p != profile)
+        if not liftverify._run_original(func, machine, args, (profile,) + others, seed):
+            continue
+        expected = liftcheck.machine_state(machine)
+        effects = testplan._effects_digest(memory)
+        memory.rollback()
+        context = liftcheck.entry_context(args)
+        why = library.run(func["addr"], context)
+        if why is not None:
+            memory.rollback()
+            memory.end_journal()
+            return tested, "decompiled run failed: " + why
+        actual = liftcheck.context_state(context)
+        replayed = testplan._effects_digest(memory)
+        memory.rollback()
+        memory.end_journal()
+        a, b = view(actual, returns), view(expected, returns)
+        if a != b:
+            part = next(i for i in range(4) if a[i] != b[i])
+            return tested, "disagrees with the original: %s (case %d: %s, original %s)" % (
+                ("result", "kept registers", "upper halves", "$f20-$f31")[part], tested,
+                _show(a[part]), _show(b[part]))
+        if replayed != effects:
+            return tested, "disagrees with the original: memory (case %d)" % tested
+        tested += 1
+    return tested, None
+
+
+def _show(values) -> str:
+    return "(" + ", ".join("0x%X" % v for v in values) + ")"
+
+
+# ---- 2. against the lifted form, natively ----------------------------------
+
+HARNESS = r'''
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+#include "ps2rt/lifted.h"
+
+namespace {
+std::unordered_map<u32, u8> g_written;
+std::vector<u64> g_calls;
+u64 g_seed = 0;
+bool g_small = false;
+// Cases of the last two kinds read memory, and take callees' results, from the
+// function's own constants - what it compares with, each one off either side:
+// random words almost never equal a state of 1 or a slot of 14, so the edges
+// its branches test would otherwise go untried.
+const s64* g_pool = nullptr;
+int g_pool_n = 0;
+struct Runaway {};
+struct Unbounded {};
+constexpr u64 kMaxSteps = 4000000;
+u64 g_steps = 0;
+constexpr std::size_t kMaxWritten = 1 << 16, kMaxCalls = 4096 * 17;
+
+// The functions' jump tables, as the image has them: constant data their
+// control flow depends on, where hashed memory would send the lifted form's
+// jump anywhere.
+struct Constant { u32 address; u32 value; };
+static const Constant kConstants[] = {
+%(constants)s
+};
+const std::unordered_map<u32, u8>& ConstantBytes() {
+    static std::unordered_map<u32, u8> map = [] {
+        std::unordered_map<u32, u8> m;
+        for (const Constant& k : kConstants)
+            for (u32 i = 0; i < 4; ++i) m[k.address + i] = u8(k.value >> (8 * i));
+        return m;
+    }();
+    return map;
+}
+
+u8 Byte(u32 a) {
+    auto f = g_written.find(a);
+    if (f != g_written.end()) return f->second;
+    auto k = ConstantBytes().find(a);
+    if (k != ConstantBytes().end()) return k->second;
+    u64 x = (u64(a & (g_small ? ~3u : ~0u)) * 0x9E3779B97F4A7C15ull) ^ g_seed;
+    x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 32;
+    if (g_small) return (a & 3) == 0 ? u8(x %% 9) : 0;
+    return u8(x);
+}
+u64 Mix(u64 x);
+u64 Pooled(u64 key) { return u64(g_pool[Mix(key ^ g_seed) %% u64(g_pool_n)]); }
+u64 Load(u32 a, u32 n) {
+    if (++g_steps > kMaxSteps) throw Unbounded{};
+    if (g_pool) {
+        bool written = false;
+        for (u32 i = 0; i < n; ++i) written = written || g_written.count(a + i);
+        if (!written && !ConstantBytes().count(a)) {
+            const u64 v = Pooled(a);
+            return n == 8 ? v : v & ((1ull << (8 * n)) - 1);
+        }
+    }
+    u64 v = 0;
+    for (u32 i = 0; i < n; ++i) v |= u64(Byte(a + i)) << (8 * i);
+    return v;
+}
+void Store(u32 a, u64 v, u32 n) {
+    if (++g_steps > kMaxSteps) throw Unbounded{};
+    for (u32 i = 0; i < n; ++i) g_written[a + i] = u8(v >> (8 * i));
+    if (g_written.size() > kMaxWritten) throw Runaway{};
+}
+u64 Mix(u64 x) { x ^= x >> 31; x *= 0x94D049BB133111EBull; x ^= x >> 29; return x; }
+
+// The argument-vector indices each callee reads (bits 0-7 $a0-$t3, 8-15
+// $f12-$f19; calls.live_parameters); a target not listed reads them all.
+struct Arity { u32 address; u32 mask; };
+static const Arity kArity[] = {
+%(arity)s
+};
+constexpr u32 kUnknownArity = 0xFFFFFFFFu;
+u32 MaskOf(u32 target) {
+    static std::unordered_map<u32, u32> map = [] {
+        std::unordered_map<u32, u32> m;
+        for (const Arity& a : kArity) m[a.address] = a.mask;
+        return m;
+    }();
+    auto f = map.find(target);
+    return f == map.end() ? kUnknownArity : f->second;
+}
+}
+
+namespace generated {
+u8* ram_base = nullptr;
+bool ram_watched = false;
+u8* scratchpad_base = nullptr;
+u64 PortRead(u32 a, u32 n, bool is_signed) {
+    const u64 v = Load(a, n);
+    if (!is_signed || n == 8) return v;
+    const u32 shift = 64 - 8 * n;
+    return u64(s64(v << shift) >> shift);
+}
+void PortWrite(u32 a, u64 v, u32 n) { Store(a, v, n); }
+u64 StackEnter(u32) { return 0; }
+void StackLeave(u32) {}
+u64 CallPointer(u32, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) { return 0; }
+}
+
+// What the decompiled form's calls passed (decomp::detail::NoteCall, before
+// each call), recorded in its run, which comes first; the lifted form's run
+// compares each call over the same arguments.
+namespace {
+bool g_decompiled_run = false;
+u32 g_note = 0;
+bool g_noted = false, g_variadic = false, g_short = false;
+u32 g_short_target = 0, g_short_passed = 0, g_short_live = 0;
+std::size_t g_call_index = 0;
+std::vector<std::pair<u32, u32>> g_compared;    // (target, mask) per call
+
+u32 CompareMask(u32 target) {
+    const std::size_t k = g_call_index++;
+    if (g_decompiled_run) {
+        const u32 live = MaskOf(target);
+        const u32 passed = g_noted ? g_note : 0xFFFFu;
+        // A callee that reads an argument the call did not pass reads whatever
+        // was left there: a difference. Unless it is variadic, or what it reads
+        // is not known (exact_parameters: it, or a callee of its, calls through
+        // a pointer or makes a syscall with arguments the analysis cannot
+        // follow): then the call's own are compared, and the interpreter's
+        // check, with the real callees, is what tests the claim.
+        const bool unknown = g_variadic || live == kUnknownArity;
+        if (!unknown && (live & ~passed) && !g_short) {
+            g_short = true; g_short_target = target; g_short_passed = passed; g_short_live = live;
+        }
+        const u32 mask = unknown ? passed : live;
+        g_noted = g_variadic = false;
+        g_compared.emplace_back(target, mask);
+        return mask;
+    }
+    if (k < g_compared.size() && g_compared[k].first == target) return g_compared[k].second;
+    return MaskOf(target);
+}
+
+}
+
+namespace decomp { namespace detail {
+void NoteCall(u32 passed, bool variadic) { g_note = passed; g_noted = true; g_variadic = variadic; }
+} }
+
+namespace lifted {
+// A callee: what it leaves depends on its target, its place in the sequence
+// and the arguments it reads - only those, so a dead temporary the original
+// leaves in an argument register it does not read changes nothing.
+void Call(Context& c, u32 target) {
+    if (g_calls.size() > kMaxCalls) throw Runaway{};
+    u32 mask = CompareMask(target);
+    if (mask == kUnknownArity) mask = 0xFFFFu;
+    u64 h = Mix(g_seed ^ (u64(target) << 20) ^ g_calls.size());
+    g_calls.push_back(target);
+    for (int i = 0; i < 8; ++i)
+        if (mask >> i & 1) { g_calls.push_back(c.r[4 + i]); h = Mix(h ^ c.r[4 + i]); }
+    for (int i = 0; i < 8; ++i)
+        if (mask >> (8 + i) & 1) { g_calls.push_back(c.f[12 + i]); h = Mix(h ^ c.f[12 + i]); }
+    for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25})
+        c.r[r] = Mix(h + r);
+    // A result as the game's functions return one: a word, sign-extended (an
+    // int compared whole, `bgtz $v0`, reads the same as its low word).
+    c.r[2] = lifted::Sx32(c.r[2]); c.r[3] = lifted::Sx32(c.r[3]);
+    if (g_pool) c.r[2] = Pooled(h);
+    c.hi = Mix(h + 40); c.lo = Mix(h + 41);
+    for (int f = 0; f < 20; ++f) c.f[f] = u32(Mix(h + 60 + f));
+    c.fcc = u32(h & 1);
+}
+void TailCall(Context& c, u32 target, u32, u32) { Call(c, target); }
+void Syscall(Context& c) { c.r[2] = Mix(g_seed ^ c.r[3]); }
+void Vcallms(Context& c, u32 address) {
+    g_calls.push_back(0xC0000000ull | address);
+    const u64 h = Mix(g_seed ^ address ^ g_calls.size());
+    for (int r = 1; r < 32; ++r)
+        for (int lane = 0; lane < 4; ++lane) c.vf[r][lane] = u32(Mix(h + 4 * r + lane));
+}
+}
+
+using Fn = void (*)(lifted::Context&);
+struct Pair { u32 address; Fn plain, decompiled; int returns; const s64* pool; int pool_n; };
+%(declarations)s
+static const Pair kPairs[] = {
+%(pairs)s
+};
+
+namespace {
+struct Outcome {
+    int status;                      // 0 ran, 1 aborted (trap, budget, fault), 2 unbounded
+    lifted::Context c;
+    std::unordered_map<u32, u8> written;
+    std::vector<u64> calls;
+};
+
+Outcome Run(Fn f, const lifted::Context& start, u64 seed, bool decompiled) {
+    Outcome o{0, start, {}, {}};
+    g_written.clear(); g_calls.clear(); g_seed = seed; g_steps = 0;
+    g_decompiled_run = decompiled; g_call_index = 0; g_noted = g_variadic = false;
+    if (decompiled) { g_compared.clear(); g_short = false; }
+    o.c.budget = 4000;
+    try { f(o.c); } catch (const Unbounded&) { o.status = 2; } catch (...) { o.status = 1; }
+    o.written = g_written; o.calls = g_calls;
+    return o;
+}
+
+std::unordered_map<u32, u8> Visible(const std::unordered_map<u32, u8>& written, u32 sp) {
+    std::unordered_map<u32, u8> out;
+    for (const auto& [address, value] : written)
+        if (!(address < sp && address >= sp - 0x40000u)) out[address] = value;
+    return out;
+}
+
+// 0 when a caller could not tell them apart; else 1 the decompiled one did not
+// finish, 2 memory, 3 the calls, 4 the result, 5 a call passed fewer arguments
+// than its callee reads, 100 + n kept register n, 200 + n float register n.
+int Differ(const Outcome& a, const Outcome& b, int returns, u32 sp, bool short_call) {
+    if (b.status) return 1;
+    if (short_call) return 5;
+    if (Visible(a.written, sp) != Visible(b.written, sp)) return 2;
+    if (a.calls != b.calls) return 3;
+    switch (returns) {
+    case 1: if (u32(a.c.r[2]) != u32(b.c.r[2])) return 4; break;
+    case 2: if (a.c.r[2] != b.c.r[2]) return 4; break;
+    case 3: if (a.c.f[0] != b.c.f[0]) return 4; break;
+    case 4: if (a.c.r[2] != b.c.r[2] || a.c.r[3] != b.c.r[3]) return 4; break;
+    }
+    static const int kept[] = {16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 31};
+    for (int r : kept) if (a.c.r[r] != b.c.r[r] || a.c.rh[r] != b.c.rh[r]) return 100 + r;
+    for (int f = 20; f < 32; ++f) if (a.c.f[f] != b.c.f[f]) return 200 + f;
+    return 0;
+}
+}
+
+/* For each pair: the first case that differs (case * 1000 + Differ's code) or
+   -1; how many cases ran; how many of them were compared (the lifted form
+   finished). */
+extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long long* first_difference,
+                                                int* ran, int* compared, int* ticks, int first, int last) {
+    const int count = int(sizeof kPairs / sizeof kPairs[0]);
+    for (int i = first; i < last && i < count; ++i) {
+        first_difference[i] = -1;
+        ran[i] = 0;
+        compared[i] = 0;
+        ticks[i] = 0;
+        const auto started = std::chrono::steady_clock::now();
+        for (int k = 0; k < cases; ++k) {
+            if ((k & 63) == 0 && std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - started).count() > seconds)
+                break;
+            ran[i] = k + 1;
+            const u64 seed = Mix(u64(kPairs[i].address) * 7919 + u64(k));
+            lifted::Context start{};
+            // Six kinds of case, in turn: hashed everything; small memory;
+            // small registers; both small; memory and callees' results from
+            // the function's constants; and its registers from them too.
+            const int kind = k %% 6;
+            g_small = kind == 1 || kind == 3;
+            g_pool = kind >= 4 ? kPairs[i].pool : nullptr;
+            g_pool_n = kPairs[i].pool_n;
+            for (int r = 1; r < 32; ++r)
+                start.r[r] = kind == 2 || kind == 3 ? Mix(seed + r) %% 9
+                           : kind == 5 ? u64(kPairs[i].pool[Mix(seed + r) %% u64(g_pool_n)])
+                           : Mix(seed + r);
+            start.r[29] = 0x01F00000u - (u32(seed) & 0xFF0);
+            start.r[31] = 0x00100000u + (u32(seed >> 8) & 0x3FFFFCu);
+            start.r[28] = 0x00480000u + (u32(seed >> 16) & 0xFFF0u);
+            for (int f = 0; f < 32; ++f) start.f[f] = u32(Mix(seed + 100 + f));
+            start.hi = Mix(seed + 200); start.lo = Mix(seed + 201);
+            // Arguments as a caller passes them: an int, a pointer, a word -
+            // sign-extended into its register, as every word operation leaves
+            // one. Wider garbage there is nothing a caller of the game makes,
+            // and source taking an int would differ from the machine code on it.
+            for (int r = 4; r < 12; ++r) start.r[r] = lifted::Sx32(start.r[r]);
+            const Outcome b = Run(kPairs[i].decompiled, start, seed, true);
+            const bool short_call = g_short;
+            const Outcome a = Run(kPairs[i].plain, start, seed, false);
+            if (a.status) continue;              // the lifted form did not finish
+            compared[i] += 1;
+            // The loop ticks each spent (LoopTick where the lifted form's loop
+            // heads are): not a difference a caller sees, but a --virtual-time
+            // run's clock advances by them, so a function ticking otherwise
+            // shifts what comes after it in a scripted run - File #2's sound
+            // loader and stream update, right in every other way, changed a
+            // run's sound. Counted, and reported.
+            if (a.c.budget != b.c.budget) ticks[i] += 1;
+            if (const int what = Differ(a, b, kPairs[i].returns, u32(start.r[29]), short_call)) {
+                if (what == 5)
+                    std::fprintf(stderr, "    0x%%08X calls 0x%%08X passing %%X; it reads %%X\n",
+                                 kPairs[i].address, g_short_target, g_short_passed, g_short_live);
+                if (what == 2) {                 // the first bytes that differ
+                    const auto va = Visible(a.written, u32(start.r[29]));
+                    const auto vb = Visible(b.written, u32(start.r[29]));
+                    int shown = 0;
+                    for (const auto& [address, value] : va) {
+                        auto other = vb.find(address);
+                        if ((other == vb.end() || other->second != value) && shown++ < 8)
+                            std::fprintf(stderr, "    0x%%08X wrote %%08X: lifted %%02X, decompiled %%s\n",
+                                         kPairs[i].address, address, value,
+                                         other == vb.end() ? "nothing" : "different");
+                    }
+                    for (const auto& [address, value] : vb)
+                        if (!va.count(address) && shown++ < 8)
+                            std::fprintf(stderr, "    0x%%08X wrote %%08X: lifted nothing, decompiled %%02X\n",
+                                         kPairs[i].address, address, value);
+                }
+                if (what == 3) {                 // the two sequences, for the report
+                    for (const Outcome* o : {&a, &b}) {
+                        std::fprintf(stderr, "    0x%%08X %%s calls:", kPairs[i].address,
+                                     o == &a ? "lifted    " : "decompiled");
+                        for (u64 v : o->calls) std::fprintf(stderr, " %%llX", (unsigned long long)v);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                first_difference[i] = (long long)k * 1000 + what;
+                break;
+            }
+        }
+    }
+    return count;
+}
+'''
+
+_F_NAME = re.compile(r"\bvoid F_([0-9A-F]{8})\(lifted::Context& c\)")
+
+
+def jump_table_words(image: bytes, base: int, functions, regions) -> dict:
+    """{address: word} for every word outside code that points inside one of
+    `functions` past its entry: their jump tables."""
+    code = [(r["start"], r["end"]) for r in regions if r["kind"] == "code"]
+    spans = [(f["addr"] + 1, f["end"]) for f in functions]
+    found = {}
+    for offset in range(0, len(image) - 3, 4):
+        word = int.from_bytes(image[offset:offset + 4], "little")
+        if not any(low <= word < high for low, high in spans):
+            continue
+        address = base + offset
+        if any(low <= address < high for low, high in code):
+            continue
+        found[address] = word
+    return found
+
+
+def exact_parameters(database, image: bytes, base: int):
+    """({function: argument-vector indices it reads}, the functions for which
+    that is not known exactly).
+
+    calls.live_parameters is conservative: a call through a register or a
+    syscall reads every argument, and so does every caller that passes its own
+    on to one - where, from source, the arguments a call passes are what it
+    passes. Solved a second time with those reading none, a function whose
+    answer changes reads what the analysis cannot follow: its arity is
+    unknown, and its calls are compared on what they pass.
+    """
+    sure = calls.live_parameters(database, image, base)
+    functions = {f["addr"]: f for f in database["functions"] if f["size"]}
+    nothing = -1
+    graphs = {}
+    for address, func in functions.items():
+        nodes = calls._graph(func, image, base, functions)
+        for key, (first, defs, successors, is_call) in list(nodes.items()):
+            if is_call and first is None:
+                nodes[key] = (nothing, defs, successors, True)
+            elif isinstance(key, int) and not is_call:
+                word = int.from_bytes(image[key - base:key - base + 4], "little")
+                if word & 0xFC00003F == 0x0C:            # syscall
+                    nodes[key] = (0, defs, successors, False)
+        graphs[address] = nodes
+    # A variadic function (printf's family, CRI's error reporters) saves every
+    # argument register for its va_list, $t0-$t3 among them, so liveness has
+    # it reading all of them and so every caller that passes its own on.
+    variadic = set()
+    for address, func in functions.items():
+        saved = set()
+        for at in range(address, min(func["end"], address + 128), 4):
+            word = int.from_bytes(image[at - base:at - base + 4], "little")
+            op, rs, rt = word >> 26, (word >> 21) & 31, (word >> 16) & 31
+            if op in (0x2B, 0x3F, 0x1F) and rs == 29 and 8 <= rt <= 11:     # sw/sd/sq ..($sp)
+                saved.add(rt)
+        if len(saved) == 4:
+            variadic.add(address)
+    optimistic = {address: () for address in functions}
+    optimistic[nothing] = ()
+    for _round in range(40):
+        changed = False
+        for address, nodes in graphs.items():
+            if address in variadic:
+                continue
+            mask = calls.live_map(nodes, optimistic).get(address, 0)
+            found = tuple(i for i in range(16) if mask >> i & 1)
+            if found != optimistic[address]:
+                optimistic[address] = found
+                changed = True
+        if not changed:
+            break
+    unknown = variadic | {a for a in functions if tuple(sure.get(a, ())) != optimistic[a]}
+    return sure, unknown
+
+
+def constant_pool(image: bytes, base: int, func) -> tuple:
+    """The values a function compares with or loads as immediates (slti, sltiu,
+    andi, li), each with its neighbours, and 0, 1, 2, -1: what the native
+    check's constant cases read."""
+    values = {0, 1, 2, -1}
+    for address in range(func["addr"], func["end"], 4):
+        word = int.from_bytes(image[address - base:address - base + 4], "little")
+        op, rs, imm = word >> 26, (word >> 21) & 31, word & 0xFFFF
+        signed = imm - 0x10000 if imm & 0x8000 else imm
+        if op in (0x0A, 0x0B) or (op in (0x09, 0x19) and rs == 0):
+            values.update((signed - 1, signed, signed + 1))
+        elif op == 0x0C or (op == 0x0D and rs == 0):
+            values.update((imm - 1, imm, imm + 1))
+    return tuple(sorted(values))[:128]
+
+
+def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: str,
+                   cases: int = CASES, constants=None, pools=None) -> dict:
+    """{address: 'equivalent (N of M cases compared)' or why not}, natively."""
+    work = os.path.abspath(work)
+    os.makedirs(work, exist_ok=True)
+    addresses = sorted(returns)
+    declarations = "\n".join("void P_%08X(lifted::Context& c);\nvoid F_%08X(lifted::Context& c);"
+                             % (a, a) for a in addresses)
+    pools = "\n".join("static const s64 kPool_%08X[] = {%s};"
+                      % (a, ", ".join("%dll" % v for v in (pools or {}).get(a, (0, 1, -1))))
+                      for a in addresses)
+    pairs = "\n".join("    {0x%08Xu, P_%08X, F_%08X, %d, kPool_%08X, int(sizeof kPool_%08X / 8)},"
+                      % (a, a, a, returns[a], a, a) for a in addresses)
+    table = "\n".join("    {0x%08Xu, 0x%Xu}," % (t, m) for t, m in sorted(arity.items())) or \
+        "    {0u, 0xFFFFu},"
+    words = "\n".join("    {0x%08Xu, 0x%08Xu}," % (a, w) for a, w in sorted((constants or {}).items()))
+    driver = HARNESS % {"declarations": declarations + "\n" + pools, "pairs": pairs, "arity": table,
+                        "constants": words or "    {0u, 0u},"}
+    preamble = '#include "ps2rt/lifted.h"\nusing namespace generated;\nusing namespace lifted;\n'
+    plains = preamble + "\n".join(_F_NAME.sub(r"void P_\1(lifted::Context& c)", plain[a])
+                                  for a in addresses)
+    paths = []
+    noted = ["#define PS2RT_DECOMP_NOTE\n" + verification_text(t) for t in files]
+    for number, text in enumerate([driver, plains] + noted):
+        path = os.path.join(work, "decomp_native_%03d.cpp" % number)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        paths.append(path)
+    library = ctypes.CDLL(equivalence._build(paths, work))
+    library.decomp_run.restype = ctypes.c_int
+    library.decomp_run.argtypes = [ctypes.c_int, ctypes.c_double,
+                                   ctypes.POINTER(ctypes.c_longlong), ctypes.POINTER(ctypes.c_int),
+                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                   ctypes.c_int, ctypes.c_int]
+    count = len(addresses)
+    first = (ctypes.c_longlong * count)()
+    ran = (ctypes.c_int * count)()
+    compared = (ctypes.c_int * count)()
+    ticks = (ctypes.c_int * count)()
+    library.decomp_run(cases, SECONDS, first, ran, compared, ticks, 0, count)
+    outcomes = {}
+    for i, address in enumerate(addresses):
+        if first[i] >= 0:
+            case, what = divmod(first[i], 1000)
+            outcomes[address] = "differs from the lifted form: case %d, %s" % (case, _what(what))
+        elif compared[i] < MIN_NATIVE:
+            outcomes[address] = ("untestable natively: the lifted form finished %d of %d cases"
+                                 % (compared[i], ran[i]))
+        else:
+            outcomes[address] = "equivalent (%d of %d cases compared)" % (compared[i], ran[i])
+            if ticks[i]:
+                outcomes[address] += (" - loop ticks differ in %d: a --virtual-time run shifts"
+                                      % ticks[i])
+    return outcomes
+
+
+def _what(code: int) -> str:
+    if code == 1:
+        return "the decompiled form did not finish"
+    if code == 2:
+        return "memory"
+    if code == 3:
+        return "the calls or their arguments"
+    if code == 4:
+        return "the result"
+    if code == 6:
+        return "the loop ticks (LoopTick where the lifted form's loop heads are)"
+    if code == 5:
+        return "a call passes fewer arguments than its callee reads"
+    if 100 <= code < 200:
+        return "kept register %s" % lift_tool_name(code - 100)
+    return "$f%d" % (code - 200)
+
+
+def lift_tool_name(n: int) -> str:
+    return "$" + ("zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4",
+                  "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9",
+                  "k0", "k1", "gp", "sp", "fp", "ra")[n]
+
+
+# ---- the port's list --------------------------------------------------------
+
+def write_verified(path: str, verified: list) -> None:
+    """The addresses the port installs (decomp::Install, ps2host): only these."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines = ["// GENERATED by engine/tools/decomp.py --emit: the decompiled functions",
+             "// that passed both checks. The port installs these and no others.",
+             '#include "ps2rt/types.h"', "",
+             "extern const u32 kDecompVerified[] = {"]
+    lines += ["    0x%08Xu," % a for a in verified] or ["    0u,"]
+    lines += ["};", "extern const unsigned kDecompVerifiedCount = %d;" % len(verified), ""]
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(lines))
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    game_config.add_argument(parser)
+    parser.add_argument("--file", action="append",
+                        help="check just the functions of this decomp/ file (its name); "
+                             "repeatable - the others are not compiled")
+    parser.add_argument("--only", type=lambda text: int(text, 16), action="append",
+                        help="check just this function (hex address); repeatable")
+    parser.add_argument("--emit", action="store_true",
+                        help="write the port's list of verified decompiled functions")
+    parser.add_argument("--cases", type=int, default=CASES,
+                        help="native cases per function (default %(default)s)")
+    args = parser.parse_args(argv)
+
+    game = game_config.from_args(args)
+    directory = game.path("decomp")
+    sources = read_sources(directory)
+    if args.file:
+        wanted = {os.path.basename(name) for name in args.file}
+        sources = [s for s in sources if os.path.basename(s[0]) in wanted]
+        if len(sources) != len(wanted):
+            raise SystemExit("no such file in %s: %s" % (directory, ", ".join(sorted(
+                wanted - {os.path.basename(s[0]) for s in sources}))))
+    declared = {a: (label, returns) for _p, _t, entries in sources
+                for a, label, returns in entries}
+    if args.only:
+        declared = {a: v for a, v in declared.items() if a in set(args.only)}
+    if not declared:
+        print("no decompiled functions in %s" % directory)
+        return 0
+    started = time.time()
+
+    database = game.load_database()
+    elf = game.load_elf()
+    section = elf.exec_sections[0]
+    image = elf.section_data(section)
+    lift.use_sections(lift_tool._other_sections(elf, section))
+    lift.use_function_starts(f["addr"] for f in database["functions"])
+    by_address = {f["addr"]: f for f in database["functions"]}
+    unknown = [a for a in declared if a not in by_address]
+    if unknown:
+        raise SystemExit("not a function the analysis knows: %s"
+                         % ", ".join("0x%08X" % a for a in unknown))
+    functions = [by_address[a] for a in sorted(declared)]
+    machine = Machine.from_elf(elf)
+    testplan.prepare_test_memory(machine, database, image, section.addr, functions)
+    # A directory of its own: several checks may run at once (one per file).
+    work = game.path(os.path.join(game.build, "decomp", "run_%d" % os.getpid()))
+    os.makedirs(work, exist_ok=True)
+
+    plain, refused = lift_tool.lift_all(functions, image, section.addr)
+    if refused:
+        print("  the lifter refused %d of them: %s" % (sum(refused.values()), dict(refused)))
+
+    texts = [verification_text(t) for _p, t, _e in sources]
+    paths = []
+    for number, text in enumerate(texts):
+        path = os.path.join(work, "decomp_%03d.cpp" % number)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        paths.append(path)
+    try:
+        dll = liftcheck.build(paths, work)
+    except cppcheck.CompileError as exc:
+        print("the decompiled sources do not compile:\n  " + "\n  ".join(str(exc).splitlines()))
+        return 1
+    library = liftcheck.LiftedFunctions(dll, machine, testplan.VERIFY_BUDGET)
+    returns = {a: RETURNS[r] for a, (_l, r) in declared.items()}
+
+    original = {}
+    for func in functions:
+        original[func["addr"]] = against_original(func, machine, library, returns[func["addr"]])
+
+    parameters, unknown = exact_parameters(database, image, section.addr)
+    targets = set()
+    for func in functions:
+        targets.update(func.get("calls", ()))
+    arity = {t: 0xFFFFFFFF if t in unknown or t not in parameters
+             else sum(1 << i for i in parameters[t]) for t in targets}
+    native = {}
+    testable = {a: returns[a] for a in returns if a in plain}
+    if testable:
+        constants = jump_table_words(image, section.addr, functions, database["regions"])
+        native = against_lifted(plain, [t for _p, t, _e in sources], testable, arity,
+                                os.path.join(work, "native"), args.cases, constants,
+                                {f["addr"]: constant_pool(image, section.addr, f) for f in functions})
+
+    verified = []
+    report = {}
+    width = max(len(label) for label, _r in declared.values())
+    for address in sorted(declared):
+        label = declared[address][0]
+        first = original[address]
+        second = native.get(address, "not compared: the lifter refused it")
+        ok = first.startswith("verified") and second.startswith("equivalent")
+        if ok:
+            verified.append(address)
+        report["0x%08X" % address] = {"name": label, "original": first, "lifted": second,
+                                      "decompiled": ok}
+        print("%s 0x%08X %-*s  %s; %s" % ("OK  " if ok else "FAIL", address, width, label,
+                                          first, second))
+    size = sum(by_address[a]["size"] for a in verified)
+    print("decompiled and verified: %d of %d functions, %s bytes  (%.0fs)"
+          % (len(verified), len(declared), format(size, ","), time.time() - started))
+    if args.only or args.file:
+        return 0 if len(verified) == len(declared) else 1
+    import shutil
+    shutil.rmtree(work, ignore_errors=True)
+    with open(os.path.join(game.path(game.build), "decomp_outcomes.json"), "w",
+              encoding="utf-8") as handle:
+        json.dump(report, handle, indent=1)
+    if args.emit:
+        if args.only:
+            raise SystemExit("--emit lists every verified function: run it without --only")
+        out = game.path(os.path.join(game.build, "port", "generated", "decomp_verified.cpp"))
+        write_verified(out, verified)
+        print("wrote %s" % out)
+    return 0 if len(verified) == len(declared) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
