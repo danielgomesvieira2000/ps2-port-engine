@@ -367,7 +367,10 @@ void Call(Context& c, u32 target) {
     c.r[2] = lifted::Sx32(c.r[2]); c.r[3] = lifted::Sx32(c.r[3]);
     if (g_pool) c.r[2] = Pooled(h);
     c.hi = Mix(h + 40); c.lo = Mix(h + 41);
-    for (int f = 0; f < 20; ++f) c.f[f] = u32(Mix(h + 60 + f));
+    // Floats the EE can hold (FloatMove: no exponent of 255, as mov.s and a
+    // real callee leave them) - else source keeping a result where the
+    // machine code moved it differs on a value no callee returns.
+    for (int f = 0; f < 20; ++f) c.f[f] = generated::FloatMove(u32(Mix(h + 60 + f)));
     c.fcc = u32(h & 1);
 }
 void TailCall(Context& c, u32 target, u32, u32) { Call(c, target); }
@@ -467,7 +470,7 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
             start.r[29] = 0x01F00000u - (u32(seed) & 0xFF0);
             start.r[31] = 0x00100000u + (u32(seed >> 8) & 0x3FFFFCu);
             start.r[28] = 0x00480000u + (u32(seed >> 16) & 0xFFF0u);
-            for (int f = 0; f < 32; ++f) start.f[f] = u32(Mix(seed + 100 + f));
+            for (int f = 0; f < 32; ++f) start.f[f] = generated::FloatMove(u32(Mix(seed + 100 + f)));
             start.hi = Mix(seed + 200); start.lo = Mix(seed + 201);
             // Arguments as a caller passes them: an int, a pointer, a word -
             // sign-extended into its register, as every word operation leaves
@@ -526,11 +529,39 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
 _F_NAME = re.compile(r"\bvoid F_([0-9A-F]{8})\(lifted::Context& c\)")
 
 
+def shipped_forms(game, addresses) -> dict:
+    """{address: C++} of the translated functions the port compiles
+    (src/lifted, from lift.py --emit), for those of `addresses` it has."""
+    wanted = set(addresses)
+    directory = game.path(os.path.join(os.path.dirname(game.generated), "lifted"))
+    found = {}
+    if not os.path.isdir(directory):
+        return found
+    start = re.compile(r"^void F_([0-9A-F]{8})\(lifted::Context& c\) \{$", re.M)
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".cpp"):
+            continue
+        with open(os.path.join(directory, name), encoding="utf-8") as handle:
+            text = handle.read()
+        for match in start.finditer(text):
+            address = int(match.group(1), 16)
+            if address in wanted:
+                end = text.index("\n}\n", match.end())
+                found[address] = text[match.start():end + 3]
+    return found
+
+
+def size_of(func) -> int:
+    """Its code bytes, its chunks' included."""
+    return func["size"] + sum(high - low for low, high in func.get("chunks", ()))
+
+
 def jump_table_words(image: bytes, base: int, functions, regions) -> dict:
     """{address: word} for every word outside code that points inside one of
     `functions` past its entry: their jump tables."""
     code = [(r["start"], r["end"]) for r in regions if r["kind"] == "code"]
     spans = [(f["addr"] + 1, f["end"]) for f in functions]
+    spans += [(low, high) for f in functions for low, high in f.get("chunks", ())]
     found = {}
     for offset in range(0, len(image) - 3, 4):
         word = int.from_bytes(image[offset:offset + 4], "little")
@@ -554,6 +585,10 @@ def exact_parameters(database, image: bytes, base: int):
     answer changes reads what the analysis cannot follow: its arity is
     unknown, and its calls are compared on what they pass.
     """
+    # An overlay's callees in the executable and the overlays resident with it
+    # are analysed with its own (as calls.parameters does).
+    if database.get("external_functions"):
+        database = dict(database, functions=database["functions"] + database["external_functions"])
     sure = calls.live_parameters(database, image, base)
     functions = {f["addr"]: f for f in database["functions"] if f["size"]}
     nothing = -1
@@ -616,7 +651,7 @@ def constant_pool(image: bytes, base: int, func) -> tuple:
 
 
 def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: str,
-                   cases: int = CASES, constants=None, pools=None) -> dict:
+                   cases: int = CASES, constants=None, pools=None, jump_tables=None) -> dict:
     """{address: 'equivalent (N of M cases compared)' or why not}, natively."""
     work = os.path.abspath(work)
     os.makedirs(work, exist_ok=True)
@@ -665,7 +700,10 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
                                  % (compared[i], ran[i]))
         else:
             outcomes[address] = "equivalent (%d of %d cases compared)" % (compared[i], ran[i])
-            if ticks[i]:
+            if ticks[i] and address in (jump_tables or ()):
+                outcomes[address] += (" - loop ticks not comparable: its lifted form ticks at"
+                                      " every jump-table target")
+            elif ticks[i]:
                 outcomes[address] += (" - loop ticks differ in %d: a --virtual-time run shifts"
                                       % ticks[i])
     return outcomes
@@ -697,17 +735,41 @@ def lift_tool_name(n: int) -> str:
 
 # ---- the port's list --------------------------------------------------------
 
-def write_verified(path: str, verified: list) -> None:
-    """The addresses the port installs (decomp::Install, ps2host): only these."""
+def write_verified(game, verified: list) -> str:
+    """The functions the port installs, and no others: this part's list kept
+    (build/decomp_verified/<part>.json of the game an overlay belongs to), then
+    every part's written as one file the port compiles -
+    build/port/generated/decomp_verified.cpp, each function with the overlay
+    it is in (nullptr for the executable: ps2host::Override, else
+    OverrideInOverlay)."""
+    base = game.base or game
+    part = os.path.basename(os.path.normpath(game.directory)) if game.base else ""
+    lists = base.path(os.path.join(base.build, "decomp_verified"))
+    os.makedirs(lists, exist_ok=True)
+    with open(os.path.join(lists, (part or "executable") + ".json"), "w",
+              encoding="utf-8") as handle:
+        json.dump({"overlay": part, "verified": ["0x%08X" % a for a in verified]}, handle,
+                  indent=0)
+    entries = []
+    for name in sorted(os.listdir(lists)):
+        if name.endswith(".json"):
+            with open(os.path.join(lists, name), encoding="utf-8") as handle:
+                listed = json.load(handle)
+            label = '"%s"' % listed["overlay"] if listed["overlay"] else "nullptr"
+            entries += ["    {%s, %su}," % (label, a) for a in listed["verified"]]
+    path = base.path(os.path.join(base.build, "port", "generated", "decomp_verified.cpp"))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lines = ["// GENERATED by engine/tools/decomp.py --emit: the decompiled functions",
-             "// that passed both checks. The port installs these and no others.",
+             "// that passed both checks, of the executable and each overlay. The port",
+             "// installs these and no others.",
              '#include "ps2rt/types.h"', "",
-             "extern const u32 kDecompVerified[] = {"]
-    lines += ["    0x%08Xu," % a for a in verified] or ["    0u,"]
-    lines += ["};", "extern const unsigned kDecompVerifiedCount = %d;" % len(verified), ""]
+             "struct DecompVerified { const char* overlay; u32 address; };",
+             "extern const DecompVerified kDecompVerified[] = {"]
+    lines += entries or ["    {nullptr, 0u},"]
+    lines += ["};", "extern const unsigned kDecompVerifiedCount = %d;" % len(entries), ""]
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines))
+    return path
 
 
 def main(argv=None) -> int:
@@ -760,7 +822,14 @@ def main(argv=None) -> int:
     work = game.path(os.path.join(game.build, "decomp", "run_%d" % os.getpid()))
     os.makedirs(work, exist_ok=True)
 
-    plain, refused = lift_tool.lift_all(functions, image, section.addr)
+    # Compared with the form the port ships (src/lifted: structured where that
+    # verified), so what it says of loop ticks is what a run of the game
+    # sees; lifted afresh where the game has no translation yet.
+    plain = shipped_forms(game, [f["addr"] for f in functions])
+    fresh, refused = lift_tool.lift_all([f for f in functions if f["addr"] not in plain],
+                                        image, section.addr)
+    plain.update(fresh)
+    print("  compared with: %d shipped forms, %d lifted afresh" % (len(plain) - len(fresh), len(fresh)))
     if refused:
         print("  the lifter refused %d of them: %s" % (sum(refused.values()), dict(refused)))
 
@@ -793,9 +862,12 @@ def main(argv=None) -> int:
     testable = {a: returns[a] for a in returns if a in plain}
     if testable:
         constants = jump_table_words(image, section.addr, functions, database["regions"])
+        with_tables = {f["addr"] for f in functions
+                       if jump_table_words(image, section.addr, [f], database["regions"])}
         native = against_lifted(plain, [t for _p, t, _e in sources], testable, arity,
                                 os.path.join(work, "native"), args.cases, constants,
-                                {f["addr"]: constant_pool(image, section.addr, f) for f in functions})
+                                {f["addr"]: constant_pool(image, section.addr, f) for f in functions},
+                                with_tables)
 
     verified = []
     report = {}
@@ -811,7 +883,7 @@ def main(argv=None) -> int:
                                       "decompiled": ok}
         print("%s 0x%08X %-*s  %s; %s" % ("OK  " if ok else "FAIL", address, width, label,
                                           first, second))
-    size = sum(by_address[a]["size"] for a in verified)
+    size = sum(size_of(by_address[a]) for a in verified)
     print("decompiled and verified: %d of %d functions, %s bytes  (%.0fs)"
           % (len(verified), len(declared), format(size, ","), time.time() - started))
     if args.only or args.file:
@@ -824,9 +896,7 @@ def main(argv=None) -> int:
     if args.emit:
         if args.only:
             raise SystemExit("--emit lists every verified function: run it without --only")
-        out = game.path(os.path.join(game.build, "port", "generated", "decomp_verified.cpp"))
-        write_verified(out, verified)
-        print("wrote %s" % out)
+        print("wrote %s" % write_verified(game, verified))
     return 0 if len(verified) == len(declared) else 1
 
 

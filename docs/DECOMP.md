@@ -92,6 +92,20 @@ whose ticks differ and reports them with the verdict - not a difference a
 caller sees, and nothing in real time, but a recorded run will not repeat
 exactly until they match or it is recorded again.
 
+It compares with the form the port ships (`src/lifted`: structured where
+that verified), so what it says of ticks is what a run of the game sees. A
+function with a jump table is the exception it reports as such: its lifted
+form ticks before every instruction, every one being a possible target, and
+no source can tick like that - a run sensitive to its timing shifts (File
+#2's sound loader alone shifts a walking run's animated sky).
+
+**Overlays.** An overlay's functions are checked with its own directory
+(`--game games/<name>/overlays/<overlay>`, sources in its `decomp/`), its
+callees in the executable analysed with it; a function's chunks count in its
+size and their jump tables come from the image too. `--emit` keeps each
+part's list and writes one file for the port with each function's overlay,
+installed there with `OverrideInOverlay`.
+
 `--emit` writes `build/port/generated/decomp_verified.cpp`, the list a port
 installs: only those functions replace their lifted forms. A port installs
 them before its own overrides, so its hooks keep their addresses.
