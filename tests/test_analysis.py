@@ -116,6 +116,43 @@ class TestSwitches(unittest.TestCase):
         a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
         self.assertEqual(a.jump_table(BASE + 0x20, 2), [BASE + 0x28, BASE + 0x34])
 
+    def test_hoisted_sll_ignores_delay_slot_sltiu(self):
+        # Armored Core 2's 0x0022631C: GCC hoists `sll $t3, $t4, 2` above the bound
+        # and schedules an unrelated `sltiu $t0, $v1, 1` in the `beq`'s delay slot,
+        # with another `sll $v0, $v0, 2` writing the table-base register in between.
+        code = [
+            0x000C5880,     # 00 sll $t3, $t4, 2
+            0x00021080,     # 04 sll $v0, $v0, 2 (table-base reg, not case index)
+            0x2D820002,     # 08 sltiu $v0, $t4, 2
+            0x1040000D,     # 0C beq $v0, $zero, 0x44
+            0x2C680001,     # 10 sltiu $t0, $v1, 1 (delay slot, unguarded)
+            0x3C020010,     # 14 lui $v0, 0x0010
+            0x24420100,     # 18 addiu $v0, $v0, 0x0100
+            0x01621021,     # 1C addu $v0, $t3, $v0
+            0x8C430000,     # 20 lw $v1, 0($v0)
+            0x00600008,     # 24 jr $v1
+            NOP,            # 28
+            0x24420001,     # 2C case 0
+            JR_RA, NOP,     # 30
+            0x24420002,     # 38 case 1
+            JR_RA, NOP,     # 3C
+            JR_RA, NOP,     # 44 default
+        ]
+        words = code + [NOP] * (0x40 - len(code)) + [BASE + 0x2C, BASE + 0x38] + [NOP] * 32
+        a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
+        self.assertEqual(a.jump_table(BASE + 0x24, 3), [BASE + 0x2C, BASE + 0x38])
+        a.run()
+        self.assertEqual(sorted(a.functions), [BASE])
+        self.assertEqual(a.functions[BASE].end, BASE + 0x4C)
+
+    def test_unguarded_sltiu_is_not_the_bound(self):
+        # An sltiu whose result is not tested by a branch cannot bound the table.
+        code = list(self.CODE)
+        code[1] = NOP       # remove `beq $at, $zero, 0x30`
+        words = code + [NOP] * (0x40 - len(code)) + [BASE + 0x28, BASE + 0x34] + [NOP] * 32
+        a = ImageAnalyzer(struct.pack("<%dI" % len(words), *words), BASE, BASE)
+        self.assertIsNone(a.jump_table(BASE + 0x20, 2))
+
     def test_the_bound_may_be_in_a_branch_to_the_block(self):
         # Nothing falls into the jump's block: it is reached by a bne whose delay slot
         # bounds the case (Armored Core 2's 0x001A88EC). A call between stops a plain walk.

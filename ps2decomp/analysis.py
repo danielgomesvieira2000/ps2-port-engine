@@ -271,6 +271,8 @@ class ImageAnalyzer:
         """
         load = index = low = table = bound = None
         cases = set()                   # registers holding the case number before it is scaled
+        guards = set()                  # registers tested against $zero by a branch guarding the jr
+        candidates = []                 # (case_reg, imm) from guarded sltiu seen before `sll`
         register_of_sum = register
         addr = jr_addr - 4
         for _ in range(self.JUMP_TABLE_WINDOW):
@@ -280,12 +282,21 @@ class ImageAnalyzer:
             if not ins.is_valid or ins.is_call:
                 break
             m = ins.mnemonic
+            if m in ("beq", "beql", "bne", "bnel") and (ins.rs == 0 or ins.rt == 0):
+                guards.add(ins.rs or ins.rt)
             if index and (ins.rd in cases or (m == "sll" and not cases and ins.rd in index)):
                 # `sll $i, $n, 2` and the moves and sign extensions before it carry the case number
                 if m in ("sll", "sra", "dsll32", "dsra32"):
                     cases.add(ins.rt)
                 elif m in ("addu", "daddu", "or") and 0 in (ins.rs, ins.rt):
                     cases.add(ins.rs or ins.rt)
+                if cases and candidates:
+                    for case_reg, imm in candidates:
+                        if case_reg in cases:
+                            bound = imm
+                            break
+                    if bound is not None:
+                        break
             if load is None:
                 if m == "lw" and ins.rt == register_of_sum:
                     load = ins
@@ -298,18 +309,29 @@ class ImageAnalyzer:
                     # (`addiu $t, $t, lo`), CodeWarrior into another register
                     # (`lui $v0, hi; addiu $v1, $v0, lo; sll $v0, $i, 2`).
                     low = (ins.rs, ins.imm)
+                    index = tuple(r for r in index if r != ins.rt) or index
                 elif m == "lui" and ((low and ins.rt == low[0]) or (index and not low and ins.rt in index)):
                     # The table's low half is in the addiu, or else in the load's
                     # own offset: `lui $t, hi; addu $t, $t, $i; lw $r, lo($t)`.
+                    if not low:
+                        index = tuple(r for r in index if r != ins.rt) or index
                     table = ((ins.imm << 16) + (low[1] if low else 0) + load.imm) & 0xFFFFFFFF
-            elif m == "sltiu" and (not cases or ins.rs in cases):
-                # The bound tests the case number; another sltiu on the way (a branch's
-                # delay slot: Armored Core 2's 0x001AE5F8) is not it.
-                bound = ins.imm
-                break
+            elif m == "sltiu" and ins.rt in guards:
+                # The bound tests the case number and feeds the branch guarding the jump;
+                # another sltiu on the way (a branch's delay slot: Armored Core 2's
+                # 0x001AE5F8 and 0x00226308) is not it. When GCC hoists `sll` above the
+                # bound, keep walking to resolve `cases` and match the case register.
+                if cases:
+                    if ins.rs in cases:
+                        bound = ins.imm
+                        break
+                else:
+                    candidates.append((ins.rs, ins.imm))
             addr = self._before(addr)
             if addr is None:
                 break
+        if bound is None and candidates:
+            bound = candidates[0][1]
         if table is None or not bound or bound > self.MAX_CASES:
             return None
         targets = []
