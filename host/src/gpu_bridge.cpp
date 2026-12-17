@@ -400,6 +400,11 @@ struct Bridge {
     // byte, so PSMT8H/PSMT4HL/PSMT4HH textures stored there remain CPU-authored
     // and eligible for texture packs and built-in HD upscaling.
     std::bitset<16384> high_byte_gpu;
+    // Per-block mask of 4-bit CSM1 CLUT formats (bit 0 = CT32, bit 1 = CT24,
+    // bit 2 = CT16/CT16S) whose 16 entries (local 8x2 pixels) were written by
+    // the CPU via a partial-block SyncWrite patch while the rest of the block
+    // stayed kGpuNewer. Cleared on any GPU write-back or local copy.
+    std::vector<u8> clut4_cpu = std::vector<u8>(16384, 0);
     u64 downloads = 0, uploads = 0;  // blocks copied GPU -> CPU, CPU -> GPU
     // Why blocks came back to the CPU (PS2HOST_GPU_LOG): 0 a texture decoded,
     // 1 the GS model reading, 2 the GS model writing.
@@ -628,6 +633,7 @@ void WriteBack(Bridge& b, Owned& o) {
         ++b.write_backs;
         const u32 b0 = std::min(o.dirty_begin, 16384u), b1 = std::min(o.dirty_end, 16384u);
         std::fill(b.blocks.begin() + b0, b.blocks.begin() + b1, Bridge::kGpuNewer);
+        std::fill(b.clut4_cpu.begin() + b0, b.clut4_cpu.begin() + b1, u8(0));
         if (o.psm != gs::PSMCT24 && o.psm != gs::PSMZ24) {
             for (u32 k = b0; k < b1; ++k) b.high_byte_gpu.set(k);
         }
@@ -694,6 +700,34 @@ void SyncWrite(Bridge& b, u32 begin, u32 end, const u8* cover) {
     b.patch.transfer = gs::TheGs().last_transfer;
     for (u32 i = first; i < last; ++i)
         if (cover[i - begin] == 1 && b.blocks[i] == Bridge::kGpuNewer) b.patch.blocks.push_back(i);
+    // A 16-entry CSM1 4-bit CLUT is only 8x2 pixels (partial block in CT32/CT24/CT16),
+    // so uploading one into a kGpuNewer block lands in the patch path above while
+    // leaving b.blocks[i] == kGpuNewer. Record which blocks had their entire 8x2
+    // CLUT region overwritten by the CPU so LoadClut reads them on the CPU side
+    // (preserving texture-pack overrides, HD upscaling, and stable CLUT caching).
+    if (!b.patch.blocks.empty()) {
+        const gs::Gs::TouchSeen& t = b.patch.transfer;
+        u32 cw = 0, ch = 0;
+        u8 clut4_mask = 0;
+        switch (t.psm) {
+            case gs::PSMCT32: cw = 8; ch = 8; clut4_mask = 7u; break;
+            case gs::PSMCT24: cw = 8; ch = 8; clut4_mask = 2u; break;
+            case gs::PSMCT16:
+            case gs::PSMCT16S: cw = 16; ch = 8; clut4_mask = 4u; break;
+            default: break;
+        }
+        if (clut4_mask && t.bw && t.w >= 8 && t.h >= 2) {
+            for (u32 cy = t.y / ch * ch; cy < t.y + t.h; cy += ch) {
+                if (cy < t.y || cy + 2 > t.y + t.h) continue;
+                for (u32 cx = t.x / cw * cw; cx < t.x + t.w; cx += cw) {
+                    if (cx < t.x || cx + 8 > t.x + t.w) continue;
+                    u32 nibble = 0;
+                    const u32 blk = gs::Memory::Address(t.bp, t.bw, cx % 2048, cy % 2048, t.psm, &nibble) / 256;
+                    if (blk < 16384u && b.blocks[blk] == Bridge::kGpuNewer) b.clut4_cpu[blk] |= clut4_mask;
+                }
+            }
+        }
+    }
     for (u32 i = first; i < last; ++i)
         if (cover[i - begin] && !(cover[i - begin] == 1 && b.blocks[i] == Bridge::kGpuNewer)) {
             b.blocks[i] = Bridge::kCpuNewer;
@@ -1050,7 +1084,34 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     const bool csm2 = Bits(tex0, 55, 1);
     const u32 csa = csm2 ? 0 : Bits(tex0, 56, 5);
     const u32 rows = ClutRowsOf(psm, csa);
-    if (csm2 || !GpuHolds(b, cbp, cbp + 8)) {
+    const bool eight = psm == gs::PSMT8 || psm == gs::PSMT8H;
+    const u32 clut_blocks = !eight ? 1u : (cpsm == gs::PSMCT16 || cpsm == gs::PSMCT16S) ? 2u : 4u;
+    const u32 clut_end = std::min(cbp + clut_blocks, 16384u);
+    bool gpu_holds_clut = false;
+    if (!csm2) {
+        for (const auto& [key, o] : b.owned) {
+            if (o.gpu_newer && o.dirty_begin < clut_end && cbp < o.dirty_end) {
+                gpu_holds_clut = true;
+                break;
+            }
+        }
+        if (!gpu_holds_clut) {
+            if (!eight) {
+                const u8 need = (cpsm == gs::PSMCT16 || cpsm == gs::PSMCT16S) ? 4u
+                              : (cpsm == gs::PSMCT24)                         ? 2u
+                                                                              : 1u;
+                gpu_holds_clut = cbp < 16384u && b.blocks[cbp] == Bridge::kGpuNewer && (b.clut4_cpu[cbp] & need) == 0;
+            } else {
+                for (u32 i = cbp; i < clut_end; ++i) {
+                    if (b.blocks[i] == Bridge::kGpuNewer) {
+                        gpu_holds_clut = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (csm2 || !gpu_holds_clut) {
         b.clut_cpu |= rows;
         b.clut_gpu &= ~rows;
         return false;
@@ -1058,13 +1119,13 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     Timed timed(Section::GpuSync);
     const TimelineStep step("sync: a CLUT load");
     for (auto& [key, o] : b.owned)
-        if (o.gpu_newer && o.dirty_begin < cbp + 8 && cbp < o.dirty_end) WriteBack(b, o);
-    Coherent(b, cbp, cbp + 8, true);
+        if (o.gpu_newer && o.dirty_begin < clut_end && cbp < o.dirty_end) WriteBack(b, o);
+    Coherent(b, cbp, clut_end, true);
     ps2gpu::GsClutLoad load;
     load.cbp = cbp;
     load.cpsm = cpsm;
     load.csa = csa;
-    load.eight = psm == gs::PSMT8 || psm == gs::PSMT8H;
+    load.eight = eight;
     load.texa_lo = u32(texa & 0x80FF);
     load.ta1 = Bits(texa, 32, 8);
     b.renderer->ClutFromMemory(load);
@@ -1139,6 +1200,7 @@ bool OnLocalCopy(Bridge& b, u64 bitbltbuf, u64 trxpos, u64 trxreg) {
     ps2gpu::GsLocalCopy copy{sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h};
     b.renderer->LocalCopy(copy);
     std::fill(b.blocks.begin() + dst_b0, b.blocks.begin() + dst_b1, Bridge::kGpuNewer);
+    std::fill(b.clut4_cpu.begin() + dst_b0, b.clut4_cpu.begin() + dst_b1, u8(0));
     if (dpsm != gs::PSMCT24 && dpsm != gs::PSMZ24) {
         for (u32 k = dst_b0; k < dst_b1; ++k) b.high_byte_gpu.set(k);
     }
@@ -3553,6 +3615,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     }
     // every block the CPU's to send, the CLUT's rows too,
     std::fill(b.blocks.begin(), b.blocks.end(), Bridge::kCpuNewer);
+    std::fill(b.clut4_cpu.begin(), b.clut4_cpu.end(), u8(0));
     b.high_byte_gpu.reset();
     b.patch.blocks.clear();
     b.clut_cpu = 0xFFFF;

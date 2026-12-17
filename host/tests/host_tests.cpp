@@ -4378,6 +4378,139 @@ void GenericNativeCpuAndDirectBatch() {
     Check(got_native, "Gs::Native delivers DirectBatch payload with tag PRIM");
 }
 
+#if PS2HOST_VULKAN
+// Regression test for partial-block 4-bit CLUT uploads (8x2 PSMCT32/16) and
+// 8-bit CLUT uploads (16x16 PSMCT32, 4 blocks) into VRAM blocks previously
+// written back from a GPU render target (kGpuNewer): LoadClut must read the
+// CPU-uploaded CLUT on the CPU side so texture_pack::SetOverride replacements
+// apply instead of falling back to the unreplaced GPU-held decode path, while
+// still reading GPU-rendered CLUTs when no CPU CLUT upload overwrote them.
+void GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement() {
+    using namespace ps2host::gs;
+    namespace tp = ps2host::texture_pack;
+
+    std::string error;
+    if (!ps2host::StartGpuRenderer(&error, ps2host::GpuMode::Primary, false)) return;
+
+    Gs& g = TheGs();
+    g.WriteRegister(0x18, 0);               // XYOFFSET_1 = (0, 0)
+    g.WriteRegister(0x47, 0);               // TEST_1: off
+    g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+
+    auto upload_rect = [&](u32 bp, u32 bw, u32 psm, u32 w, u32 h, const std::vector<u32>& pixels) {
+        std::vector<u32> stream;
+        auto qword = [&](u64 low, u64 high) {
+            stream.insert(stream.end(), {u32(low), u32(low >> 32), u32(high), u32(high >> 32)});
+        };
+        const u32 qwords = u32((pixels.size() + 3u) / 4u);
+        qword(4 | u64(1) << 60, 0xE);
+        qword(u64(bp) << 32 | u64(bw) << 48 | u64(psm) << 56, 0x50);
+        qword(0, 0x51);
+        qword(u64(w) | u64(h) << 32, 0x52);
+        qword(0, 0x53);
+        qword(u64(qwords) | u64(2) << 58, 0);
+        stream.insert(stream.end(), pixels.begin(), pixels.end());
+        while (stream.size() % 4u != 0u) stream.push_back(0u);
+        g.Words(3, stream.data(), u32(stream.size()));
+    };
+
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | (u64(y) << 4) << 16; };
+
+    // 1. Render a 16-bit GPU target at fbp=0x1DA (blocks [0x3B40..0x3D40)) with
+    //    a solid blue-ish color so WriteBack marks block 0x3C8C..0x3C93 kGpuNewer.
+    const u32 rt_fbp = 0x1DAu;
+    const u32 cbp4 = 0x3C8Cu;
+    const u32 cbp8 = 0x3CA0u;
+    const u32 cbp_gpu = 0x3B40u;            // untouched by CPU CLUT upload
+    g.WriteRegister(0x4C, u64(rt_fbp) | (u64(4) << 16) | (u64(PSMCT16) << 24));
+    g.WriteRegister(0x40, (u64(255) << 16) | (u64(255) << 48));
+    g.WriteRegister(0x00, 6ull);            // untextured sprite
+    g.WriteRegister(0x01, 0x80F82010ull);   // R=0x10, G=0x20, B=0xF8
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x05, xy(256, 256));
+
+    // 2. Upload a 64x64 PSMT4 texture at tbp=0x2CB0 (all texel index 1) and an
+    //    8x2 PSMCT32 4-bit CLUT at cbp=0x3C8C (inside the kGpuNewer target!).
+    const u32 tbp4 = 0x2CB0u;
+    std::vector<u32> tex4_words(64u * 64u / 8u, 0x11111111u);
+    upload_rect(tbp4, 2, PSMT4, 64, 64, tex4_words);
+
+    std::vector<u32> clut4_words(16u, 0x800000FFu);  // solid red in original CLUT
+    upload_rect(cbp4, 1, PSMCT32, 8, 2, clut4_words);
+
+    // Register a solid-green override for this exact PSMT4 texture+CLUT hash.
+    const u64 tex0_4 = u64(tbp4) | (u64(2) << 14) | (u64(PSMT4) << 20) | (u64(6) << 26) | (u64(6) << 30) |
+                       (u64(1) << 34) | (u64(1) << 35) | (u64(cbp4) << 37) | (u64(PSMCT32) << 51) | (u64(1) << 61);
+    std::array<u32, 256> clut4_full{};
+    for (int i = 0; i < 16; ++i) clut4_full[i] = clut4_words[i];
+    const tp::Name name4 = tp::NameOf(g.memory, tex0_4, 5ull, 0ull, clut4_full.data());
+    auto green_img = tp::MakeImage(std::vector<u32>(64u * 64u, 0x8000FF00u), 64, 64);
+    Check(tp::SetOverride(name4.Text(), green_img), "SetOverride registers 4-bit test replacement");
+
+    // Draw the 4-bit texture into display target fbp=0 (64x64 CT32) and read back.
+    const u32 disp_fbp = 0u;
+    g.WriteRegister(0x4C, u64(disp_fbp) | (u64(1) << 16) | (u64(PSMCT32) << 24));
+    g.WriteRegister(0x40, (u64(63) << 16) | (u64(63) << 48));
+    g.WriteRegister(0x08, 5ull);            // CLAMP_1 = CLAMP
+    g.WriteRegister(0x06, tex0_4);
+    g.WriteRegister(0x00, 6ull | (1ull << 4) | (1ull << 8));  // textured UV sprite
+    g.WriteRegister(0x01, 0x80808080ull);
+    g.WriteRegister(0x03, (u64(0) << 4) | (u64(0) << 20));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x03, (u64(64) << 4) | (u64(64) << 20));
+    g.WriteRegister(0x05, xy(64, 64));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0, 64, false);
+    const u32 px4 = g.memory.Read(0, 1, 16, 16, PSMCT32);
+    Check(((px4 >> 8) & 0xFFu) > 200u && (px4 & 0xFFu) < 40u,
+          "4-bit CLUT uploaded over kGpuNewer target still applies texture override");
+
+    // 3. Upload a 64x64 PSMT8 texture and a 16x16 PSMCT32 8-bit CLUT (4 blocks
+    //    cbp8..cbp8+3) while cbp8+4..cbp8+7 remain kGpuNewer, and verify override.
+    const u32 tbp8 = 0x2D00u;
+    std::vector<u32> tex8_words(64u * 64u / 4u, 0x01010101u);
+    upload_rect(tbp8, 2, PSMT8, 64, 64, tex8_words);
+    std::vector<u32> clut8_words(256u, 0x800000FFu);  // solid red
+    upload_rect(cbp8, 1, PSMCT32, 16, 16, clut8_words);
+
+    const u64 tex0_8 = u64(tbp8) | (u64(2) << 14) | (u64(PSMT8) << 20) | (u64(6) << 26) | (u64(6) << 30) |
+                       (u64(1) << 34) | (u64(1) << 35) | (u64(cbp8) << 37) | (u64(PSMCT32) << 51) | (u64(1) << 61);
+    std::array<u32, 256> clut8_full{};
+    for (int i = 0; i < 256; ++i) clut8_full[i] = clut8_words[i];
+    const tp::Name name8 = tp::NameOf(g.memory, tex0_8, 5ull, 0ull, clut8_full.data());
+    auto cyan_img = tp::MakeImage(std::vector<u32>(64u * 64u, 0x80FFFF00u), 64, 64);
+    Check(tp::SetOverride(name8.Text(), cyan_img), "SetOverride registers 8-bit test replacement");
+
+    g.WriteRegister(0x06, tex0_8);
+    g.WriteRegister(0x03, (u64(0) << 4) | (u64(0) << 20));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x03, (u64(64) << 4) | (u64(64) << 20));
+    g.WriteRegister(0x05, xy(64, 64));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0, 64, false);
+    const u32 px8 = g.memory.Read(0, 1, 16, 16, PSMCT32);
+    Check(((px8 >> 8) & 0xFFu) > 200u && ((px8 >> 16) & 0xFFu) > 200u && (px8 & 0xFFu) < 40u,
+          "8-bit CLUT (4 blocks) adjacent to kGpuNewer blocks still applies texture override");
+
+    // 4. Sampling a 4-bit CLUT at cbp_gpu (still purely GPU-rendered in PSMCT16,
+    //    never overwritten by a CPU CLUT transfer) must read the GPU-drawn blue.
+    const u64 tex0_gpu = u64(tbp4) | (u64(2) << 14) | (u64(PSMT4) << 20) | (u64(6) << 26) | (u64(6) << 30) |
+                         (u64(1) << 34) | (u64(1) << 35) | (u64(cbp_gpu) << 37) | (u64(PSMCT16) << 51) | (u64(1) << 61);
+    g.WriteRegister(0x06, tex0_gpu);
+    g.WriteRegister(0x03, (u64(0) << 4) | (u64(0) << 20));
+    g.WriteRegister(0x05, xy(0, 0));
+    g.WriteRegister(0x03, (u64(64) << 4) | (u64(64) << 20));
+    g.WriteRegister(0x05, xy(64, 64));
+    g.Finish();
+    if (g.on_memory) g.on_memory(0, 64, false);
+    const u32 px_gpu = g.memory.Read(0, 1, 16, 16, PSMCT32);
+    Check(((px_gpu >> 16) & 0xFFu) > 200u && (px_gpu & 0xFFu) < 40u,
+          "GPU-rendered CLUT without CPU overwrite still reads GPU-drawn colors");
+
+    tp::ClearOverrides();
+}
+#endif
+
 int main() {
     DiscSha256AndVerifyBoot();
     HighFpsCapsAndUnlocked();
@@ -4505,6 +4638,9 @@ int main() {
         Check(!ps2host::HasCustomLauncher(), "SetCustomLauncher({}) clears launcher");
     }
     Vif1WorkerOrdersBurstCleanly();
+#if PS2HOST_VULKAN
+    GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
+#endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

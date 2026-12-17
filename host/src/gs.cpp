@@ -568,7 +568,7 @@ void Gs::LoadClut(u64 tex0) {
     Finish();                                   // the CLUT may have been drawn
     ++clut_loads_;
     if (on_clut_load && on_clut_load(tex0, texa_)) return;
-    if (on_memory) on_memory(cbp, cbp + 8, false);
+    if ((!on_clut_load || Bits(tex0, 55, 1)) && on_memory) on_memory(cbp, cbp + 8, false);
     auto clut = std::make_shared<std::array<u32, 256>>(*clut_);
     const bool eight = psm == PSMT8 || psm == PSMT8H;
     const u32 count = eight ? 256 : 16;
