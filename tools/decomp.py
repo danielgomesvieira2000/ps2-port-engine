@@ -971,6 +971,25 @@ def main(argv=None) -> int:
         original[func["addr"]] = against_original(
             func, machine, library, returns[func["addr"]],
             constant_pool(image, section.addr, func), seeds)
+    # The null global pointers seeded for testing are found by running every
+    # function of the check, so a larger check seeds more of them, and a seed
+    # one function needs can make another's original trap or loop. A function
+    # the shared memory cannot run is tried again on memory prepared for it
+    # alone - what checking just that function (--only) gives.
+    if len(functions) > 1:
+        for func in functions:
+            if not original[func["addr"]].startswith("untestable"):
+                continue
+            alone = Machine.from_elf(elf)
+            testplan.prepare_test_memory(alone, database, image, section.addr, [func])
+            library.machine = alone
+            try:
+                retry = against_original(func, alone, library, returns[func["addr"]],
+                                         constant_pool(image, section.addr, func), seeds)
+            finally:
+                library.machine = machine
+            if not retry.startswith("untestable"):
+                original[func["addr"]] = retry + " [memory prepared for it alone]"
 
     parameters, unknown = exact_parameters(database, image, section.addr)
     targets = set()
