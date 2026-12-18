@@ -597,9 +597,18 @@ def _loop_test(lines, k):
 _FLIP = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
 
 
+def _floating(condition: str) -> bool:
+    """Whether a comparison's operands are floats: an FPU register or a Float."""
+    return bool(re.search(r"\bf\d+\b|\bFloat\b|\bToFloat\b", condition))
+
+
 def negate(condition: str) -> str:
     """The opposite condition, spelled as plainly as it safely can be."""
     match = re.match(r"^([^ ()]*(?:\([us]64\)[^ ()]+)?) (==|!=|<|>=|>|<=) ([^ ()]+)$", condition)
+    # A float comparison is false both ways for a NaN, so `!(a < b)` is not
+    # `a >= b`; only == and != flip safely.
+    if match and match.group(2) not in ("==", "!=") and _floating(condition):
+        match = None
     if match:
         return "%s %s %s" % (match.group(1), _FLIP[match.group(2)], match.group(3))
     if condition.startswith("!(") and _closing(condition, 1) == len(condition) - 1:
