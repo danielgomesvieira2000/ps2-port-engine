@@ -16,6 +16,10 @@ service,name
 0x15,_DisableIntc
 0x16,_EnableDmac
 0x17,_DisableDmac
+0x18,SetAlarm
+0x19,ReleaseAlarm
+-0x1E,iSetAlarm
+-0x1F,iReleaseAlarm
 0x20,CreateThread
 0x21,DeleteThread
 0x22,StartThread

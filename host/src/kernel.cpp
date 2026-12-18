@@ -70,7 +70,8 @@ const Service kServices[] = {
     {0x10, "AddIntcHandler"}, {0x11, "RemoveIntcHandler"},
     {0x12, "AddDmacHandler"}, {0x13, "RemoveDmacHandler"},
     {0x14, "_EnableIntc"}, {0x15, "_DisableIntc"}, {0x16, "_EnableDmac"},
-    {0x17, "_DisableDmac"}, {0x20, "CreateThread"}, {0x21, "DeleteThread"},
+    {0x17, "_DisableDmac"}, {0x18, "SetAlarm"}, {0x19, "ReleaseAlarm"},
+    {0x1E, "iSetAlarm"}, {0x1F, "iReleaseAlarm"}, {0x20, "CreateThread"}, {0x21, "DeleteThread"},
     {0x22, "StartThread"}, {0x23, "ExitThread"}, {0x24, "ExitDeleteThread"},
     {0x25, "TerminateThread"}, {0x29, "ChangeThreadPriority"},
     {0x2B, "RotateThreadReadyQueue"}, {0x2F, "GetThreadId"},
@@ -171,7 +172,8 @@ void KernelSyscall(lifted::Context& c) {
             // iReleaseAlarm, and their timer 3 handler at 0x12C) with code that
             // drives the kernel's own interrupt dispatch. The host keeps those
             // calls: its alarms are the same API, run by its own scheduler.
-            if (Arg(c, 0) >= 0xFC && Arg(c, 0) <= 0xFF) {
+            if ((Arg(c, 0) >= 0xFC && Arg(c, 0) <= 0xFF) || Arg(c, 0) == 0x18 || Arg(c, 0) == 0x19 ||
+                Arg(c, 0) == 0x1E || Arg(c, 0) == 0x1F) {
                 char text[160];
                 std::snprintf(text, sizeof text, "kernel: the program's patch of syscall 0x%02X is not "
                               "installed: the host's alarms stand", unsigned(Arg(c, 0)));
