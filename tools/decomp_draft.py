@@ -39,9 +39,22 @@ registers as locals, the callee-saved saves elided, temporaries folded):
 * **Memory** is `Load<T>` and `Store`; **floats** are `Float`s with the EE's
   arithmetic; a function with a stack frame allocates it with `Frame`, so
   locals whose address is passed on are where the original had them.
-* **Loops** tick (`LoopTick`) where the lifted form's loop heads do.
+* **A register kept across a call**: one the function reads after a call
+  without passing it is read back from the context (`a3 = c.r[7];`), the
+  callee may have left it as it was - and where the function set it since the
+  context last had it, it goes into the context before the call
+  (`c.r[7] = a3;`). $v0 likewise, when the callee leaves $v0 alone.
+* **Loops** tick (`LoopTick`) exactly where the form the port ships does
+  (src/lifted): laid out as its structured form was (the same blocks copied,
+  the same gotos backward), or - its plain form, a function with a jump table
+  - first thing in each block a backward branch lands on.
+* **Jump tables** (a jr through a register): a `switch` on the target to
+  gotos, the cases what the image's words and the function's address
+  constants name; first `if (target <= jr) LoopTick(c, target)`, as the lifted
+  form ticks; a target outside the function is a tail transfer through the
+  pointer, one inside it that nothing names stops the run (lifted::Trap).
 
-What it refuses, saying why: a jump table, a linking branch, a jump into a
+What it refuses, saying why: a linking branch, a jump into a
 delay slot (the structured form's own refusals), a tail transfer into the
 middle of another function, VU0 or 128-bit register state, a syscall, a frame
 that grows other than at the entry. Struct types are not recovered here yet:
@@ -958,6 +971,7 @@ class Program:
         self.address_taken = found.address_taken
         self.names = {}
         self._called = None
+        self._shipped = None
         for g in (game.base, game):
             if g is None:
                 continue
@@ -970,6 +984,13 @@ class Program:
                     self.strings.update({e["addr"]: e["text"] for e in base_db.get("strings", ())})
                 except Exception:
                     pass
+
+    def shipped(self, address):
+        """The function as the port ships it (src/lifted), or None."""
+        if self._shipped is None:
+            import decomp as decomp_tool
+            self._shipped = decomp_tool.shipped_forms(self.game, list(self.functions))
+        return self._shipped.get(address)
 
     def has_callers(self, address):
         if self._called is None:
@@ -989,6 +1010,267 @@ def constant_name(name):
     if name.startswith("func_"):
         return "k_%s" % name[5:]
     return "k" + name[0].upper() + name[1:]
+
+
+# ---- jump tables -----------------------------------------------------------------
+#
+# A `jr` through a register other than $ra is a block of its own kind,
+# "switch": its successors are the places in the function a table (or an
+# address constant) names - lift.jump_targets' superset - and the draft writes
+# it as the lifted form runs it: the register read, the delay slot, a tick when
+# the jump goes backward, then a goto to the case; a target outside the
+# function is a tail transfer through a pointer, and one inside it that no
+# table names stops the run (lifted::Trap) rather than going a wrong way.
+
+_PLAIN_SUCCESSORS = structure._successors
+
+
+def _successors_with_cases(block, blocks):
+    out = _PLAIN_SUCCESSORS(block, blocks)
+    for target in getattr(block, "cases", ()):
+        if target in blocks and target not in out:
+            out.append(target)
+    return out
+
+
+# Only blocks the draft makes carry `cases`: for every other block (and every
+# other user of structure.py in this process) nothing changes.
+structure._successors = _successors_with_cases
+
+
+def jump_cases(program, code, start):
+    """The function's own addresses a jr through a register may reach: words of
+    the image that point at one of its instructions (its tables), and the
+    address constants it builds - not its calls' return points or its entry,
+    which jump_targets adds for the lifted form's sake, unless a word names
+    them."""
+    import bisect
+    addresses = {ins.addr for ins in code}
+    low, high = min(addresses), max(addresses) + 4
+    words = lift._pointer_words(program.image, program.base)
+    named = {w for w in words[bisect.bisect_left(words, low):bisect.bisect_left(words, high)]
+             if w in addresses}
+    returns = {ins.addr + 8 for ins in code if ins.is_call}
+    found = lift.jump_targets(program.image, program.base, code)
+    return sorted(t for t in found if t in named or (t not in returns and t != start))
+
+
+def draft_blocks(program, code, start, end, ranges):
+    """structure._blocks, with a jr through a register a "switch" block (its
+    `jr` address, the register `reg` and the `cases` it may go to) where that
+    refuses a jump table."""
+    jumps = [ins for ins in code if ins.has_delay_slot and ins.mnemonic == "jr" and ins.rs != 31]
+    if not jumps:
+        return structure._blocks(code, start, end, ranges)
+    inside = lambda address: any(first <= address < last for first, last in ranges)
+    by_address = {ins.addr: ins for ins in code}
+    for ins in jumps:
+        slot = by_address.get(ins.addr + 4)
+        if slot is None or structure._written_gpr(slot) == ins.rs:
+            raise Refused("a jump table whose delay slot changes the jump's register")
+    cases = [t for t in jump_cases(program, code, start) if inside(t)]
+    leaders = {start} | {first for first, _last in ranges} | set(cases)
+    for ins in code:
+        if ins.has_delay_slot:
+            if ins.mnemonic in ("bltzal", "bgezal", "bltzall", "bgezall"):
+                raise Refused("linking branch")
+            if not ins.is_call and ins.mnemonic not in ("jr", "jalr") and inside(ins.target):
+                leaders.add(ins.target)
+            if not ins.is_call:
+                leaders.add(ins.addr + 8)
+    slots = {ins.addr + 4 for ins in code if ins.has_delay_slot}
+    if leaders & slots:
+        raise Refused("a jump lands in a delay slot")
+    leaders = sorted(a for a in leaders if inside(a))
+    blocks = {}
+    for i, first in enumerate(leaders):
+        block = structure.Block(first)
+        piece_end = next(last for f, last in ranges if f <= first < last)
+        limit = min(leaders[i + 1], piece_end) if i + 1 < len(leaders) else piece_end
+        address = first
+        while address < limit:
+            ins = by_address[address]
+            if not ins.has_delay_slot:
+                block.code.append(lift.statement(ins))
+                address += 4
+                continue
+            slot = lift.statement(by_address[address + 4])
+            m = ins.mnemonic
+            after = address + 8
+            link = "c.r[31] = 0x%08Xull;" % after
+            if m == "jal":
+                block.code += [slot, link, "lifted::Call(c, 0x%08Xu);" % ins.target]
+                address = after
+                continue
+            if m == "jalr":
+                block.code += ["{ u32 target = (u32)%s;" % lift._r(ins.rs), slot, link,
+                               "lifted::Call(c, target); }"]
+                address = after
+                continue
+            block.slot = slot
+            if m == "jr" and ins.rs != 31:
+                block.kind = "switch"
+                block.jr, block.reg, block.cases = address, GPRS[ins.rs], cases
+            elif m == "jr":
+                block.kind = "return"
+            elif m in ("j", "b"):
+                if inside(ins.target):
+                    block.kind, block.next = "jump", ins.target
+                else:
+                    block.kind, block.tail = "tail", ins.target
+            else:
+                block.kind = "cond"
+                block.condition = lift._CONDITIONS[m] % {"a": lift._r(ins.rs), "b": lift._r(ins.rt)}
+                block.likely = m.endswith("l")
+                block.taken = ins.target
+                block.next = after
+            address = after
+            break
+        else:
+            block.next = limit
+        blocks[first] = block
+    return blocks
+
+
+# ---- ticks -----------------------------------------------------------------------
+#
+# The check compares the draft's loop ticks with the form the port ships
+# (src/lifted): the structured form where that verified, ticking at its loops'
+# heads and on the gotos it writes backward - which depend on how its emitter
+# laid the function out, and that on the size of each block it saw - else the
+# plain lifted form, ticking whenever a backward branch's target is reached.
+# The draft does the same: laid out with the shipped form's block sizes, or a
+# tick at the entry of each block the plain form ticks at.
+
+_SHIPPED_FORMS = (dict(elide=True, readable=True), dict(elide=True), dict(elide=False))
+_TICK_SKELETON = re.compile(r"Tick\(c,0x([0-9A-F]{8})u?\)|\bL_([0-9A-F]{8}):|goto L_([0-9A-F]{8})")
+
+
+def tick_skeleton(text):
+    """The ticks, labels and gotos of a function, in order: what its layout is,
+    as far as ticking goes."""
+    out = []
+    for line in text.splitlines():
+        for m in _TICK_SKELETON.finditer(line):
+            if m.group(1):
+                out.append(("goto tick" if "goto" in line else "tick", m.group(1)))
+            elif m.group(2):
+                out.append(("label", m.group(2)))
+            else:
+                out.append(("goto", m.group(3)))
+    return out
+
+
+def shipped_layout(program, func, code, ranges):
+    """("plain", {addresses it ticks at}), ("structured", {block: (statements,
+    has a delay slot)} as its emitter saw them), or (None, None) when the
+    shipped form is not found or not reproduced."""
+    text = program.shipped(func["addr"])
+    if text is None:
+        return None, None
+    if "auto out = " not in text:
+        return "plain", {int(a, 16) for a in
+                         re.findall(r"^\s*lifted::Tick\(c, 0x([0-9A-F]{8})u\);$", text, re.M)}
+    start, end = func["addr"], func["end"]
+    chunks = tuple(func.get("chunks", ()))
+    want = tick_skeleton(text)
+    for options in _SHIPPED_FORMS:
+        try:
+            again = structure.structure_function(program.image, program.base, start, end,
+                                                 strings=program.strings, chunks=chunks, **options)
+        except lift.Refused:
+            continue
+        if tick_skeleton(again) != want:
+            continue
+        # The blocks as structure_function had them when it laid them out.
+        blocks = structure._blocks(code, start, end, ranges)
+        if options.get("readable"):
+            slots = structure._save_slots(code, start)
+            elide = options["elide"] and slots is not None
+            elide = elide and not any(
+                b.kind == "tail" or (b.taken is not None and b.taken not in blocks)
+                or (b.next is not None and b.next not in blocks and b.kind != "return")
+                for b in blocks.values())
+            structure._prepare_readable(blocks, elide, slots)
+        return "structured", {a: (len([s for s in b.code if s]), bool(b.slot))
+                              for a, b in blocks.items()}
+    return None, None
+
+
+class DraftEmitter(structure._Emitter):
+    """structure's emitter, laying the function out as the shipped form's did
+    (`sizes`: its blocks' statement counts, which decide what is copied and
+    what is emitted at a loop's exit), and writing a switch block with
+    `render_switch(block, pad)`."""
+
+    def __init__(self, blocks, start, end, sizes=None, render_switch=None):
+        self.sizes = sizes
+        self.render_switch = render_switch
+        super().__init__(blocks, start, end)
+        if any(b.kind == "switch" for b in blocks.values()):
+            # A switch can leave the function (a target outside it): its block
+            # reaches the exit too, for the post-dominators.
+            reachable = set(self.order)
+            exit_node = "exit"
+            rsuccs = {exit_node: []}
+            for a in reachable:
+                rsuccs.setdefault(a, [])
+                outs = list(self.succs[a])
+                if not outs or blocks[a].kind in ("return", "tail", "switch") or (
+                        blocks[a].kind in ("fall", "cond") and blocks[a].next not in blocks):
+                    outs = outs + [exit_node]
+                for s in outs:
+                    rsuccs.setdefault(s, []).append(a)
+            rorder = structure._reverse_postorder(exit_node, rsuccs)
+            rpred = {n: [] for n in rorder}
+            for n in rorder:
+                for s in rsuccs.get(n, []):
+                    if s in rpred:
+                        rpred[s].append(n)
+            self.ipdom = structure._dominators(rorder, rpred, exit_node)
+
+    def _size(self, node):
+        if self.sizes is not None and node in self.sizes:
+            return self.sizes[node]
+        block = self.blocks[node]
+        return len([s for s in block.code if s]), bool(block.slot)
+
+    def _duplicable(self, node):
+        block = self.blocks.get(node)
+        if block is None or node in self.headers or self.copies_left <= 0:
+            return False
+        if self._size(node)[0] > 6 or block.kind == "cond":
+            return False
+        self.copies_left -= 1
+        return True
+
+    def _returns_soon(self, node, budget=6):
+        block = self.blocks.get(node)
+        if block is None or node in self.headers:
+            return False
+        statements, slot = self._size(node)
+        size = statements + (1 if slot else 0)
+        if size > budget:
+            return False
+        if block.kind in ("return", "tail"):
+            return True
+        if block.kind in ("fall", "jump") and block.next in self.blocks:
+            return self._returns_soon(block.next, budget - size)
+        return False
+
+    def _chain(self, node, stop, loops, depth, copy=False):
+        block = self.blocks[node]
+        if block.kind != "switch":
+            return super()._chain(node, stop, loops, depth, copy)
+        pad = "    " * depth
+        self.emitted.add(node)
+        lines = [] if copy else ["@L_%08X" % node]
+        lines += [pad + s for s in block.code if s]
+        if block.slot:
+            lines.append(pad + block.slot)
+        self.labels.update(t for t in block.cases if t in self.blocks)
+        lines += self.render_switch(block, pad)
+        return lines, None
 
 
 # ---- one function --------------------------------------------------------------
@@ -1020,9 +1302,22 @@ def draft(program, address, constants):
         words = struct_module.unpack_from("<%dI" % ((last - first) // 4), image, first - base)
         code += [DISASM.decode(word, first + 4 * i) for i, word in enumerate(words)]
     try:
-        blocks = structure._blocks(code, start, end, ranges)
+        blocks = draft_blocks(program, code, start, end, ranges)
     except lift.Refused as exc:
         raise Refused(str(exc))
+    switches = [b for b in blocks.values() if b.kind == "switch"]
+    layout, layout_info = shipped_layout(program, func, code, ranges)
+    if switches and layout is None:
+        # Lifted afresh, a function with a jump table is the plain form (the
+        # structured one refuses it): it ticks at its backward branches' targets.
+        layout, layout_info = "plain", {
+            ins.target for ins in code
+            if ins.has_delay_slot and not ins.is_call and ins.mnemonic not in ("jr", "jalr")
+            and any(f <= ins.target < l for f, l in ranges) and ins.target <= ins.addr}
+    if switches and layout != "plain":
+        raise Refused("a jump table, and no plain lifted form shipped to tick as")
+    if layout == "plain" and any(a not in blocks for a in layout_info):
+        raise Refused("the lifted form ticks where the draft has no block")
     slots = save_slots(code)
     if slots is None:
         raise Refused("it changes a callee-saved register it does not save")
@@ -1078,6 +1373,8 @@ def draft(program, address, constants):
                 block.slot = ""
         if block.condition:
             block.condition = finish(block.condition)
+    for block in switches:
+        gprs.add(GPRS.index(block.reg))
     sizes = {(1 << 32) - v for v in frame if v & 0x80000000}
     releases = {v for v in frame if not v & 0x80000000}
     if len(sizes) > 1 or (sizes and releases - sizes):
@@ -1108,6 +1405,11 @@ def draft(program, address, constants):
         args = list(ARG_GPRS[:max(ints) + 1]) if ints else []
         args += list(ARG_FPRS[:max(floats) + 1]) if floats else []
         return args
+
+    def switch_use(block):
+        """What a switch block's end reads: the jump's register, and the
+        arguments a tail transfer through it passes."""
+        return ("USE", None, [block.reg] + call_args(None))
 
     callees = set()
     for block in blocks.values():
@@ -1174,13 +1476,25 @@ def draft(program, address, constants):
     returned = {"int": {"v0"}, "float": {"f0"}, "void": set()}[returns]
 
     # Liveness: a call reads its arguments and sets what a callee may set.
+    # A callee that leaves $v0 alone (calls.preserves_v0): what the function
+    # had there before the call it has after it - the call does not set it.
+    by_constant = {name: target for target, name in constants.items()}
+
+    def call_defs(target):
+        if target is not None and target in program.preserves_v0:
+            return set(CALLER_SAVED) - {"v0"}
+        return set(CALLER_SAVED)
+
     def uses_defs(s):
         if isinstance(s, tuple):
-            return set(s[2]) | ({"target"} if s[1] is None else set()), set(CALLER_SAVED)
+            if s[0] == "USE":
+                return set(s[2]), set()
+            return set(s[2]) | ({"target"} if s[1] is None else set()), call_defs(s[1])
         m = _INVOKE.match(s)
         if m:
+            callee = split_arguments(m.group(3))[1:2]
             return liveness.names(m.group(3)) | ({"target"} if "target" in m.group(3) else set()), \
-                set(CALLER_SAVED)
+                call_defs(by_constant.get(callee[0]) if callee else None)
         m = _CAPTURE.match(s)
         if m:
             return set(), {m.group(1)}
@@ -1202,6 +1516,8 @@ def draft(program, address, constants):
                 seq.append(b.slot)
             if b.kind == "return":
                 seq.append("leave(); return;")
+            elif b.kind == "switch":
+                seq.append(switch_use(b))
             elif b.kind == "tail" or (b.next is not None and b.next not in blocks
                                       and b.kind in ("fall", "jump", "cond")) or (
                     b.taken is not None and b.taken not in blocks):
@@ -1245,21 +1561,72 @@ def draft(program, address, constants):
             tail.append(block.slot)
         if block.kind == "return":
             tail.append("leave(); return;")
+        elif block.kind == "switch":
+            tail.append(switch_use(block))
         for s in reversed(seq_after + tail):
             su, sd = uses_defs(s)
             live_now = (live_now - sd) | su
         return live_now
 
+    # The caller-saved registers whose local may differ from the context's: set
+    # by the function itself since the context last had them (the entry, a
+    # call that passed them or after which they were read back).
+    context_gprs = set(GPRS) & set(CALLER_SAVED)
+
+    def dirty_after(s, dirty):
+        if isinstance(s, tuple):
+            return dirty - context_gprs
+        for piece in split_statements(s):
+            m = re.match(r"^(\w+) = ", piece)
+            if _CAPTURE.match(piece):
+                dirty = dirty - {m.group(1)}
+            elif m and m.group(1) in context_gprs:
+                dirty = dirty | {m.group(1)}
+            dirty = dirty | (liveness.outputs(piece) & context_gprs)
+        return dirty
+
+    dirty_in = {a: set() for a in blocks}
+    changed = True
+    while changed:
+        changed = False
+        for a, b in blocks.items():
+            d = set(dirty_in[a])
+            for s in b.code + ([b.slot] if b.slot else []):
+                d = dirty_after(s, d)
+            for t in succs[a]:
+                if not d <= dirty_in[t]:
+                    dirty_in[t] |= d
+                    changed = True
+
     for a, block in blocks.items():
         new = []
+        dirty = set(dirty_in[a])
         for i, s in enumerate(block.code):
+            before, dirty = dirty, dirty_after(s, dirty)
             if not isinstance(s, tuple):
                 new.append(s)
                 continue
             _k, target, args = s
             after = captures_after(block, i, live[a] if block.kind != "tail" else set())
-            if target is not None and target in program.preserves_v0:
+            kept = []
+            if target is not None and target in program.preserves_v0 and "v0" in after:
+                # The callee leaves $v0 alone and the function reads it after
+                # the call: what it had there goes into the context, and is read
+                # back after (so a callee that does set it, as the check's
+                # stand-ins do, is read as the lifted form reads it).
                 after.discard("v0")
+                kept = ["v0"]
+                if "v0" in before:
+                    new.append("{ c.r[2] = v0; }")
+            elif target is not None and target in program.preserves_v0:
+                after.discard("v0")
+            # Any other register read from the context after the call, which the
+            # function set itself and does not pass: a callee may leave it as it
+            # was (0x0068FA90's keeps the block in $a3 across one), so what the
+            # function had there goes into the context first.
+            for r in sorted(after & before):
+                if r not in args and r != "v0":
+                    new.append("{ c.r[%d] = %s; }" % (GPRS.index(r), r))
             if target is not None and target not in constants:
                 constants[target] = constant_name(program.name_of(target))
             callee = constants[target] if target is not None else "target"
@@ -1274,7 +1641,7 @@ def draft(program, address, constants):
                 after.discard("f0")
             else:
                 text = "Invoke(%s);" % call_text
-            for r in sorted(after & set(CALLER_SAVED)):
+            for r in kept + sorted(after & set(CALLER_SAVED)):
                 if r.startswith("f"):
                     extra.append("%s = Float::Bits(c.f[%s]);" % (r, r[1:]))
                 elif r in ("hi", "lo", "fcc"):
@@ -1298,6 +1665,8 @@ def draft(program, address, constants):
             after |= returned
         elif block.kind == "tail":
             after |= set(call_args(block.tail)) | returned
+        elif block.kind == "switch":
+            after |= set(switch_use(block)[2])
         block.code, block.condition = liveness.fold(block.code, block.condition,
                                                     after, synced, returned, later)
     for _round in range(4):
@@ -1315,6 +1684,8 @@ def draft(program, address, constants):
                 tail.append("leave(); return;")
             elif block.kind == "tail":
                 tail.append(("CALL", block.tail, call_args(block.tail)))
+            elif block.kind == "switch":
+                tail.append(switch_use(block))
             for s in reversed(tail):
                 su, sd = uses_defs(s)
                 live_now = (live_now - sd) | su
@@ -1340,8 +1711,17 @@ def draft(program, address, constants):
             for piece in split_statements(s):
                 for r in set(re.findall(r"\b(%s) = " % liveness.REGISTER, piece)) | liveness.outputs(piece):
                     defs.setdefault(r, []).append((s, piece))
+    # Not one read where no statement's text names it: the result, a tail
+    # transfer's arguments, a switch's register.
+    read_unwritten = set(returned)
+    for b in blocks.values():
+        if b.kind == "switch":
+            read_unwritten |= set(switch_use(b)[2])
+        for t in (b.tail, b.taken, b.next):
+            if t is not None and t not in blocks:
+                read_unwritten |= set(call_args(t))
     for r, found in defs.items():
-        if len(found) != 1 or r in live_in[start] or r == "sp":
+        if len(found) != 1 or r in live_in[start] or r == "sp" or r in read_unwritten:
             continue
         whole, piece = found[0]
         m = re.match(r"^(\w+) = (0x[0-9A-F]+ull|\d+);(?:  /\*.*\*/)?$", piece)
@@ -1381,6 +1761,8 @@ def draft(program, address, constants):
     for s in statements + [b.condition for b in blocks.values() if b.condition]:
         used |= liveness.names(s)
     used |= set(params) | set(fparams) | set(from_context)
+    for block in switches:
+        used |= set(switch_use(block)[2])
     used.discard("sp")
     used.discard("ra")
     writer = Writer({}, program.strings, constants)
@@ -1431,6 +1813,13 @@ def draft(program, address, constants):
             m = _INVOKE.match(piece)
             if m:
                 out.append(write_invoke(m))
+                continue
+            m = re.match(r"^\{ c\.r\[(\d+)\] = (.+); \}$", piece)
+            if m:
+                # A register handed to a callee that leaves it alone: as an
+                # argument is placed, sign-extended where it is a word.
+                text = write_invoke(_INVOKE.match("Invoke(c, x, %s);" % m.group(2)))
+                out.append("c.r[%s] = %s;" % (m.group(1), text[len("Invoke(c, x, "):-2]))
                 continue
             m = re.match(r"^(\w+) = c\.r\[(\d+)\];$", piece)
             if m:
@@ -1501,11 +1890,47 @@ def draft(program, address, constants):
             except ParseError as exc:
                 raise Refused("a condition the draft cannot write: %s" % exc)
 
-    emitter = structure._Emitter(blocks, start, end)
+    def render_switch(block, pad):
+        """A jr through a register, as the lifted form runs it."""
+        value = "u32(%s)" % block.reg
+        cases = [t for t in block.cases if t in blocks]
+        out = [pad + "if (%s <= 0x%08Xu) LoopTick(c, %s);  // a jump backward" % (value, block.jr, value)]
+        if cases:
+            out.append(pad + "switch (%s) {" % value)
+            out += [pad + "case 0x%08Xu: goto L_%08X;" % (t, t) for t in cases]
+            out.append(pad + "default: break;")
+            out.append(pad + "}")
+        out.append(pad + "if (%s) lifted::Trap(%s);  // in this function, but no table names it"
+                   % (" || ".join("(%s >= 0x%08Xu && %s < 0x%08Xu)" % (value, f, value, l)
+                                  for f, l in ranges), value))
+        call_text = "c, %s%s" % (value, "".join(", " + x for x in call_args(None)))
+        if returns == "int":
+            out.append(pad + "return Invoke(%s);  // a tail transfer" % call_text)
+        elif returns == "float":
+            out.append(pad + "return InvokeFloat(%s);  // a tail transfer" % call_text)
+        else:
+            out.append(pad + "Invoke(%s); return;  // a tail transfer" % call_text)
+        return out
+
+    if layout == "plain":
+        # The plain form ticks wherever a backward branch lands, however it is
+        # reached: so does the draft, first thing in that block.
+        for head in sorted(layout_info):
+            blocks[head].code.insert(0, "LoopTick(c, 0x%08X);" % head)
+    emitter = DraftEmitter(blocks, start, end, layout_info if layout == "structured" else None,
+                           render_switch)
     body = emitter.emit(start, None, [], 1)
     for node in emitter.order:
         if node not in emitter.emitted:
             body += emitter.emit(node, None, [], 1)
+    if layout == "plain":
+        body = [line for line in body
+                if not re.match(r"^\s*lifted::Tick\(c, 0x[0-9A-F]{8}u\);$", line)]
+    else:
+        # As structure_function tidies it: loop_guards knows a loop's head by
+        # its `Tick(c, ` (and makes `while (C) { Tick; ...}` of it, which ticks
+        # only when C holds - as the shipped form does).
+        body = [line.replace("lifted::Tick(c, ", "Tick(c, ") for line in body]
     lines = []
     for line in body:
         if line.startswith("@L_"):
@@ -1519,8 +1944,9 @@ def draft(program, address, constants):
             continue
         lines.append(line)
     lines = structure.drop_empty_else(structure.hoist_delay_slots(lines))
-    lines = structure.tick_backward_gotos(structure.loop_guards(structure.loops_to_do_while(
-        structure.invert_empty_then(lines))))
+    lines = structure.loop_guards(structure.loops_to_do_while(structure.invert_empty_then(lines)))
+    if layout != "plain":
+        lines = structure.tick_backward_gotos(lines)
 
     result_type = {"int": "s32", "float": "Float", "void": "void"}[returns]
     result_value = {"int": "v0", "float": "f0", "void": ""}[returns]
@@ -1566,6 +1992,10 @@ def draft(program, address, constants):
 
     # The stack frame: its slots read as the frame's.
     text = "\n".join(final)
+    if layout == "structured" and tick_skeleton(text) != tick_skeleton(program.shipped(address)):
+        notes.append("its loop ticks are not laid out as the lifted form's: check them")
+    elif layout is None:
+        notes.append("no shipped lifted form to tick as: its loop ticks may differ")
     if frame_size:
         text = re.sub(r"\bsp \+ (0x[0-9A-F]+)u\b", r"frame.at(\1)", text)
         text = re.sub(r"(?<![\w.])sp\b(?!\s*=)", "frame.at(0)", text)
@@ -1721,6 +2151,8 @@ def set_on_return(blocks, start, returning, sets, register="v0", unread=False):
                     changed = True
     returns = [a for a, b in blocks.items() if b.kind == "return"]
     tails = [b for b in blocks.values() if b.kind == "tail"]
+    if any(b.kind == "switch" for b in blocks.values()):
+        return False        # a transfer through a table may leave with anything
     return bool(returns or tails) and all(transfer(blocks[a], state_in[a]) for a in returns) \
         and all(b.tail in returning or b.tail in sets for b in tails)
 
