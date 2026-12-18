@@ -2971,6 +2971,35 @@ void IopTimerInterruptsAtItsTarget() {
           "intrman: a handler released, once");
     Check(IopCall("timrman", 6, {id}) == 0 && s32(IopCall("timrman", 6, {id})) == -151,
           "timrman: a timer freed, once");
+
+    // SetTimerHandler + StartHardTimer (32-bit SYSCLOCK, 4167 us period as in AC2:AA FSIOPSND):
+    // advancing by one 16.67 ms frame must deliver all 4 ticks, not drop half.
+    {
+        const u64 base = ps2host::ClockNs();
+        ps2host::SetVirtualClock(true);
+        ps2host::AdvanceClock(base - 1'000'000'000);
+        const u32 sys_id = IopCall("timrman", 4, {1, 32, 1});         // AllocHardTimer(SYSCLOCK, 32, 1)
+        const u32 cmp = u32(4167ull * 36864000ull / 1000000ull);
+        const u32 h_code = vm.Allocate(64), h_state = h_code + 32;
+        const u32 h_insns[] = {0x8C880000u,    // lw    $t0, 0($a0)
+                               0x25080001u,    // addiu $t0, $t0, 1
+                               0xAC880000u,    // sw    $t0, 0($a0)
+                               0x03E00008u,    // jr    $ra
+                               0x8C820004u};   // lw    $v0, 4($a0) (next compare)
+        for (u32 i = 0; i < 5; ++i) vm.Write(h_code + 4 * i, h_insns[i], 4);
+        vm.Write(h_state, 0, 4);
+        vm.Write(h_state + 4, cmp, 4);
+        Check(IopCall("timrman", 20, {sys_id, cmp, h_code, h_state}) == 0, "timrman: SetTimerHandler");
+        Check(IopCall("timrman", 22, {sys_id, 1, 0, 1}) == 0, "timrman: SetupHardTimer");
+        Check(IopCall("timrman", 23, {sys_id}) == 0, "timrman: StartHardTimer");
+        ps2host::AdvanceClock(16'668'000);                            // 4 * 4167 us = 16.668 ms
+        Run(100000);
+        Check(vm.Read(h_state, 4) == 4, "timrman: SetTimerHandler catches up all 4 ticks in a frame");
+        IopCall("timrman", 24, {sys_id});
+        IopCall("timrman", 6, {sys_id});
+        vm.Free(h_code);
+        ps2host::LeaveVirtualClock();
+    }
     vm.Free(code);
 }
 
@@ -3262,7 +3291,9 @@ void SoundTicksLandOnTheirSample() {
     u8 loop[16] = {0x00, 0x07};                     // a block of 4096s, looping
     for (int i = 2; i < 16; ++i) loop[i] = 0x11;
     std::memcpy(TheVm().ram + iop, loop, 16);
-    Check(SdVoiceTrans(0, 0, iop, 0x5000, 16) == 16, "native sound: a voice transfer gives its size");
+    Check(SdVoiceTrans(0, 0, iop, 0x5000, 16) == 64, "native sound: a DMA voice transfer rounds up to 64-byte blocks");
+    Check(SdVoiceTrans(0, 0, iop, 0x5000, 64) == 64, "native sound: an aligned DMA voice transfer gives its size");
+    Check(SdVoiceTrans(0, 8, iop, 0x5000, 16) == 0, "native sound: an IO-mode voice transfer returns 0");
     SdInit();
     SdSetAddr(0x2000, 0x5000);                      // SSA, voice 0 of core 0
     SdSetParam(0x0000, 0x3FFF);

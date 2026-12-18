@@ -424,7 +424,10 @@ void Run(u64 slice) {
             const u32 next = vm.Call(timer.handler, {timer.common});
             if (!next) { timer.running = false; continue; }
             timer.compare = next;
-            timer.due_us = std::max(timer.due_us + HardTimerPeriodUs(timer), now);
+            timer.due_us += HardTimerPeriodUs(timer);
+            // shortcut: more than 100 ms behind (a stalled host), drop missed ticks.
+            if (now > timer.due_us + 100000) timer.due_us = now;
+            if (now >= timer.due_us) behind = true;
         }
         // The IOP runs in bursts: every target the time since the last burst
         // passed is delivered, one a pass, before it is idle.

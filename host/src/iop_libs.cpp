@@ -1473,8 +1473,10 @@ u32 SdVoiceTrans(u32 ch, u32 mode, u32 iop_address, u32 spu_address, u32 size) {
     if (SdLogFile())
         SdLog("VoiceTrans %u 0x%X spu=0x%X size=0x%X data=%08X iop=0x%X", ch & 1, mode, spu_address, size,
               data ? Fnv(data, size) : 0, iop_address);
-    // As libsd answers (ps2sdk voice.c): DMA the size, IO-mode writes 0.
-    return (mode & 8) ? 0 : size;
+    // Sony's libsd transfers in 64-byte DMA blocks and returns the rounded byte
+    // count (0 for IO mode). SDK 2.1 callers compare against ((size + 63) & ~63).
+    const u32 dma_size = (size + 63u) & ~63u;
+    return (mode & 8) ? 0 : dma_size;
 }
 
 // sceSdBlockTrans(channel, mode, iop_address, size, ...): with SD_TRANS_LOOP,
