@@ -117,20 +117,47 @@ std::vector<u8> FileIo(u32 procedure, const std::vector<u8>& data) {
         std::memcpy(answer.data(), IopRelease(), 4);
         return answer;
     }
-    // Older libraries (Armored Core 2's): no semaphore/result header, the
-    // arguments from +0 (open: mode, then the path at +4), the result answered.
-    static int old = -1;   // shortcut: decided once, on the first open; a game mixing layouts would need it per call
-    if (old < 0 && procedure == 0 && data.size() > 8)
-        old = std::memchr(&data[4], ':', std::min<std::size_t>(16, data.size() - 4)) != nullptr;
-    if (old == 1) {
+    // Older libraries have no semaphore/result header and return the result in
+    // the RPC answer:
+    //   old == 1 (SDK 1.6, e.g. Armored Core 2): open has flags at +0, path at +4.
+    //   old == 2 (SDK 2.1, e.g. Armored Core 2: Another Age): open has flags at +0,
+    //            mode at +4, path at +8 (already aligned with the newer layout after
+    //            the 12-byte header).
+    // Newer libraries (old == 0, SDK 2.8+) start with the 12-byte async header
+    // (sema, result_ptr, 4) and put open's flags/mode/path at +0x0C/+0x10/+0x14.
+    static int old = -1;
+    if (old < 0 && procedure == 0 && data.size() > 8) {
+        auto has_device_colon = [&](std::size_t off) {
+            if (off >= data.size()) return false;
+            const char* p = reinterpret_cast<const char*>(&data[off]);
+            const std::size_t n = strnlen(p, std::min<std::size_t>(16, data.size() - off));
+            return n > 0 && std::memchr(p, ':', n) != nullptr;
+        };
+        if (has_device_colon(4)) old = 1;
+        else if (has_device_colon(8)) old = 2;
+        else old = 0;
+    }
+    if (old == 1 || old == 2) {
         std::vector<u8> shifted(0x0C, 0);
         shifted.insert(shifted.end(), data.begin(), data.end());
-        if (procedure == 0) shifted.insert(shifted.begin() + 0x10, 4, 0);  // path to 0x14
+        if (old == 1 && procedure == 0) shifted.insert(shifted.begin() + 0x10, 4, 0);  // path to 0x14
         s32 r = -1;
         switch (procedure) {
             case 0: r = Open(shifted); break;
             case 1: r = Files().erase(s32(At(shifted, 0x0C))) ? 0 : kBadDescriptor; break;
-            case 2: r = Read(shifted); break;
+            case 2:
+                r = Read(shifted);
+                // SDK 2.1 sceRead passes a 16-byte struct with a ReadData* at +0x0C
+                // (+0x18 shifted) whose first two words tell the EE end-callback how
+                // many unaligned head/tail bytes to copy; Read() already wrote the
+                // full buffer directly, so ensure those counts stay zero.
+                if (old == 2 && shifted.size() >= 0x1C) {
+                    if (const u32 rd = At(shifted, 0x18)) {
+                        GuestMemory().Write(rd, 0, 4);
+                        GuestMemory().Write(rd + 4, 0, 4);
+                    }
+                }
+                break;
             case 4: r = Seek(shifted); break;
             default: Note("fileio " + std::to_string(procedure), "file I/O: procedure " + std::to_string(procedure) + " (not implemented: fails)");
         }
