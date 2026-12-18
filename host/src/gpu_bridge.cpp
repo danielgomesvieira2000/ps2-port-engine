@@ -3572,6 +3572,7 @@ void WriteBmp(const std::string& path, const std::vector<u32>& rgba, u32 stride,
    lines over 448 rounded to the nearest (2160 5x, 1440 3x, 1080 2x) - times
    supersampling's factor (ANTI-ALIASING), at most 8 in all. */
 constexpr u32 kMaxResolutionScale = 6;
+u32 g_forced_scale = 0;         // GpuSetScale (--gs-replay / tests)
 u32 ResolutionScale(const ps2gpu::Display* display) {
     const std::string wanted = Setting("resolution", "original");
     if (wanted.size() == 2 && wanted[1] == 'x' && wanted[0] >= '2' && u32(wanted[0] - '0') <= kMaxResolutionScale)
@@ -3583,6 +3584,7 @@ u32 ResolutionScale(const ps2gpu::Display* display) {
     return 1;
 }
 u32 WantedScale(const ps2gpu::Display* display) {
+    if (g_forced_scale) return g_forced_scale;
     return std::min(8u, ResolutionScale(display) * SupersamplingFactor());
 }
 
@@ -3907,6 +3909,7 @@ void MakeBetween() {
 
 bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     static Bridge bridge;
+    g_forced_scale = 0;
     // On the window's device when there is a window: one Vulkan device for both.
     ps2gpu::Gpu* device = WindowGpu();
     if (!device && WindowPixelsOnly()) {
@@ -4059,17 +4062,6 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             PresentWaiting();               // the last frame's, nothing having moved it on
             if (g_between) MakeBetween();
             GpuShadowFrame(frame, std::string());
-            // The internal resolution, between frames (the GS thread's).
-            g_after_effects = false;
-            const u32 scale = WantedScale(WindowDisplay());
-            if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
-            // The game's scale rule (SetGpuScaleRule), between frames too.
-            static u32 rule[3] = {};
-            const u32 wanted[3] = {g_rule_begin, g_rule_end, g_rule_fbw};
-            if (std::memcmp(rule, wanted, sizeof rule) != 0) {
-                std::memcpy(rule, wanted, sizeof rule);
-                RescaleRule(*g_bridge, rule[0], rule[1], rule[2]);
-            }
             g_present_frame = frame;
             g_present_waits = true;
             if (!g_present_at_blank_end || VirtualClock()) PresentWaiting();
@@ -4089,6 +4081,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
 bool GpuPrimary() { return g_bridge && g_bridge->primary; }
 
 void GpuSetScale(u32 scale) {
+    g_forced_scale = scale;
     if (g_bridge && scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
 }
 
@@ -4126,6 +4119,17 @@ void GpuCaptureBegin(u64 frame, const std::string& passes_dir) {
 std::string GpuCaptureScreen(const std::string& dir) {
     if (!g_bridge) return "no GPU";
     Bridge& s = *g_bridge;
+    std::vector<u32> video;
+    u32 vw = 0, vh = 0;
+    if (NativeVideoBgra(&video, &vw, &vh)) {
+        for (u32& px : video) px = (px & 0xFF00FF00u) | ((px & 0xFFu) << 16) | ((px >> 16) & 0xFFu);
+        WriteBmp(dir + "/screen.bmp", video, vw, vw, vh);
+        WriteBmp(dir + "/screen_1x.bmp", video, vw, vw, vh);
+        char vtext[160];
+        std::snprintf(vtext, sizeof vtext, "shown: native video %ux%u; internal resolution %ux", unsigned(vw),
+                      unsigned(vh), unsigned(s.renderer->Scale()));
+        return vtext;
+    }
     u32 fbp = 0, fbw = 0, psm = 0;
     gs::TheGs().Displayed(&fbp, &fbw, &psm);
     std::vector<u32> pixels;
@@ -4190,6 +4194,17 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
         {
             Timed timed(Section::GpuRender);
             s.renderer->Kick();
+        }
+        // Apply pending internal resolution & scale-rule changes between frames
+        // on both the async GS-thread path and the synchronous cpu_reads_gs path.
+        g_after_effects = false;
+        const u32 scale = WantedScale(WindowDisplay());
+        if (scale != s.renderer->Scale()) Rescale(s, scale);
+        static u32 rule[3] = {};
+        const u32 wanted[3] = {g_rule_begin, g_rule_end, g_rule_fbw};
+        if (std::memcmp(rule, wanted, sizeof rule) != 0) {
+            std::memcpy(rule, wanted, sizeof rule);
+            RescaleRule(s, rule[0], rule[1], rule[2]);
         }
         if (frame % 100 == 0)
             std::fprintf(stderr, "[gpu] frame %llu: %llu draws, %llu write-backs, %llu reloads, %llu decodes, %zu images, %zu textures\n",

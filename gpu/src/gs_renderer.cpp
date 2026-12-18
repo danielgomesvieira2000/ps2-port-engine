@@ -4897,8 +4897,10 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             // field mode (2 texels per GS pixel vertically) or widescreen
             // (fractional/minified X), 1x pixel clamping chopped 25-50% off small
             // HUD glyphs (e.g. turning 24/24 into C4 with a dot for '/').
-            float eff_w = float(state.tw ? state.tw : 2048);
-            float eff_h = float(state.th ? state.th : 2048);
+            const float native_w = float(state.tw ? state.tw : 2048);
+            const float native_h = float(state.th ? state.th : 2048);
+            float eff_w = native_w;
+            float eff_h = native_h;
             bool replaced = false;
             if (state.textured) {
                 auto found = textures_.find(state.texture);
@@ -4924,16 +4926,61 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             }
             const float in_x = ((state.bilinear || replaced) ? 0.5f : 0.01f) / eff_w;
             const float in_y = ((state.bilinear || replaced) ? 0.5f : 0.01f) / eff_h;
+            auto fit_axis = [](float a0, float a1, float c0, float c1, float native_sz, std::uint32_t wm,
+                               float* out0, float* out1) {
+                float lo = c0, hi = c1;
+                const float da = a1 - a0;
+                const float dc = std::fabs(c1 - c0);
+                // 1) Non-tiling REPEAT sprites whose upper coordinate barely overshoots 1.0
+                //    (e.g. PS2 2D sprites dividing 0..256 by 255 -> 256/255 = 1.00392):
+                //    at 1x the last GS pixel stays <= 1.0, while at >=4x subpixels cross 1.0
+                //    and wrap to row/col 0 under REPEAT. Clamp back to 1.0 so gs.frag clamps.
+                if (wm == 0 && da > 0.0f) {
+                    const float c_min = std::min(c0, c1), c_max = std::max(c0, c1);
+                    if (c_min >= -1e-4f && c_max > 1.0f && c_max <= 1.0f + 1.1f / native_sz) {
+                        const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
+                        const float first_c = c0 + (first - a0) / da * (c1 - c0);
+                        const float last_c = c0 + (last - a0) / da * (c1 - c0);
+                        if (std::max(first_c, last_c) <= 1.0f + 1e-4f) {
+                            if (hi > 1.0f) hi = 1.0f;
+                            if (lo > 1.0f) lo = 1.0f;
+                        }
+                    }
+                }
+                // 2) 1:1 (or magnified) sprites whose ST end overshoots into the next atlas texel
+                //    beyond the furthest texel sampled at 1x (e.g. 255-divided atlas rects like
+                //    128/255 * 256 = 128.502): keep within the 1x GS's texel span without touching
+                //    minified axes (field-mode 2:1 Y or widescreen-shrunk X).
+                if (da > 0.0f && dc > 0.0f) {
+                    const float tex_per_px = (dc * native_sz) / da;
+                    if (tex_per_px <= 1.05f) {
+                        const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
+                        const float u_last = (c0 + (last - a0) / da * (c1 - c0)) * native_sz;
+                        if (c1 > c0) {
+                            const float cap = (std::floor(u_last) + 1.0f) / native_sz;
+                            if (cap > lo && cap < hi) hi = cap;
+                        } else {
+                            const float cap = std::floor(u_last) / native_sz;
+                            if (cap < lo && cap > hi) hi = cap;
+                        }
+                    }
+                }
+                *out0 = lo;
+                *out1 = hi;
+            };
+            float fs0 = sp.s0, fs1 = sp.s1, ft0 = sp.t0, ft1 = sp.t1;
+            fit_axis(sp.x0, sp.x1, sp.s0, sp.s1, native_w, state.wms, &fs0, &fs1);
+            fit_axis(sp.y0, sp.y1, sp.t0, sp.t1, native_h, state.wmt, &ft0, &ft1);
             auto inset = [](float c0, float c1, float amt, bool high_end) {
                 const float span = std::fabs(c1 - c0);
                 const float d = std::min(amt, 0.5f * span);
                 if (c1 >= c0) return high_end ? c1 - d : c0 + d;
                 return high_end ? c1 + d : c0 - d;
             };
-            range[0] = inset(sp.s0, sp.s1, in_x, false);
-            range[2] = inset(sp.s0, sp.s1, in_x, true);
-            range[1] = inset(sp.t0, sp.t1, in_y, false);
-            range[3] = inset(sp.t0, sp.t1, in_y, true);
+            range[0] = inset(fs0, fs1, in_x, false);
+            range[2] = inset(fs0, fs1, in_x, true);
+            range[1] = inset(ft0, ft1, in_y, false);
+            range[3] = inset(ft0, ft1, in_y, true);
             auto same = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(a)); };
             const std::size_t first_vertex = pending_.size();
             for (std::size_t n = sprites_.size(); n-- > 0 && sprites_.size() - n <= 256;) {

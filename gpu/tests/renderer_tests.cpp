@@ -1033,6 +1033,121 @@ void TargetScaleRules(ps2gpu::GsRenderer& renderer) {
     Check(renderer.TargetScale(0x000, 640) == 1, "TargetScale: returns 1 at 1x");
 }
 
+// Non-tiling sprites with 255-divided ST coordinates (e.g. 256/255 = 1.00392 under REPEAT,
+// or 128/255 = 0.50196 in a 256-wide atlas) must neither wrap to row 0 nor bleed into the
+// adjacent atlas column at 4x/6x internal resolution.
+void SpriteRepeatAndAtlasOvershoot(ps2gpu::GsRenderer& renderer) {
+    // 1) 64x64 texture: row 0 is bright red (wrap detector), rows 1..63 are solid blue.
+    std::vector<std::uint32_t> strip(64 * 64, Rgba(0x00, 0x00, 0xE0, 0x80));
+    for (int x = 0; x < 64; ++x) strip[x] = Rgba(0xFF, 0x00, 0x00, 0x80);
+    renderer.UploadTexture(953, strip.data(), 64, 64);
+
+    // 2) 256x16 atlas: cols 0..127 green, cols 128..255 bright red (bleed detector).
+    std::vector<std::uint32_t> atlas(256 * 16, Rgba(0xFF, 0x00, 0x00, 0x80));
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 128; ++x) atlas[std::size_t(y) * 256 + x] = Rgba(0x00, 0xE0, 0x20, 0x80);
+    renderer.UploadTexture(954, atlas.data(), 256, 16);
+
+    auto wide_target = []() {
+        ps2gpu::GsDrawState s = Target(0x280);
+        s.fbw = 4;
+        s.width = 256;
+        s.height = 64;
+        s.scissor_x1 = 255;
+        s.scissor_y1 = 63;
+        return s;
+    };
+
+    for (std::uint32_t scale : {4u, 6u}) {
+        renderer.SetScale(scale);
+        renderer.SetScaleRule(0x280, 0x281, 4);
+
+        ps2gpu::GsDrawState clear = wide_target();
+        Rect(renderer, clear, 0, 0, 256, 64, Rgba(0x00, 0x00, 0x00, 0x80));
+
+        // Draw 64x32 strip with t = 0 .. 256/255 (1.0039216) and REPEAT (wmt = 0):
+        // bottom sub-pixel rows at 4x/6x must stay blue, never wrapping to red row 0.
+        ps2gpu::GsDrawState st1 = wide_target();
+        st1.textured = true;
+        st1.sprite = true;
+        st1.texture = 953;
+        st1.tw = 64;
+        st1.th = 64;
+        st1.bilinear = false;
+        st1.wms = st1.wmt = 0;
+        st1.tfx = ps2gpu::TextureFunction::Decal;
+        const float t1 = 256.0f / 255.0f;
+        const ps2gpu::GsVertex v1[6] = {
+            {0.0f, 0.0f, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.0f, 1.0f},
+            {64.0f, 0.0f, 0, 0x80, 0x80, 0x80, 0x80, 1.0f, 0.0f, 1.0f},
+            {0.0f, 32.0f, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, t1, 1.0f},
+            {64.0f, 0.0f, 0, 0x80, 0x80, 0x80, 0x80, 1.0f, 0.0f, 1.0f},
+            {64.0f, 32.0f, 0, 0x80, 0x80, 0x80, 0x80, 1.0f, t1, 1.0f},
+            {0.0f, 32.0f, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, t1, 1.0f},
+        };
+        renderer.DrawTriangles(st1, v1, 6);
+
+        // Draw 128x8 sprite from cols 0..128/255 (0.5019608) in the 256-wide atlas:
+        // right sub-pixel columns at 4x/6x must stay green, never bleeding into red col 128.
+        ps2gpu::GsDrawState st2 = wide_target();
+        st2.textured = true;
+        st2.sprite = true;
+        st2.texture = 954;
+        st2.tw = 256;
+        st2.th = 16;
+        st2.bilinear = false;
+        st2.wms = st2.wmt = 0;
+        st2.tfx = ps2gpu::TextureFunction::Decal;
+        const float s1 = 128.0f / 255.0f;
+        const ps2gpu::GsVertex v2[6] = {
+            {10.0f, 40.0f, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 0.0f, 1.0f},
+            {138.0f, 40.0f, 0, 0x80, 0x80, 0x80, 0x80, s1, 0.0f, 1.0f},
+            {10.0f, 48.0f, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 1.0f, 1.0f},
+            {138.0f, 40.0f, 0, 0x80, 0x80, 0x80, 0x80, s1, 0.0f, 1.0f},
+            {138.0f, 48.0f, 0, 0x80, 0x80, 0x80, 0x80, s1, 1.0f, 1.0f},
+            {10.0f, 48.0f, 0, 0x80, 0x80, 0x80, 0x80, 0.0f, 1.0f, 1.0f},
+        };
+        renderer.DrawTriangles(st2, v2, 6);
+
+        std::vector<std::uint32_t> px;
+        std::uint32_t w = 0, h = 0;
+        Check(renderer.ReadTargetFull(0x280, 4, 0, &px, &w, &h) && w == 256 * scale,
+              "SpriteRepeatAndAtlasOvershoot readback");
+        if (w == 256 * scale && h >= 50 * scale) {
+            // Check bottom 2*scale rows of the 32-px strip (rows [30*scale..32*scale) + half-px offset):
+            // must be pure blue, zero red wrap from row 0.
+            bool saw_wrap = false, saw_blue = false;
+            const int y0 = int(30 * scale + scale / 2);
+            const int y1 = int(32 * scale + scale / 2);
+            for (int y = y0; y < y1; ++y) {
+                for (int x = int(4 * scale); x < int(60 * scale); ++x) {
+                    const std::uint32_t p = px[std::size_t(y) * w + x];
+                    if ((p & 0xFFu) > 0x20u) saw_wrap = true;
+                    if (((p >> 16) & 0xFFu) > 0xA0u) saw_blue = true;
+                }
+            }
+            Check(saw_blue && !saw_wrap, "256/255 REPEAT sprite does not wrap to row 0 at >1x");
+
+            // Check right 2*scale columns of the 128-px atlas sprite: pure green, zero red bleed.
+            bool saw_bleed = false, saw_green = false;
+            const int x0 = int(136 * scale + scale / 2);
+            const int x1 = int(138 * scale + scale / 2);
+            for (int y = int(42 * scale); y < int(46 * scale); ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    const std::uint32_t p = px[std::size_t(y) * w + x];
+                    if ((p & 0xFFu) > 0x20u) saw_bleed = true;
+                    if (((p >> 8) & 0xFFu) > 0xA0u) saw_green = true;
+                }
+            }
+            Check(saw_green && !saw_bleed, "128/255 1:1 atlas sprite does not bleed adjacent column at >1x");
+        }
+    }
+    renderer.ReleaseTexture(953);
+    renderer.ReleaseTexture(954);
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+}
+
 int main() {
     HdrColorMath();
     std::string error;
@@ -1072,6 +1187,7 @@ int main() {
     GenericNativeMesh(*renderer);
     ScissoredDateSetup(*renderer);
     TargetScaleRules(*renderer);
+    SpriteRepeatAndAtlasOvershoot(*renderer);
     VideoYuv420Shader(*gpu);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
