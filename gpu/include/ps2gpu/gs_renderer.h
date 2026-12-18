@@ -272,6 +272,12 @@ public:
        it. */
     virtual std::uint32_t Scale() const { return 1; }
     virtual void SetScale(std::uint32_t scale) { (void)scale; }
+    /* The scale a target at FBP of `width` GS pixels is drawn at (1 for small
+       scratch targets or wide memory views unless SetScaleRule covers them). */
+    virtual std::uint32_t TargetScale(std::uint32_t fbp, std::uint32_t width) const {
+        (void)fbp, (void)width;
+        return Scale();
+    }
     /* Targets and depth buffers at FBP (ZBP) [fbp_begin, fbp_end), at most
        max_fbw pages wide, drawn at the internal resolution too - small ones
        otherwise stay at the PS2's (a game's reflection maps, sharper). An

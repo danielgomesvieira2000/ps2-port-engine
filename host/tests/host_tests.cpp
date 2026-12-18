@@ -4666,6 +4666,241 @@ void GpuBridgeContainingOffsetRepeatAndClamp() {
     Check((px_wrap & 0xFFu) > 200u && ((px_wrap >> 16) & 0xFFu) < 40u,
           "Wrapping REPEAT (t > 1) skips Containing and wraps modulo th");
 }
+
+// Regression test for line/point alignment at >=2x internal resolution:
+// On upscaled targets, sprites occupy GS pixel cell [n, n + 1) (mapped to
+// [(n + 0.5)*k, (n + 1.5)*k) by gs.vert). Line borders and points must occupy
+// the same [n, n + 1) GS pixel cell (and [a, b) along the major axis) so they
+// never sit half a GS pixel above or left of adjacent sprites (e.g. AC2's
+// MESSAGE box tab and border lines).
+void GpuBridgeUpscaledLineAndPointAlignment() {
+    using namespace ps2host::gs;
+    namespace fs = std::filesystem;
+
+    Gs& g = TheGs();
+    const auto xy = [](u32 x, u32 y) { return (u64(x) << 4) | ((u64(y) << 4) << 16); };
+    const auto fbits = [](float f) {
+        u32 u = 0;
+        std::memcpy(&u, &f, sizeof u);
+        return u;
+    };
+    const u64 q1 = u64(fbits(1.0f)) << 32;
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "ps2host_line_align_test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+
+    auto read_bmp = [&](const fs::path& path, u32* w_out, u32* h_out) {
+        std::vector<u32> out;
+        std::FILE* f = std::fopen(path.string().c_str(), "rb");
+        if (!f) return out;
+        unsigned char hdr[54] = {};
+        if (std::fread(hdr, 1, 54, f) != 54) {
+            std::fclose(f);
+            return out;
+        }
+        auto get32 = [&](int at) {
+            return u32(hdr[at]) | (u32(hdr[at + 1]) << 8) | (u32(hdr[at + 2]) << 16) | (u32(hdr[at + 3]) << 24);
+        };
+        const u32 w = get32(18);
+        const std::int32_t raw_h = std::int32_t(get32(22));
+        const u32 h = u32(raw_h < 0 ? -raw_h : raw_h);
+        out.resize(std::size_t(w) * h);
+        std::vector<unsigned char> row(std::size_t(w) * 4);
+        for (u32 y = 0; y < h; ++y) {
+            if (std::fread(row.data(), 1, row.size(), f) != row.size()) break;
+            const u32 dst_y = raw_h < 0 ? y : (h - 1 - y);
+            for (u32 x = 0; x < w; ++x) {
+                const u32 b = row[x * 4 + 0], gr = row[x * 4 + 1], r = row[x * 4 + 2], a = row[x * 4 + 3];
+                out[std::size_t(dst_y) * w + x] = r | (gr << 8) | (b << 16) | (a << 24);
+            }
+        }
+        std::fclose(f);
+        *w_out = w;
+        *h_out = h;
+        return out;
+    };
+
+    for (u32 scale : {1u, 2u, 3u, 4u}) {
+        ps2host::GpuSetScale(scale);
+        g.WriteRegister(0x18, 0);               // XYOFFSET_1 = (0, 0)
+        g.WriteRegister(0x47, 0);               // TEST_1: off
+        g.WriteRegister(0x4E, 1ull << 32);      // ZBUF_1: ZMSK=1
+        g.WriteRegister(0x4C, u64(0x00) | (u64(10) << 16) | (u64(PSMCT32) << 24));
+        g.WriteRegister(0x40, (u64(639) << 16) | (u64(255) << 48));
+        // Point DISPFB2 / PMODE at FBP 0 (640 wide, PSMCT32) so GpuCaptureScreen reads it.
+        g.ApplyPrivileged(0x0000, 0x2ull);        // PMODE: EN2=1
+        g.ApplyPrivileged(0x0090, u64(10) << 9);  // DISPFB2: FBP=0, FBW=10, PSM=0
+
+        // Clear to black.
+        g.WriteRegister(0x00, 6ull);
+        g.WriteRegister(0x01, q1 | 0x80000000ull);
+        g.WriteRegister(0x05, xy(0, 0));
+        g.WriteRegister(0x05, xy(640, 256));
+
+        // Draw AC2 MESSAGE box layout:
+        //   Tab sprite: [148, 264) x [156, 164) in blue
+        //   Box sprite: [148, 492) x [164, 214) in green
+        //   4 border lines (PRIM=1) in red:
+        //     Left:   (148, 164) -> (148, 214)
+        //     Right:  (491, 156) -> (491, 214)
+        //     Top:    (264, 156) -> (492, 156)
+        //     Bottom: (148, 214) -> (492, 214)
+        //   Point (PRIM=0) at (100, 100) in red beside sprite [100, 110) x [100, 110) in blue.
+        g.WriteRegister(0x00, 6ull);
+        g.WriteRegister(0x01, q1 | 0x80FF0000ull);  // blue tab
+        g.WriteRegister(0x05, xy(148, 156));
+        g.WriteRegister(0x05, xy(264, 164));
+
+        g.WriteRegister(0x01, q1 | 0x8000FF00ull);  // green box fill
+        g.WriteRegister(0x05, xy(148, 164));
+        g.WriteRegister(0x05, xy(492, 214));
+
+        g.WriteRegister(0x01, q1 | 0x80FF0000ull);  // blue reference box for point test
+        g.WriteRegister(0x05, xy(100, 100));
+        g.WriteRegister(0x05, xy(110, 110));
+
+        g.WriteRegister(0x00, 1ull);                // LINE
+        g.WriteRegister(0x01, q1 | 0x800000FFull);  // red borders
+        g.WriteRegister(0x05, xy(148, 164));
+        g.WriteRegister(0x05, xy(148, 214));
+        g.WriteRegister(0x05, xy(491, 156));
+        g.WriteRegister(0x05, xy(491, 214));
+        g.WriteRegister(0x05, xy(264, 156));
+        g.WriteRegister(0x05, xy(492, 156));
+        g.WriteRegister(0x05, xy(148, 214));
+        g.WriteRegister(0x05, xy(492, 214));
+        // Zero-length line at (120, 100) must still render 1 GS pixel wide.
+        g.WriteRegister(0x05, xy(120, 100));
+        g.WriteRegister(0x05, xy(120, 100));
+
+        // Reversed horizontal line (b.x < a.x): (300, 120) -> (200, 120) beside sprite [200, 300) x [120, 130).
+        g.WriteRegister(0x00, 6ull);
+        g.WriteRegister(0x01, q1 | 0x80FF0000ull);
+        g.WriteRegister(0x05, xy(200, 120));
+        g.WriteRegister(0x05, xy(300, 130));
+        g.WriteRegister(0x00, 1ull);
+        g.WriteRegister(0x01, q1 | 0x800000FFull);
+        g.WriteRegister(0x05, xy(300, 120));
+        g.WriteRegister(0x05, xy(200, 120));
+
+        // Fractional coordinate (21:9 widescreen-style 221.75 = 3548 in 12.4 fixed-point):
+        // vertical border line at x=221.75 beside sprite [221.75, 260) x [60, 80).
+        const auto xy_raw = [](u32 x12_4, u32 y12_4) { return u64(x12_4) | (u64(y12_4) << 16); };
+        g.WriteRegister(0x00, 6ull);
+        g.WriteRegister(0x01, q1 | 0x80FF0000ull);
+        g.WriteRegister(0x05, xy_raw(221u * 16u + 12u, 60u * 16u));
+        g.WriteRegister(0x05, xy_raw(260u * 16u, 80u * 16u));
+        g.WriteRegister(0x00, 1ull);
+        g.WriteRegister(0x01, q1 | 0x800000FFull);
+        g.WriteRegister(0x05, xy_raw(221u * 16u + 12u, 60u * 16u));
+        g.WriteRegister(0x05, xy_raw(221u * 16u + 12u, 70u * 16u));
+
+        g.WriteRegister(0x00, 0ull);                // POINT at (100, 100)
+        g.WriteRegister(0x01, q1 | 0x800000FFull);
+        g.WriteRegister(0x05, xy(100, 100));
+
+        g.Finish();
+        ps2host::GpuCaptureScreen(tmp_dir.string());
+
+        u32 w = 0, h = 0;
+        const std::vector<u32> px = read_bmp(tmp_dir / "screen.bmp", &w, &h);
+        const auto is_red = [&](u32 x, u32 y) {
+            const u32 c = px[std::size_t(y) * w + x];
+            return (c & 0xFFu) > 200u && ((c >> 8) & 0xFFu) < 40u && ((c >> 16) & 0xFFu) < 40u;
+        };
+        const auto is_blue = [&](u32 x, u32 y) {
+            const u32 c = px[std::size_t(y) * w + x];
+            return ((c >> 16) & 0xFFu) > 200u && (c & 0xFFu) < 40u && ((c >> 8) & 0xFFu) < 40u;
+        };
+        const auto is_green = [&](u32 x, u32 y) {
+            const u32 c = px[std::size_t(y) * w + x];
+            return ((c >> 8) & 0xFFu) > 200u && (c & 0xFFu) < 40u && ((c >> 16) & 0xFFu) < 40u;
+        };
+        Check(w == 640u * scale && h >= 224u * scale, "line alignment capture matches scaled dimensions");
+        if (w != 640u * scale || h < 224u * scale) continue;
+
+        auto first_y = [&](u32 x, u32 y0, u32 y1, auto pred) -> int {
+            for (u32 y = y0; y < y1; ++y) if (pred(x, y)) return int(y);
+            return -1;
+        };
+        auto first_x = [&](u32 y, u32 x0, u32 x1, auto pred) -> int {
+            for (u32 x = x0; x < x1; ++x) if (pred(x, y)) return int(x);
+            return -1;
+        };
+        auto last_x = [&](u32 y, u32 x0, u32 x1, auto pred) -> int {
+            for (u32 x = x1; x-- > x0;) if (pred(x, y)) return int(x);
+            return -1;
+        };
+
+        const int tab_top = first_y(200u * scale, 152u * scale, 164u * scale, is_blue);
+        const int top_line_y = first_y(350u * scale, 152u * scale, 164u * scale, is_red);
+        const int tab_left = first_x(160u * scale, 144u * scale, 154u * scale, is_blue);
+        const int left_line_x = first_x(180u * scale, 144u * scale, 154u * scale, is_red);
+        const int tab_right = last_x(160u * scale, 258u * scale, 270u * scale, is_blue);
+        const int top_line_x0 = first_x(u32(std::max(0, top_line_y)), 258u * scale, 270u * scale, is_red);
+        const int top_line_x1 = last_x(u32(std::max(0, top_line_y)), 486u * scale, 496u * scale, is_red);
+        const int right_line_x1 = last_x(180u * scale, 486u * scale, 496u * scale, is_red);
+        const int box_right_green = last_x(180u * scale, 486u * scale, 496u * scale, is_green);
+        const int bot_line_y = first_y(350u * scale, 210u * scale, 220u * scale, is_red);
+        const int box_bot_green = [&] {
+            for (u32 y = 220u * scale; y-- > 210u * scale;) if (is_green(350u * scale, y)) return int(y);
+            return -1;
+        }();
+        const int pt_left = first_x(100u * scale + scale / 2u, 96u * scale, 105u * scale, is_red);
+        const int pt_box_left = first_x(105u * scale, 96u * scale, 105u * scale, is_blue);
+        const int pt_top = first_y(100u * scale + scale / 2u, 96u * scale, 105u * scale, is_red);
+        const int pt_box_top = first_y(105u * scale, 96u * scale, 105u * scale, is_blue);
+        const int zero_line_x = first_x(100u * scale + scale / 2u, 116u * scale, 125u * scale, is_red);
+
+        char label[128];
+        std::snprintf(label, sizeof label, "scale %ux: top border y (%d) matches tab top (%d)", scale, top_line_y,
+                      tab_top);
+        Check(top_line_y >= 0 && top_line_y == tab_top, label);
+        std::snprintf(label, sizeof label, "scale %ux: left border x (%d) matches tab left (%d)", scale, left_line_x,
+                      tab_left);
+        Check(left_line_x >= 0 && left_line_x == tab_left, label);
+        std::snprintf(label, sizeof label, "scale %ux: top border starts flush at tab right+1 (%d vs %d)", scale,
+                      top_line_x0, tab_right + 1);
+        Check(top_line_x0 >= 0 && top_line_x0 == tab_right + 1, label);
+        if (scale > 1u) {
+            std::snprintf(label, sizeof label, "scale %ux: top border ends flush with right border (%d vs %d)", scale,
+                          top_line_x1, right_line_x1);
+            Check(top_line_x1 >= 0 && top_line_x1 == right_line_x1, label);
+        }
+        std::snprintf(label, sizeof label, "scale %ux: box fill does not protrude past right border (%d vs %d)", scale,
+                      box_right_green, right_line_x1);
+        Check(right_line_x1 >= 0 && box_right_green < right_line_x1, label);
+        std::snprintf(label, sizeof label, "scale %ux: bottom border starts flush below box fill (%d vs %d)", scale,
+                      bot_line_y, box_bot_green + 1);
+        Check(bot_line_y >= 0 && bot_line_y == box_bot_green + 1, label);
+        std::snprintf(label, sizeof label, "scale %ux: point aligns flush with sprite top-left (%d,%d vs %d,%d)", scale,
+                      pt_left, pt_top, pt_box_left, pt_box_top);
+        Check(pt_left == pt_box_left && pt_top == pt_box_top, label);
+        std::snprintf(label, sizeof label, "scale %ux: zero-length line renders (%d)", scale, zero_line_x);
+        Check(zero_line_x >= 0, label);
+
+        if (scale > 1u) {
+            const int rev_y = first_y(250u * scale, 116u * scale, 126u * scale, is_red);
+            const int rev_box_left = first_x(125u * scale, 196u * scale, 206u * scale, is_blue);
+            const int rev_box_right = last_x(125u * scale, 294u * scale, 306u * scale, is_blue);
+            const int rev_line_x0 = first_x(u32(std::max(0, rev_y)), 196u * scale, 206u * scale, is_red);
+            const int rev_line_x1 = last_x(u32(std::max(0, rev_y)), 294u * scale, 306u * scale, is_red);
+            std::snprintf(label, sizeof label, "scale %ux: reversed line matches sprite [%d..%d] (got [%d..%d])", scale,
+                          rev_box_left, rev_box_right, rev_line_x0, rev_line_x1);
+            Check(rev_line_x0 == rev_box_left && rev_line_x1 == rev_box_right, label);
+
+            const int frac_line_x = first_x(65u * scale, 218u * scale, 226u * scale, is_red);
+            const int frac_box_x = first_x(75u * scale, 218u * scale, 226u * scale, is_blue);
+            std::snprintf(label, sizeof label, "scale %ux: fractional-X line (%d) matches sprite left (%d)", scale,
+                          frac_line_x, frac_box_x);
+            Check(frac_line_x >= 0 && frac_line_x == frac_box_x, label);
+        }
+    }
+
+    ps2host::GpuSetScale(1);
+    fs::remove_all(tmp_dir, ec);
+}
 #endif
 
 int main() {
@@ -4798,6 +5033,7 @@ int main() {
 #if PS2HOST_VULKAN
     GpuBridgeCpuClutOverGpuTargetKeepsTextureReplacement();
     GpuBridgeContainingOffsetRepeatAndClamp();
+    GpuBridgeUpscaledLineAndPointAlignment();
 #endif
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -358,6 +358,10 @@ public:
     // ---- answered: the queue first
 
     std::uint32_t Scale() const override { return scale_; }
+    std::uint32_t TargetScale(std::uint32_t fbp, std::uint32_t width) const override {
+        if (fbp >= rule_[0] && fbp < rule_[1] && width <= rule_[2] * 64) return scale_;
+        return width <= 320 || width >= 1024 ? 1u : scale_;
+    }
     void SetScale(std::uint32_t scale) override {
         Drain(0);
         inner_->SetScale(scale);

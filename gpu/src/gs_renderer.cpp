@@ -740,6 +740,7 @@ public:
     bool ReadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::vector<std::uint32_t>* z) override;
     std::uint32_t Scale() const override { return scale_; }
     void SetScale(std::uint32_t scale) override;
+    std::uint32_t TargetScale(std::uint32_t fbp, std::uint32_t width) const override { return ScaleOf(width, fbp); }
     void SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_end, std::uint32_t max_fbw) override;
     void MemoryWrite(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes) override;
     void MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) override;

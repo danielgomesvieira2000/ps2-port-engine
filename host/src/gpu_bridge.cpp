@@ -1643,8 +1643,14 @@ ps2gpu::GsVertex Convert(const gs::Vertex& v, bool fst, u32 tw, u32 th) {
 }
 
 /* A primitive as triangles: sprites as two (the second vertex's colour), lines
-   and points as one pixel wide quads. */
-std::size_t Triangles(const gs::Gs::DrawCall& call, bool fst, u32 tw, u32 th, ps2gpu::GsVertex* v, bool* gouraud) {
+   and points as one pixel wide quads. On an upscaled target (`scaled`), sprites
+   and triangles cover each GS pixel n as [n, n + 1) because gs.vert maps
+   at -> (at + 0.5) * scale; lines and points therefore occupy [p, p + 1) across
+   the minor axis (and [a, b) along the major axis, matching the GS's
+   end-exclusive line rule) so borders align flush with sprites at 2x and above
+   while 1x stays identical to the software GS. */
+std::size_t Triangles(const gs::Gs::DrawCall& call, bool fst, u32 tw, u32 th, ps2gpu::GsVertex* v, bool* gouraud,
+                      bool scaled = false) {
     const u32 type = u32(call.prim & 7);
     auto quad = [&](ps2gpu::GsVertex a, ps2gpu::GsVertex b) {
         ps2gpu::GsVertex ab = b, ba = b;
@@ -1659,14 +1665,19 @@ std::size_t Triangles(const gs::Gs::DrawCall& call, bool fst, u32 tw, u32 th, ps
         return quad(Convert(call.vertices[0], fst, tw, th), Convert(call.vertices[1], fst, tw, th));
     // Lines and points as the software GS draws them: a pixel per step along
     // the major axis, at the line's position rounded, both ends included. A
-    // pixel n is sampled at n, so the band [p - 0.5, p + 0.5) across the line
-    // holds exactly the rounded pixel, and the ends reach half a pixel past.
+    // pixel n is sampled at n, so at 1x the band [p - 0.5, p + 0.5) across the
+    // line holds exactly the rounded pixel, and the ends reach half a pixel past.
     if (type == 0 && call.count >= 1) {             // a point: its pixel
         ps2gpu::GsVertex a = Convert(call.vertices[call.count - 1], fst, tw, th), b = a;
-        a.x -= 0.5f;
-        a.y -= 0.5f;
-        b.x += 0.5f;
-        b.y += 0.5f;
+        if (scaled) {
+            b.x += 1.0f;
+            b.y += 1.0f;
+        } else {
+            a.x -= 0.5f;
+            a.y -= 0.5f;
+            b.x += 0.5f;
+            b.y += 0.5f;
+        }
         return quad(a, b);
     }
     if ((type == 1 || type == 2) && call.count >= 2) {   // a line: a band one pixel across
@@ -1674,13 +1685,21 @@ std::size_t Triangles(const gs::Gs::DrawCall& call, bool fst, u32 tw, u32 th, ps
         const bool flat = std::fabs(b.x - a.x) >= std::fabs(b.y - a.y);
         float& a_major = flat ? a.x : a.y;
         float& b_major = flat ? b.x : b.y;
-        const float reach = b_major >= a_major ? 0.5f : -0.5f;
-        a_major -= reach;
-        b_major += reach;
-        ps2gpu::GsVertex a0 = a, a1 = a, b0 = b, b1 = b;
-        if (flat) { a0.y -= 0.5f; b0.y -= 0.5f; a1.y += 0.5f; b1.y += 0.5f; }
-        else { a0.x -= 0.5f; b0.x -= 0.5f; a1.x += 0.5f; b1.x += 0.5f; }
-        v[0] = a0; v[1] = b0; v[2] = a1; v[3] = b0; v[4] = b1; v[5] = a1;
+        if (scaled) {
+            if (b_major == a_major) b_major += 1.0f;
+            ps2gpu::GsVertex a0 = a, a1 = a, b0 = b, b1 = b;
+            if (flat) { a1.y += 1.0f; b1.y += 1.0f; }
+            else { a1.x += 1.0f; b1.x += 1.0f; }
+            v[0] = a0; v[1] = b0; v[2] = a1; v[3] = b0; v[4] = b1; v[5] = a1;
+        } else {
+            const float reach = b_major >= a_major ? 0.5f : -0.5f;
+            a_major -= reach;
+            b_major += reach;
+            ps2gpu::GsVertex a0 = a, a1 = a, b0 = b, b1 = b;
+            if (flat) { a0.y -= 0.5f; b0.y -= 0.5f; a1.y += 0.5f; b1.y += 0.5f; }
+            else { a0.x -= 0.5f; b0.x -= 0.5f; a1.x += 0.5f; b1.x += 0.5f; }
+            v[0] = a0; v[1] = b0; v[2] = a1; v[3] = b0; v[4] = b1; v[5] = a1;
+        }
         return 6;
     }
     if (call.count >= 3) {
@@ -2345,7 +2364,8 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
     // The primitive as triangles, and the pixels it can reach (single min/max pass).
     ps2gpu::GsVertex v[6];
     bool gouraud = (call.prim >> 3) & 1;
-    const std::size_t n = Triangles(call, fst, tw, th, v, &gouraud);
+    const bool scaled_target = s.primary && s.renderer->TargetScale(Bits(c.frame, 0, 9), frame_width) > 1;
+    const std::size_t n = Triangles(call, fst, tw, th, v, &gouraud, scaled_target);
     if (!n) return;
     float lo_x = v[0].x, hi_x = v[0].x, lo_y = v[0].y, hi_y = v[0].y;
     for (std::size_t i = 1; i < n; ++i) {

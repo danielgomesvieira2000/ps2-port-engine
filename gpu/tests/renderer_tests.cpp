@@ -1018,6 +1018,21 @@ void VideoYuv420Shader(ps2gpu::Gpu& gpu) {
           "video_yuv.comp smooth bilinear chroma path runs cleanly");
 }
 
+void TargetScaleRules(ps2gpu::GsRenderer& renderer) {
+    renderer.SetScale(4);
+    renderer.SetScaleRule(0, 0, 0);
+    Check(renderer.TargetScale(0x000, 640) == 4, "TargetScale: 640-wide framebuffer scales to 4x");
+    Check(renderer.TargetScale(0x000, 320) == 1, "TargetScale: <=320-wide scratch target stays at 1x");
+    Check(renderer.TargetScale(0x000, 1024) == 1, "TargetScale: >=1024-wide view stays at 1x");
+    renderer.SetScaleRule(0x16B, 0x1A8, 4);
+    Check(renderer.TargetScale(0x16B, 256) == 4, "TargetScale: SetScaleRule scales covered small target");
+    Check(renderer.TargetScale(0x16B, 320) == 1, "TargetScale: SetScaleRule respects max_fbw");
+    Check(renderer.TargetScale(0x1A8, 256) == 1, "TargetScale: SetScaleRule end is exclusive");
+    renderer.SetScaleRule(0, 0, 0);
+    renderer.SetScale(1);
+    Check(renderer.TargetScale(0x000, 640) == 1, "TargetScale: returns 1 at 1x");
+}
+
 int main() {
     HdrColorMath();
     std::string error;
@@ -1056,6 +1071,7 @@ int main() {
     DrawTriangleRunAtScale(*renderer);
     GenericNativeMesh(*renderer);
     ScissoredDateSetup(*renderer);
+    TargetScaleRules(*renderer);
     VideoYuv420Shader(*gpu);
     if (g_failures) std::printf("gpu renderer tests: %d failed\n", g_failures);
     else std::printf("gpu renderer tests: all passed (%s)\n", gpu->Describe().c_str());
