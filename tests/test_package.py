@@ -211,6 +211,19 @@ class TestPackageLinux(unittest.TestCase):
                                         encoding="utf-8").read())
             self.assertTrue(os.path.isfile(os.path.join(appdir, "usr", "share", "doc", "ac2", "texture pack", "README.txt")))
 
+    def test_stage_appdir_app_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "ac2")
+            icon = os.path.join(tmp, "icon.png")
+            for p in (exe, icon):
+                with open(p, "wb") as handle:
+                    handle.write(b"x")
+            appdir = os.path.join(tmp, "ac2.AppDir")
+            pkg.stage_appdir(appdir, "ac2", "Armored Core 2", exe, exe, "", "", icon, app_name="Phobos")
+            desktop = open(os.path.join(appdir, "ac2.desktop"), encoding="utf-8").read()
+            self.assertIn("Name=Phobos\n", desktop)
+            self.assertIn("Comment=Armored Core 2 native PC port\n", desktop)
+
     @unittest.skipIf(sys.platform == "win32", "POSIX executable stub test")
     def test_package_linux_tarball_and_appimage(self):
         with tempfile.TemporaryDirectory() as tmp:

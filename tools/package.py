@@ -32,6 +32,8 @@ What is the game's own comes from its game.json:
                "extras": {path in the zip: file in the game's directory}
                - more text files for the player (a texture pack folder's
                README, say), written with Windows line ends,
+               "app_name": optional name the AppImage's menu entry shows
+               (default: the title),
                "icon": optional relative path to a clean-room PNG icon for
                Linux AppImage builds (defaults to port/icon.png or
                assets/icon.png),
@@ -455,7 +457,7 @@ def load_recomplauncher_manifest(game, root, release):
 
 
 def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png,
-                 extras=None, recomplauncher_json=None):
+                 extras=None, recomplauncher_json=None, app_name=None):
     """Populate a standard AppDir ready for appimagetool."""
     bin_dir = os.path.join(appdir, "usr", "bin")
     doc_dir = os.path.join(appdir, "usr", "share", "doc", target)
@@ -482,7 +484,7 @@ def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, ico
     desktop = (
         "[Desktop Entry]\n"
         "Type=Application\n"
-        f"Name={title}\n"
+        f"Name={app_name or title}\n"
         f"Comment={title} native PC port\n"
         f"Exec={target}\n"
         f"Icon={target}\n"
@@ -523,7 +525,8 @@ def build_appimage(out, game, root, release, target, title, exe, exe_sse4, readm
         write_linux_icon(game, root, release, icon_png)
         appdir = os.path.join(tmp, f"{target}.AppDir")
         stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png,
-                     extras=extras, recomplauncher_json=recomplauncher_json)
+                     extras=extras, recomplauncher_json=recomplauncher_json,
+                     app_name=release.get("app_name"))
         env = dict(os.environ)
         env.setdefault("ARCH", "x86_64")
         env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
