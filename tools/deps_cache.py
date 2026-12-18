@@ -23,6 +23,7 @@ import shutil
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 
 ENGINE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -35,7 +36,7 @@ _FETCHCONTENT_RE = re.compile(
 
 # Default dependencies cached for port builds (glslang is omitted when a host
 # glslang binary is supplied via PS2_HOST_GLSLANG).
-DEFAULT_DEPS = ("vulkan_headers", "volk", "sdl3", "libchdr")
+DEFAULT_DEPS = ("vulkan_headers", "volk", "sdl3", "libchdr", "steamaudio")
 
 
 def default_cache_dir() -> str | None:
@@ -55,6 +56,7 @@ def discover_specs(engine_dir: str = ENGINE) -> dict[str, tuple[str, str]]:
     cmake_files = (
         os.path.join(engine_dir, "gpu", "CMakeLists.txt"),
         os.path.join(engine_dir, "cmake", "libchdr.cmake"),
+        os.path.join(engine_dir, "cmake", "steam_audio.cmake"),
     )
     for path in cmake_files:
         if not os.path.isfile(path):
@@ -81,6 +83,16 @@ def _extract_tarball(archive: str, dest: str) -> None:
             tar.extractall(dest)
 
 
+def _extract_zip(archive: str, dest: str) -> None:
+    dest_real = os.path.realpath(dest)
+    with zipfile.ZipFile(archive, "r") as zf:
+        for member in zf.infolist():
+            target = os.path.realpath(os.path.join(dest_real, member.filename))
+            if target != dest_real and not target.startswith(dest_real + os.sep):
+                raise RuntimeError(f"deps_cache: unsafe archive path {member.filename!r}")
+        zf.extractall(dest)
+
+
 def _sha256_file(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -102,7 +114,8 @@ def ensure_dep(name: str, url: str, sha256: str, cache_dir: str) -> str:
     os.makedirs(cache_dir, exist_ok=True)
     tmp_root = tempfile.mkdtemp(prefix=f".{key}-", dir=cache_dir)
     try:
-        archive = os.path.join(tmp_root, f"{name}.tar.gz")
+        is_zip = url.lower().endswith(".zip")
+        archive = os.path.join(tmp_root, f"{name}.zip" if is_zip else f"{name}.tar.gz")
         print(f"deps_cache: downloading {name}...", flush=True)
         urllib.request.urlretrieve(url, archive)
         actual = _sha256_file(archive)
@@ -112,7 +125,10 @@ def ensure_dep(name: str, url: str, sha256: str, cache_dir: str) -> str:
             )
         extract_dir = os.path.join(tmp_root, "extract")
         os.makedirs(extract_dir)
-        _extract_tarball(archive, extract_dir)
+        if is_zip:
+            _extract_zip(archive, extract_dir)
+        else:
+            _extract_tarball(archive, extract_dir)
         entries = [os.path.join(extract_dir, e) for e in os.listdir(extract_dir)]
         if len(entries) == 1 and os.path.isdir(entries[0]):
             staged = entries[0]

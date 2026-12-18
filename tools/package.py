@@ -107,6 +107,7 @@ HEADER_LICENCES = [
 FILE_LICENCES = [
     ("SMAA", os.path.join("gpu", "third_party", "smaa", "LICENSE.txt")),
     ("Zstandard (in libchdr)", os.path.join("host", "licences", "zstd-LICENSE.txt")),
+    ("Steam Audio", os.path.join("host", "licences", "steamaudio-LICENSE.txt")),
 ]
 
 
@@ -457,7 +458,7 @@ def load_recomplauncher_manifest(game, root, release):
 
 
 def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png,
-                 extras=None, recomplauncher_json=None, app_name=None):
+                 extras=None, recomplauncher_json=None, app_name=None, runtime_libs=None):
     """Populate a standard AppDir ready for appimagetool."""
     bin_dir = os.path.join(appdir, "usr", "bin")
     doc_dir = os.path.join(appdir, "usr", "share", "doc", target)
@@ -467,6 +468,10 @@ def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, ico
         os.makedirs(folder, exist_ok=True)
 
     for src, name in ((exe, target), (exe_sse4, target + "-sse4")):
+        dst = os.path.join(bin_dir, name)
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o755)
+    for src, name in (runtime_libs or ()):
         dst = os.path.join(bin_dir, name)
         shutil.copyfile(src, dst)
         os.chmod(dst, 0o755)
@@ -518,7 +523,7 @@ def stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, ico
 
 
 def build_appimage(out, game, root, release, target, title, exe, exe_sse4, readme, notices_text,
-                   extras=None, appimagetool=None, recomplauncher_json=None):
+                   extras=None, appimagetool=None, recomplauncher_json=None, runtime_libs=None):
     tool = ensure_appimagetool(appimagetool)
     with tempfile.TemporaryDirectory(prefix=f"{target}-appdir-") as tmp:
         icon_png = os.path.join(tmp, f"{target}.png")
@@ -526,7 +531,7 @@ def build_appimage(out, game, root, release, target, title, exe, exe_sse4, readm
         appdir = os.path.join(tmp, f"{target}.AppDir")
         stage_appdir(appdir, target, title, exe, exe_sse4, readme, notices_text, icon_png,
                      extras=extras, recomplauncher_json=recomplauncher_json,
-                     app_name=release.get("app_name"))
+                     app_name=release.get("app_name"), runtime_libs=runtime_libs)
         env = dict(os.environ)
         env.setdefault("ARCH", "x86_64")
         env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
@@ -603,9 +608,12 @@ def main():
     out_dir = os.path.join(build, "release")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, "%s-windows-x64.zip" % name)
+    phonon_dll = os.path.join(os.path.dirname(exe), "phonon.dll")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(exe, "%s/%s.exe" % (name, target))
         z.write(exe_sse4, "%s/%s-sse4.exe" % (name, target))
+        if os.path.isfile(phonon_dll):
+            z.write(phonon_dll, "%s/phonon.dll" % name)
         z.writestr("%s/README.txt" % name, readme.replace("\n", "\r\n"))
         z.writestr("%s/THIRD-PARTY-NOTICES.txt" % name, text)
         if manifest is not None:
@@ -649,6 +657,11 @@ def package_linux(game, target, title, version, release, build, cmake, root, fmt
     os.makedirs(out_dir, exist_ok=True)
     outputs = []
 
+    runtime_libs = []
+    phonon_so = os.path.join(os.path.dirname(exe), "libphonon.so")
+    if os.path.isfile(phonon_so):
+        runtime_libs.append((phonon_so, "libphonon.so"))
+
     if fmt in ("tar.gz", "all"):
         out = os.path.join(out_dir, "%s-linux-x64.tar.gz" % name)
         now = time.time()
@@ -661,7 +674,7 @@ def package_linux(game, target, title, version, release, build, cmake, root, fmt
             tar.addfile(info, io.BytesIO(data))
 
         with tarfile.open(out, "w:gz", compresslevel=9) as tar:
-            for path, inside in ((exe, target), (exe_sse4, target + "-sse4")):
+            for path, inside in ((exe, target), (exe_sse4, target + "-sse4"), *runtime_libs):
                 with open(path, "rb") as f:
                     add_bytes(tar, "%s/%s" % (name, inside), f.read(), 0o755)
             add_bytes(tar, "%s/README.txt" % name, readme.encode("utf-8"))
@@ -676,7 +689,8 @@ def package_linux(game, target, title, version, release, build, cmake, root, fmt
     if fmt in ("appimage", "all"):
         out = os.path.join(out_dir, "%s-linux-x64.AppImage" % name)
         build_appimage(out, game, root, release, target, title, exe, exe_sse4, readme, text,
-                       extras=extras_text, appimagetool=appimagetool, recomplauncher_json=manifest)
+                       extras=extras_text, appimagetool=appimagetool, recomplauncher_json=manifest,
+                       runtime_libs=runtime_libs)
         print("package: %s (%.1f MB; needs %s)" % (out, os.path.getsize(out) / 1e6, ", ".join(needed)))
         outputs.append(out)
 

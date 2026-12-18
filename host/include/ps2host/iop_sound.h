@@ -63,12 +63,14 @@ void EnableNativeSound(bool on);                            // makes iop::Run dr
    Spu2), and SetPcmInputVolume forwards to it. Pass nullptr to restore Spu2. */
 struct NativeAudioMixer {
     using Output = std::function<void(const s16* frames, u32 count)>;
+    using OutputFloat = std::function<void(const float* frames, u32 count, u32 channels)>;
     virtual ~NativeAudioMixer() = default;
     // Advance playback toward `now_us`; may stop early at a stream half boundary
     // so a host refill callback runs before playback resumes.
     virtual void Advance(u64 now_us) = 0;
     virtual u64  PlayedUs() const = 0;
     virtual void SetOutput(Output output) = 0;
+    virtual void SetOutputFloat(OutputFloat output) { (void)output; }
     virtual void SetInputVolume(u32 core, u32 percent) { (void)core; (void)percent; }
 };
 void SetNativeAudioMixer(NativeAudioMixer* mixer);

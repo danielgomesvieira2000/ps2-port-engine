@@ -1807,6 +1807,9 @@ namespace {
 NativeAudioMixer::Output AudioSink() {
     return [](const s16* frames, u32 count) { AudioFrames(frames, count); };
 }
+NativeAudioMixer::OutputFloat AudioFloatSink() {
+    return [](const float* frames, u32 count, u32 channels) { AudioFramesFloat(frames, count, channels); };
+}
 }  // namespace
 
 void SetPcmInputVolume(u32 core, u32 percent) {
@@ -1823,6 +1826,7 @@ void EnableSound() {
     if (s.mixer) {
         s.spu.SetOutput(nullptr);
         s.mixer->SetOutput(AudioSink());
+        s.mixer->SetOutputFloat(AudioFloatSink());
     } else {
         s.spu.SetOutput(AudioSink());
     }
@@ -1830,7 +1834,10 @@ void EnableSound() {
 
 void SetNativeAudioMixer(NativeAudioMixer* mixer) {
     Sound& s = S();
-    if (s.mixer && s.mixer != mixer) s.mixer->SetOutput(nullptr);
+    if (s.mixer && s.mixer != mixer) {
+        s.mixer->SetOutput(nullptr);
+        s.mixer->SetOutputFloat(nullptr);
+    }
     s.mixer = mixer;
     if (s.mixer) {
         for (u32 c = 0; c < 2; ++c)
@@ -1840,6 +1847,7 @@ void SetNativeAudioMixer(NativeAudioMixer* mixer) {
         if (s.mixer) {
             s.spu.SetOutput(nullptr);
             s.mixer->SetOutput(AudioSink());
+            s.mixer->SetOutputFloat(AudioFloatSink());
         } else {
             s.spu.SetOutput(AudioSink());
         }

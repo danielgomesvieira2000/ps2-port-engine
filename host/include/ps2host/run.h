@@ -934,6 +934,15 @@ void SetPadHold(bool hold);
 /* ...and/or recorded to a WAV file (--audio-wav). */
 bool OpenWavDump(const std::string& path);
 void AudioFrames(const short* frames, unsigned count);
+/* Interleaved 48 kHz float frames with `channels` in {2, 6, 8} (SMPTE order:
+   2 = FL,FR; 6 = FL,FR,FC,LFE,BL,BR; 8 = FL,FR,FC,LFE,BL,BR,SL,SR). */
+void AudioFramesFloat(const float* frames, unsigned count, unsigned channels);
+/* Request 2 (stereo/HRTF), 6 (5.1), or 8 (7.1) output channels. Safe to call
+   before or after OpenAudio(); reopens the audio stream when active. */
+void SetAudioOutputChannels(unsigned channels);
+unsigned AudioOutputChannels();
+/* Actual channel count opened on the playback device (0 when closed). */
+unsigned AudioDeviceChannels();
 /* Whether the SPU2's output goes anywhere (a device or --audio-wav). */
 bool AudioActive();
 /* What the ring holds beyond its target dropped (faded in from where it

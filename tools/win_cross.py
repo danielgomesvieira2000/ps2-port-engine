@@ -288,6 +288,9 @@ def build(game, sysroot: str, sse4: bool = False, jobs: int = 0, lto_jobs: int =
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, target + ("-sse4.exe" if sse4 else ".exe"))
     shutil.copy2(built, out)
+    phonon = os.path.join(binary, "phonon.dll")
+    if os.path.isfile(phonon):
+        shutil.copy2(phonon, os.path.join(out_dir, "phonon.dll"))
     print("win_cross: built %s (clang-cl, %s%s, Vulkan-only)"
           % (out, "SSE4.1" if sse4 else "AVX2", ", ThinLTO" if lto == "ON" else ""))
     return out

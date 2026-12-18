@@ -101,6 +101,9 @@ set(BUILD_SHARED_LIBS OFF)
 include(${PS2_ENGINE_DIR}/cmake/libchdr.cmake)
 target_link_libraries(ps2host PRIVATE chdr-static)
 
+# Steam Audio C SDK (headers + dynamically loaded runtime library).
+include(${PS2_ENGINE_DIR}/cmake/steam_audio.cmake)
+
 # Texture packs (texture_pack.cpp): single headers, pinned by hash - xxHash
 # (BSD-2-Clause; PCSX2's names are XXH3 hashes), bcdec (MIT or Unlicense; DDS
 # BC1-BC7) and stb_image (MIT or public domain; PNG). And for the host's music

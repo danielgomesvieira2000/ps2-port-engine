@@ -267,6 +267,9 @@ def build(game, jobs: int, sse4: bool = False, native: bool = False, lto_jobs: i
         run(configure)
         run(["cmake", "--build", cmake_dir, "--target", target, "-j", str(jobs)])
         shutil.copy2(os.path.join(cmake_dir, target), os.path.join(out, folder))
+        phonon = os.path.join(cmake_dir, "libphonon.so")
+        if os.path.isfile(phonon):
+            shutil.copy2(phonon, os.path.join(out, "libphonon.so"))
         print("built %s%s (native)" % (os.path.join(out, folder), " (ThinLTO)" if lto else ""))
         return
 
@@ -311,6 +314,7 @@ def build(game, jobs: int, sse4: bool = False, native: bool = False, lto_jobs: i
         configure_cmd,
         "cmake --build /build/%s --target %s -j %d" % (shlex.quote(folder), shlex.quote(target), jobs),
         "cp /build/%s/%s %s/%s" % (shlex.quote(folder), shlex.quote(target), shlex.quote(inside(root, out)), shlex.quote(folder)),
+        "if [ -f /build/%s/libphonon.so ]; then cp /build/%s/libphonon.so %s/libphonon.so; fi" % (shlex.quote(folder), shlex.quote(folder), shlex.quote(inside(root, out))),
         _export_licences_script("/build/%s" % folder, cmake_export, dep_dirs=dep_dirs),
     ])
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
