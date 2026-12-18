@@ -520,7 +520,10 @@ def lift_function(image: bytes, base: int, start: int, end: int, chunks=()) -> s
             known = jump_targets(image, base, code) | {a for a in _FUNCTION_STARTS if a in by_address}
             dispatched = sorted(a for a in known if a in by_address)
         labels.update(dispatched)
-        loop_heads.update(dispatched)
+        # Not a loop head each: every instruction ticking made a jump-table
+        # function's clock unlike any source's. A loop through a jr has a
+        # backward edge like any other - the jr itself when no branch is -
+        # so the jr ticks when it goes backward (below), and only then.
     for _first, last in ranges[:-1]:
         if inside(last):
             labels.add(last)                # a piece that runs on into another
@@ -570,7 +573,8 @@ def lift_function(image: bytes, base: int, start: int, end: int, chunks=()) -> s
         elif m == "jr" and ins.rs == 31:
             body = [slot_text, "return;"]
         elif m == "jr":
-            body = ["jump = (u32)%s;" % _r(ins.rs), slot_text, "goto dispatch;"]
+            body = ["jump = (u32)%s;" % _r(ins.rs), slot_text,
+                    "if (jump <= 0x%08Xu) lifted::Tick(c, jump);" % ins.addr, "goto dispatch;"]
         elif m == "jalr":
             body = ["{ u32 target = (u32)%s;" % _r(ins.rs), slot_text, link,
                     "lifted::Call(c, target); }"]

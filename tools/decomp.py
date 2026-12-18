@@ -813,10 +813,7 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
                                  % (compared[i], ran[i]))
         else:
             outcomes[address] = "equivalent (%d of %d cases compared)" % (compared[i], ran[i])
-            if ticks[i] and address in (jump_tables or ()):
-                outcomes[address] += (" - loop ticks not comparable: its lifted form ticks at"
-                                      " every jump-table target")
-            elif ticks[i]:
+            if ticks[i]:
                 outcomes[address] += (" - loop ticks differ in %d: a --virtual-time run shifts"
                                       % ticks[i])
     return outcomes

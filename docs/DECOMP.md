@@ -94,10 +94,11 @@ exactly until they match or it is recorded again.
 
 It compares with the form the port ships (`src/lifted`: structured where
 that verified), so what it says of ticks is what a run of the game sees. A
-function with a jump table is the exception it reports as such: its lifted
-form ticks before every instruction, every one being a possible target, and
-no source can tick like that - a run sensitive to its timing shifts (File
-#2's sound loader alone shifts a walking run's animated sky).
+function with a jump table ticks like any other: at its loops' heads, and at
+an indirect jump only when it goes backward (a loop closed by the jump
+itself) - `if (backward) LoopTick(c, target)` in source. (Until 2026-12-18
+the lifted form ticked before every instruction of such a function, each
+being a possible target, which no source could match.)
 
 **Overlays.** An overlay's functions are checked with its own directory
 (`--game games/<name>/overlays/<overlay>`, sources in its `decomp/`), its
