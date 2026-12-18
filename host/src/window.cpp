@@ -217,7 +217,7 @@ float SettingAspect() {
     float width = 0.0f, height = 0.0f;
     if (std::sscanf(aspect.c_str(), "%f:%f", &width, &height) == 2 && width > 0.0f && height > 0.0f) {
         const float shape = width / height;
-        if (shape >= 1.0f && shape <= 4.0f) return shape;
+        if (shape >= 0.5f && shape <= 5.0f) return shape;
     }
     return 4.0f / 3.0f;
 }
