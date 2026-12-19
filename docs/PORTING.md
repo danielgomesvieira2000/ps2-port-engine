@@ -113,6 +113,8 @@ Options for finding out why boot stops, passed after `run --`:
 | `PS2HOST_AUDIO_LOG=1`, `PS2HOST_AUDIO_MUTE=1`, `PS2HOST_SPU_LOG=1`, `PS2HOST_SPU_NO_REVERB=1` | sound, looked into: every two seconds how the SPU2's samples came (the longest wait between batches) and what the device made of them (ran out, dropped, fewest buffers queued); the device played unheard; once a second the voices sounding, their volumes fixed or sweeping, the main volumes; the reverb left out |
 | `--watch-write ADDR` | every store to a guest address, with the function making it and four of its callers |
 | `--iop-trace` | every IOP library call the game's own modules make |
+| `PS2HOST_RPC_TRACE=<sid>`, `PS2HOST_SPU2_TRACE=FILE` | a module server's RPC calls and answers (sid in hex) - what a native answer must give; every write to the SPU2 with the emulated time, for `engine/tools/spu2_trace_diff.py` (a native driver against the interpreted one) |
+| `PS2HOST_SOUND_THREAD=off` | with native sound drivers: the SPU2 mixed on the game's thread, not the sound worker's |
 | `--timeout S` | the time limit (30 s); `--budget N` makes a run deterministic |
 
 The guest's own debug output (`kputs`) appears as `[guest]` lines.
@@ -498,6 +500,11 @@ so a new game gets them as soon as its routines are named.
    GPU renderer is under way: engine/docs/GPU.md.
 6. **Audio** (begun): the SPU2 (`spu2.cpp`) decodes, envelopes and mixes its
    voices at 48 kHz, with the reverb libsd sets; `--audio` plays them and `--audio-wav` records them.
+   A game's sound drivers can instead be answered natively (File #2 does:
+   engine/docs/SOUND.md): `ps2host/libsd.h` drives the SPU2 from native
+   code, `ps2host/hsyn.h` is Sony's hardware synthesizer, `ps2host/adx.h`
+   decodes CRI's ADX; with no IOP code left, `libsd::RunOffThread` mixes the
+   SPU2 on a worker thread, sample for sample as on the game's.
    **Input**: a DualShock 2 on the window's game controller (SDL3) and the keyboard (`dbc.cpp`). Then saves and
    enhancements.
 
