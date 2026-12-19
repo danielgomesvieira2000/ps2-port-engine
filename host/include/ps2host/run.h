@@ -496,6 +496,15 @@ void SetWindowBadge(const std::string& text);
    it, scaled to 640 x 448; none when empty). The picture shown is
    LoadingScreen's (640 x 448), false when there is none; the game's sound
    is silent meanwhile (LoadingScreenShown). */
+/* A movie's picture in place of the game's (a port playing a movie of its
+   own - a replacement at its own resolution, beyond what the game's frame
+   can hold): BGRA (B first), width x height, shown letterboxed into the
+   picture's shape (PictureAspect, or the window's) at full resolution,
+   until ClearMoviePicture. MoviePicture gives it as it is shown (the
+   presenters' and the frame dumps'), false when there is none. */
+void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height);
+void ClearMoviePicture();
+bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height);
 void SetLoadingScreen(const std::vector<std::string>& lines);
 void SetLoadingPicture(const std::vector<u32>& pixels, u32 width, u32 height);
 bool LoadingScreen(std::vector<u32>* pixels);

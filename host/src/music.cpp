@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <mutex>
 #include <vector>
 
@@ -49,6 +50,20 @@ struct Music {
 
 Music& M() {
     static Music m;
+    return m;
+}
+
+// A movie's own sound (MovieSoundStart).
+struct MovieSound {
+    std::mutex lock;
+    bool on = false;
+    std::deque<short> frames;           // stereo, 48 kHz, not yet played
+    double played = 0;                  // frames taken (the movie's clock)
+    double owed = 0;                    // MusicBlank's frames due and not yet taken
+};
+
+MovieSound& Movie() {
+    static MovieSound m;
     return m;
 }
 
@@ -186,8 +201,55 @@ double MusicLength() {
     return m.loaded && m.song.hz ? m.song.total_frames / m.song.hz : 0.0;
 }
 
+void MovieSoundStart() {
+    MovieSound& s = Movie();
+    std::lock_guard<std::mutex> hold(s.lock);
+    s.on = true;
+    s.frames.clear();
+    s.played = 0;
+    s.owed = 0;
+}
+
+void MovieSoundPush(const short* frames, std::size_t count) {
+    MovieSound& s = Movie();
+    std::lock_guard<std::mutex> hold(s.lock);
+    if (s.on) s.frames.insert(s.frames.end(), frames, frames + 2 * count);
+}
+
+std::size_t MovieSoundQueued() {
+    MovieSound& s = Movie();
+    std::lock_guard<std::mutex> hold(s.lock);
+    return s.frames.size() / 2;
+}
+
+double MovieSoundPosition() {
+    MovieSound& s = Movie();
+    std::lock_guard<std::mutex> hold(s.lock);
+    return s.played / kRate;
+}
+
+void MovieSoundStop() {
+    MovieSound& s = Movie();
+    std::lock_guard<std::mutex> hold(s.lock);
+    s.on = false;
+    s.frames.clear();
+}
+
 void MusicBlank() {
     if (AudioActive()) return;
+    {
+        // No sound going out: the movie's taken by the blanks instead, silently.
+        MovieSound& s = Movie();
+        std::lock_guard<std::mutex> hold(s.lock);
+        if (s.on) {
+            // A blank's 800.8 frames: the fraction carried, so its clock keeps the blanks'.
+            s.owed += kRate / 59.94;
+            const std::size_t n = std::min<std::size_t>(s.frames.size() / 2, std::size_t(s.owed));
+            s.owed = std::min(s.owed - double(n), kRate / 59.94);  // (running dry holds the clock)
+            s.frames.erase(s.frames.begin(), s.frames.begin() + std::ptrdiff_t(2 * n));
+            s.played += double(n);
+        }
+    }
     Music& m = M();
     std::lock_guard<std::mutex> hold(m.lock);
     if (!m.loaded || m.paused || m.song.ended || !m.song.hz) return;
@@ -196,12 +258,32 @@ void MusicBlank() {
 }
 
 bool MusicMixing() {
+    {
+        MovieSound& s = Movie();
+        std::lock_guard<std::mutex> hold(s.lock);
+        if (s.on) return true;
+    }
     Music& m = M();
     std::lock_guard<std::mutex> hold(m.lock);
     return m.loaded && !m.song.ended;
 }
 
 void MusicMix(short* frames, unsigned count) {
+    {
+        // A movie's own sound: in the game's place (muted under it).
+        MovieSound& s = Movie();
+        std::lock_guard<std::mutex> hold(s.lock);
+        if (s.on) {
+            const std::size_t n = std::min<std::size_t>(count, s.frames.size() / 2);
+            for (std::size_t k = 0; k < n; ++k) {
+                frames[2 * k] = s.frames[2 * k];
+                frames[2 * k + 1] = s.frames[2 * k + 1];
+            }
+            for (std::size_t k = n; k < count; ++k) frames[2 * k] = frames[2 * k + 1] = 0;
+            s.frames.erase(s.frames.begin(), s.frames.begin() + std::ptrdiff_t(2 * n));
+            s.played += double(n);
+        }
+    }
     Music& m = M();
     std::lock_guard<std::mutex> hold(m.lock);
     if (!m.loaded || m.paused || m.song.ended) return;

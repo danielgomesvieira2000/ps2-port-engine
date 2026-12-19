@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -1294,6 +1295,52 @@ std::vector<u32> g_loading_picture;            // SetLoadingPicture's, 640 x 448
 std::atomic<bool> g_loading_shown{false};
 }  // namespace
 
+namespace {
+std::mutex g_movie_mutex;
+std::vector<u32> g_movie_picture;              // SetMoviePicture's, letterboxed
+u32 g_movie_width = 0, g_movie_height = 0;
+}  // namespace
+
+void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height) {
+    if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
+    // Letterboxed (or pillarboxed) into the picture's shape: the display
+    // stretches what it is given to that shape.
+    const double aspect = PictureAspect(), own = double(width) / height;
+    u32 w = width, h = height;
+    if (own > aspect + 1e-3) h = u32(std::lround(width / aspect));
+    else if (own < aspect - 1e-3) w = u32(std::lround(height * aspect));
+    w = std::max(w, width);
+    h = std::max(h, height);
+    std::vector<u32> canvas;
+    if (w == width && h == height) {
+        canvas = pixels;
+    } else {
+        canvas.assign(std::size_t(w) * h, 0xFF000000u);
+        const u32 x0 = (w - width) / 2, y0 = (h - height) / 2;
+        for (u32 y = 0; y < height; ++y)
+            std::memcpy(&canvas[std::size_t(y0 + y) * w + x0], &pixels[std::size_t(y) * width], width * sizeof(u32));
+    }
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    g_movie_picture = std::move(canvas);
+    g_movie_width = w;
+    g_movie_height = h;
+}
+
+void ClearMoviePicture() {
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    g_movie_picture.clear();
+    g_movie_width = g_movie_height = 0;
+}
+
+bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height) {
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    if (g_movie_picture.empty()) return false;
+    *pixels = g_movie_picture;
+    *width = g_movie_width;
+    *height = g_movie_height;
+    return true;
+}
+
 void SetLoadingScreen(const std::vector<std::string>& lines) {
     std::lock_guard<std::mutex> lock(g_loading_mutex);
     g_loading_lines = lines;
@@ -1354,8 +1401,8 @@ void PresentFrame() {
         KeepFullscreenSetting();
         std::vector<u32> pixels;
         u32 w = 0, h = 0;
-        bool got = LoadingScreen(&pixels);          // a port's loading screen in the game's place
-        if (got) w = 640, h = 448;
+        bool got = MoviePicture(&pixels, &w, &h);   // a port's movie at its own resolution
+        if (!got && (got = LoadingScreen(&pixels))) w = 640, h = 448;   // a port's loading screen in the game's place
         else got = (g_picture_source && g_picture_source(&pixels, &w, &h)) || gs::TheGs().Picture(&pixels, &w, &h);
         // (A lost device is no closed window: made again at the frame's start, gpu_bridge's RecoverLostGpu.)
         if (got && !g_display->Present(pixels.data(), w, h) && !ps2gpu::DeviceLost()) {

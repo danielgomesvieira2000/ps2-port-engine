@@ -20,6 +20,9 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/kernel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/devices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/ipu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/mpeg_video.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/media_file.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/mpeg_audio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vif1_worker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/fiber.cpp
@@ -194,6 +197,7 @@ if(WIN32)
     target_link_libraries(ps2host PRIVATE ws2_32)         # the IOP's inet (iop_inet.cpp)
     target_link_libraries(ps2host PRIVATE iphlpapi)       # this PC's networks (networks.cpp)
     target_link_libraries(ps2host PRIVATE winhttp bcrypt) # the update check (updater.cpp)
+    target_link_libraries(ps2host PRIVATE mfplat mfreadwrite mfuuid)  # a movie of the player's (media_file.cpp)
 endif()
 if(NOT MSVC)
     # clang or GCC (Android's NDK): translated code throws lifted::Abort; no

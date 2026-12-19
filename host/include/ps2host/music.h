@@ -10,6 +10,7 @@
 #ifndef PS2HOST_MUSIC_H
 #define PS2HOST_MUSIC_H
 
+#include <cstddef>
 #include <string>
 
 namespace ps2host {
@@ -31,6 +32,19 @@ bool MusicEnded();
    frames counted as it is opened). */
 double MusicPosition();
 double MusicLength();
+
+/* A movie's own sound (a port's replacement movie with a sound track): the
+   game's sound muted while it plays, and in its place these frames (stereo,
+   48 kHz), pushed as they are decoded - a few tenths of a second ahead is
+   plenty. Taken by the same clock as the rest (the SPU2's output, or the
+   blanks with no sound going out), so MovieSoundPosition - the seconds of it
+   played - is the clock the movie's pictures follow: they cannot drift from
+   it. Running dry plays silence and holds the position. */
+void MovieSoundStart();
+void MovieSoundPush(const short* frames, std::size_t count);
+std::size_t MovieSoundQueued();
+double MovieSoundPosition();
+void MovieSoundStop();
 
 /* The SPU2's frames (stereo, 48 kHz) with the music mixed in: audio.cpp's,
    before they go out. */

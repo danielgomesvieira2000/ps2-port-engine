@@ -706,7 +706,16 @@ void FrameDone(u64 frame) {
     char name[64];
     std::snprintf(name, sizeof name, "/frame_%06llu.bmp", static_cast<unsigned long long>(frame));
     std::vector<u32> cover;             // a port's loading screen, as shown in the game's place
-    if (LoadingScreen(&cover) ? WriteCoverBmp(g_frames_dir + name, cover) : gs::TheGs().WriteBmp(g_frames_dir + name))
+    u32 movie_w = 0, movie_h = 0;
+    bool covered = LoadingScreen(&cover);
+    if (!covered && MoviePicture(&cover, &movie_w, &movie_h)) {     // a port's movie, at 640 x 448
+        std::vector<u32> scaled(640 * 448);
+        for (u32 y = 0; y < 448; ++y)
+            for (u32 x = 0; x < 640; ++x) scaled[y * 640 + x] = cover[std::size_t(y * movie_h / 448) * movie_w + x * movie_w / 640];
+        cover = std::move(scaled);
+        covered = true;
+    }
+    if (covered ? WriteCoverBmp(g_frames_dir + name, cover) : gs::TheGs().WriteBmp(g_frames_dir + name))
         ++g_frames_written;
     // VU1's memories beside the picture, for engine/tools/vudis.py.
     for (const auto& [file, span] : {std::make_pair("/vu1_micro.bin", Vu1().micro), std::make_pair("/vu1_data.bin", Vu1().data)})
