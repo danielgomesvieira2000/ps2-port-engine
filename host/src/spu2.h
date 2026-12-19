@@ -72,6 +72,11 @@ public:
     // Host gain for a core's PCM input, applied after the game's own volume.
     // A 5 ms ramp makes live menu changes click-free; capture RAM is unchanged.
     void SetInputVolume(u32 core, u32 percent);
+    /* A native driver's mix (libsd::SetNativeMix): the voices and reverb as
+       ever, without what only a driver reading the SPU2 back needs - the
+       capture rings (core 0's output, the voices 1 and 3, the dry and wet
+       mixes written to sound memory each sample, each checked against IRQA). */
+    void SetNativeMix(bool on) { native_mix_ = on; }
     void SetParam(u32 entry, u32 value);
     u32 GetParam(u32 entry) const;
     void SetSwitch(u32 entry, u32 value);
@@ -117,6 +122,7 @@ public:
     static void DecodeBlock(const u8* block, s32 out[28], s32* older, s32* old);
 
 private:
+    bool native_mix_ = false;
     enum class Phase : u8 { Off, Attack, Decay, Sustain, Release };
     /* A volume as it is now (a voice's left or right, a core's main): set to
        a register's fixed value (bit 15 clear: 15 bits, signed), or moved a

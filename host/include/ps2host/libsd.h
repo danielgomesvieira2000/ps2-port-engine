@@ -38,6 +38,10 @@ u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine);
 /* Sound memory written (a sceSdVoiceTrans's effect). */
 void Write(u32 spu_address, const std::uint8_t* data, u32 size);
 
+/* The SPU2 mixed for a native driver: without the capture rings an IOP
+   driver could read back (Spu2::SetNativeMix) - the same sound, less work. */
+void SetNativeMix(bool on);
+
 /* A function run every `period_us` of the IOP's time, from the IOP's timer
    service, until the program ends. */
 void AddHostTimer(std::uint64_t period_us, std::function<void()> tick);

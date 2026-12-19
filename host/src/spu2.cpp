@@ -745,7 +745,7 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                     // sends nothing, exactly: its sample is not worked out.
                     // Voices 1 and 3 are, for the capture rings.
                     const bool heard = v.level != 0 && (v.left.now != 0 || v.right.now != 0 || log);
-                    if (heard || i == 1 || i == 3) {
+                    if (heard || (!native_mix_ && (i == 1 || i == 3))) {
                         // new, old, older, oldest: the sample at the counter and
                         // the three before it (the window's first three are the
                         // last block's).
@@ -763,8 +763,8 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                     if (c.switches[kVmixer] & (1u << i)) wet_right += sent_right;
                     Envelope(v);
                 }
-                if (i == 1) capture(core == 0 ? 0x0800 : 0x1800, shaped);
-                if (i == 3) capture(core == 0 ? 0x0C00 : 0x1C00, shaped);
+                if (!native_mix_ && i == 1) capture(core == 0 ? 0x0800 : 0x1800, shaped);
+                if (!native_mix_ && i == 3) capture(core == 0 ? 0x0C00 : 0x1C00, shaped);
                 if (!v.pitch) continue;
                 v.counter += v.pitch;
                 while (v.counter >= kBlockSpan) {
@@ -774,10 +774,12 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
             }
             if (log) c.peak_voices = std::max(c.peak_voices, std::max(std::abs(core_left), std::abs(core_right)));
             const u32 mix_base = core == 0 ? 0x2000 : 0x3000;
-            capture(mix_base, core_left);
-            capture(mix_base + 0x400, core_right);
-            capture(mix_base + 0x800, wet_left);
-            capture(mix_base + 0xC00, wet_right);
+            if (!native_mix_) {
+                capture(mix_base, core_left);
+                capture(mix_base + 0x400, core_right);
+                capture(mix_base + 0x800, wet_left);
+                capture(mix_base + 0xC00, wet_right);
+            }
             const u32 mix = c.mmix;
             core_left = mix & 0x800 ? Clamp16(core_left) : 0;
             core_right = mix & 0x400 ? Clamp16(core_right) : 0;

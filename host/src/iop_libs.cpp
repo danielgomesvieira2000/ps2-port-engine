@@ -1537,4 +1537,5 @@ u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine) {
     return u32(pitch > 0x3FFF ? 0x3FFF : pitch);
 }
 void Write(u32 spu_address, const std::uint8_t* data, u32 size) { S().spu.Write(spu_address, data, size); }
+void SetNativeMix(bool on) { S().spu.SetNativeMix(on); }
 }  // namespace ps2host::libsd
