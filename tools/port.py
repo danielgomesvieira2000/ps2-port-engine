@@ -136,7 +136,10 @@ def overlays_source(game, out: str, pairs=()) -> str:
             if name.endswith(".cpp"):
                 wrapper = "%s_%s" % (space, name)
                 wrappers.add(wrapper)
-                path = os.path.abspath(os.path.join(translated, name)).replace("\\", "/")
+                # Relative to the wrapper (a quoted include's first place to
+                # look): the same text on Windows and in the Linux build's
+                # container, where an absolute Windows path does not exist.
+                path = os.path.relpath(os.path.join(translated, name), out).replace("\\", "/")
                 _write_if_changed(os.path.join(out, wrapper),
                                   '#include "ps2rt/lifted.h"\n\nnamespace %s {\n#include "%s"\n}\n'
                                   % (space, path))

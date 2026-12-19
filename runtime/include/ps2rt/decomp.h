@@ -73,6 +73,11 @@ inline void Store(u32 a, s32 v) { generated::Write32(a, u32(v)); }
 inline void Store(u32 a, u32 v) { generated::Write32(a, v); }
 inline void Store(u32 a, s64 v) { generated::Write64(a, u64(v)); }
 inline void Store(u32 a, u64 v) { generated::Write64(a, v); }
+/* A 64-bit value of the other 64-bit type: (unsigned) long long where u64 is
+   unsigned long (Linux, macOS) - `u64(x) | 0x...ull` is one - stored whole. */
+template <class T, std::enable_if_t<sizeof(T) == 8 && std::is_integral_v<T> && !std::is_same_v<T, u64> &&
+                                        !std::is_same_v<T, s64>, int> = 0>
+inline void Store(u32 a, T v) { generated::Write64(a, u64(v)); }
 
 /* An lvalue in guest memory: reads and writes go to the address. */
 template <class T>

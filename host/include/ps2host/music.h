@@ -37,9 +37,10 @@ double MusicLength();
    game's sound muted while it plays, and in its place these frames (stereo,
    48 kHz), pushed as they are decoded - a few tenths of a second ahead is
    plenty. Taken by the same clock as the rest (the SPU2's output, or the
-   blanks with no sound going out), so MovieSoundPosition - the seconds of it
-   played - is the clock the movie's pictures follow: they cannot drift from
-   it. Running dry plays silence and holds the position. */
+   blanks with no sound going out) as the movie's pictures are (ClockNs):
+   started together, they cannot drift apart. MovieSoundPosition - the
+   seconds of it played - says how far it is. Running dry plays silence and
+   holds the position. */
 void MovieSoundStart();
 void MovieSoundPush(const short* frames, std::size_t count);
 std::size_t MovieSoundQueued();

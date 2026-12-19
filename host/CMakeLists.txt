@@ -112,6 +112,7 @@ foreach(entry
 endforeach()
 target_include_directories(ps2host PRIVATE ${third_party_dir})
 target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/texture_pack.cpp)
+include(${CMAKE_CURRENT_LIST_DIR}/av1_opus.cmake)
 
 # The window through SDL3 and Vulkan (engine/gpu), with GDI as the fallback.
 option(PS2HOST_VULKAN "Present the picture through SDL3 and Vulkan" ON)

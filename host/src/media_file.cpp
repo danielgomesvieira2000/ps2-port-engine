@@ -2,6 +2,33 @@
 
 #include "ps2host/media_file.h"
 
+#include <algorithm>
+#include <cctype>
+
+namespace ps2host::media {
+#ifdef PS2HOST_AV1
+/* AV1 + Opus in WebM or Matroska, decoded by the engine itself (webm_file.cpp). */
+std::unique_ptr<File> OpenMatroska(const std::string& path, std::string* error);
+#endif
+std::unique_ptr<File> OpenSystem(const std::string& path, std::string* error);
+
+std::unique_ptr<File> File::Open(const std::string& path, std::string* error) {
+    std::string ext = path.substr(std::min(path.size(), path.find_last_of('.')));
+    for (char& ch : ext) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+#ifdef PS2HOST_AV1
+    std::string native_why;
+    if (ext == ".webm" || ext == ".mkv") {
+        if (auto file = OpenMatroska(path, &native_why)) return file;
+    }
+#endif
+    auto file = OpenSystem(path, error);
+#ifdef PS2HOST_AV1
+    if (!file && !native_why.empty()) *error = native_why + "; and the system: " + *error;
+#endif
+    return file;
+}
+}  // namespace ps2host::media
+
 #ifdef _WIN32
 
 #define WIN32_LEAN_AND_MEAN
@@ -122,6 +149,7 @@ public:
     double FrameRate() const override { return rate_; }
     bool HasVideo() const override { return video_; }
     bool HasAudio() const override { return audio_; }
+    const char* Decoder() const override { return "the system (Media Foundation)"; }
 
     bool NextVideo(std::vector<std::uint32_t>* bgra, double* seconds) override {
         while (video_ && !video_done_) {
@@ -230,7 +258,7 @@ private:
 
 }  // namespace
 
-std::unique_ptr<File> File::Open(const std::string& path, std::string* error) {
+std::unique_ptr<File> OpenSystem(const std::string& path, std::string* error) {
     if (!Started()) {
         *error = "Media Foundation is not available";
         return nullptr;
@@ -246,8 +274,8 @@ std::unique_ptr<File> File::Open(const std::string& path, std::string* error) {
 
 namespace ps2host::media {
 
-std::unique_ptr<File> File::Open(const std::string&, std::string* error) {
-    *error = "modern video files are Windows-only for now (MPEG-1 and MPEG-2 play everywhere)";
+std::unique_ptr<File> OpenSystem(const std::string&, std::string* error) {
+    *error = "no system decoder here (AV1 + Opus in WebM/MKV, and MPEG-1/2, play on every system)";
     return nullptr;
 }
 

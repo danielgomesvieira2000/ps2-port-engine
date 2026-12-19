@@ -34,6 +34,8 @@ public:
     virtual double FrameRate() const = 0;        // 0 when the file does not say
     virtual bool HasVideo() const = 0;
     virtual bool HasAudio() const = 0;
+    /* Whose decoders: "the engine (AV1, Opus)" or "the system (Media Foundation)". */
+    virtual const char* Decoder() const = 0;
 
     /* The next picture and its time (seconds from the start); false at the end. */
     virtual bool NextVideo(std::vector<std::uint32_t>* bgra, double* seconds) = 0;
