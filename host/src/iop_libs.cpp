@@ -34,6 +34,7 @@
 #include "iop_vm_internal.h"
 #include "spu2.h"
 #include "ps2host/disc.h"
+#include "ps2host/libsd.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
@@ -1508,3 +1509,32 @@ std::string SoundIrqTrace() {
 
 }  // namespace iop
 }  // namespace ps2host
+
+// ---------------------------------------------------------------- libsd for native code (ps2host/libsd.h)
+
+namespace ps2host::libsd {
+using iop::S;
+void Init() {
+    // As sceSdInit is answered (SdInit): every voice of both cores mixed, dry and into the effect.
+    for (u32 core = 0; core < 2; ++core)
+        for (u32 which : {0x18u, 0x19u, 0x1Au, 0x1Bu}) S().spu.SetSwitch((which << 8) | core, 0xFFFFFF);
+}
+void SetParam(u32 entry, u32 value) { S().spu.SetParam(entry & 0xFFFF, value & 0xFFFF); }
+u32 GetParam(u32 entry) { return S().spu.GetParam(entry & 0xFFFF); }
+void SetSwitch(u32 entry, u32 value) { S().spu.SetSwitch(entry & 0xFFFF, value); }
+u32 GetSwitch(u32 entry) { return S().spu.GetSwitch(entry & 0xFFFF); }
+void SetAddr(u32 entry, u32 value) { S().spu.SetAddr(entry & 0xFFFF, value); }
+u32 GetAddr(u32 entry) { return S().spu.GetAddr(entry & 0xFFFF); }
+void SetCoreAttr(u32 entry, u32 value) { S().spu.SetCoreAttr(entry & 0xFFFF, value); }
+void SetEffectAttr(u32 core, u32 mode, s32 depth_left, s32 depth_right, u32 delay, u32 feedback) {
+    S().spu.SetEffectAttr(core, mode, depth_left, depth_right, delay, feedback);
+}
+u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine) {
+    // As the modules' sceSdNote2Pitch is answered (SdNote2Pitch).
+    const double semitones = (double(s32(note & 0xFFFF)) - double(center_note & 0xFFFF)) +
+                             (double(std::int16_t(fine & 0xFFFF)) - double(center_fine & 0xFFFF)) / 128.0;
+    const double pitch = 4096.0 * std::pow(2.0, semitones / 12.0);
+    return u32(pitch > 0x3FFF ? 0x3FFF : pitch);
+}
+void Write(u32 spu_address, const std::uint8_t* data, u32 size) { S().spu.Write(spu_address, data, size); }
+}  // namespace ps2host::libsd

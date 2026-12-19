@@ -1,0 +1,60 @@
+/*
+ * libsd for native code: what a game's sound driver on the IOP asks of Sony's
+ * sound library (sceSdSetParam, sceSdSetSwitch, ...), callable from the host
+ * - a native driver in place of an interpreted module (a port's, Sony's
+ * hardware synthesizer: ps2host/hsyn.h) writes the SPU2 exactly as the
+ * module did, through the same library the host answers it with
+ * (iop_libs.cpp). The entries are libsd's: SD_VP_VOLL | voice << 1 | core,
+ * SD_S_KON | core, SD_VA_SSA | voice << 1 | core, ...
+ *
+ * And the IOP's clock for it: AddHostTimer runs a function every `period_us`
+ * of the IOP's time, where the IOP's own hardware timers fire (iop_vm.cpp) -
+ * a driver's 240 Hz tick at the moments the module's thread was woken.
+ */
+#pragma once
+
+#include <cstdint>
+#include <functional>
+
+namespace ps2host::libsd {
+
+using u32 = std::uint32_t;
+using s32 = std::int32_t;
+
+/* sceSdInit(0): every voice of both cores mixed dry and into the effect. */
+void Init();
+void SetParam(u32 entry, u32 value);
+u32 GetParam(u32 entry);
+void SetSwitch(u32 entry, u32 value);
+u32 GetSwitch(u32 entry);
+void SetAddr(u32 entry, u32 value);
+u32 GetAddr(u32 entry);
+void SetCoreAttr(u32 entry, u32 value);
+/* sceSdSetEffectAttr(core, {mode, depth L/R, delay, feedback}); mode | 0x100
+   clears the effect's work area as libsd does. */
+void SetEffectAttr(u32 core, u32 mode, s32 depth_left, s32 depth_right, u32 delay, u32 feedback);
+/* sceSdNote2Pitch(center note, center fine, note, fine). */
+u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine);
+/* Sound memory written (a sceSdVoiceTrans's effect). */
+void Write(u32 spu_address, const std::uint8_t* data, u32 size);
+
+/* A function run every `period_us` of the IOP's time, from the IOP's timer
+   service, until the program ends. */
+void AddHostTimer(std::uint64_t period_us, std::function<void()> tick);
+
+}  // namespace ps2host::libsd
+
+namespace ps2host::libsd::entry {
+// The entries native drivers use (libsd.h's values).
+constexpr u32 kVolL = 0x0000, kVolR = 0x0100, kPitch = 0x0200, kAdsr1 = 0x0300, kAdsr2 = 0x0400, kEnvx = 0x0500,
+              kVolXL = 0x0600, kVolXR = 0x0700;
+constexpr u32 kPitchMod = 0x1300, kNoiseOn = 0x1400, kKeyOn = 0x1500, kKeyOff = 0x1600, kEndX = 0x1700,
+              kVmixL = 0x1800, kVmixEL = 0x1900, kVmixR = 0x1A00, kVmixER = 0x1B00;
+constexpr u32 kSsa = 0x2040;
+// A core's (| core): main volume, mix, the inputs' volumes.
+constexpr u32 kMmix = 0x0880, kMvolL = 0x0980, kMvolR = 0x0A80, kAvolL = 0x0D80, kAvolR = 0x0E80, kBvolL = 0x0F80,
+              kBvolR = 0x1080;
+// Core attributes (| core): sceSdSetCoreAttr's.
+constexpr u32 kAttrEffectEnable = 0x2, kAttrIrqEnable = 0x4, kAttrMute = 0x6, kAttrNoiseClock = 0x8, kAttrSpdif = 0xA;
+inline u32 Voice(u32 entry, u32 core, u32 voice) { return entry | voice << 1 | core; }
+}  // namespace ps2host::libsd::entry

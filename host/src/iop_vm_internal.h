@@ -136,6 +136,12 @@ struct Vm {
     std::map<u32, Alarm> alarms;
     std::map<u32, MessageBox> mailboxes;
     std::map<u32, HardTimer> hard_timers;
+    // A native driver's ticks (libsd::AddHostTimer), served with the hard timers.
+    struct HostTimer {
+        u64 period_us = 0, due_us = 0;
+        std::function<void()> tick;
+    };
+    std::vector<HostTimer> host_timers;
     std::vector<std::pair<u32, u32>> completions;  // (function, data): DMA-done callbacks due
     std::map<u32, std::pair<u32, u32>> command_handlers;   // command -> (function, data)
     std::map<u32, RpcServerEntry> rpc_servers;            // server address -> entry

@@ -19,6 +19,7 @@
  */
 
 #include "iop_vm_internal.h"
+#include "ps2host/libsd.h"
 
 #include <chrono>
 #include <cstdio>
@@ -421,6 +422,11 @@ void Run(u64 slice) {
             timer.compare = next;
             timer.due_us = std::max(timer.due_us + HardTimerPeriodUs(timer), now);
         }
+        for (Vm::HostTimer& timer : vm.host_timers) {
+            if (now < timer.due_us) continue;
+            timer.tick();
+            timer.due_us = std::max(timer.due_us + timer.period_us, now);
+        }
         Thread* best = nullptr;
         for (auto& [id, t] : vm.threads)
             if (t.ready && (!best || t.priority < best->priority ||
@@ -774,3 +780,10 @@ std::string Report() {
 
 }  // namespace iop
 }  // namespace ps2host
+
+namespace ps2host::libsd {
+void AddHostTimer(std::uint64_t period_us, std::function<void()> tick) {
+    iop::Vm& vm = iop::TheVm();
+    vm.host_timers.push_back({period_us, vm.NowUs() + period_us, std::move(tick)});
+}
+}  // namespace ps2host::libsd

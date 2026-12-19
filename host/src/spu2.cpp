@@ -11,6 +11,25 @@
 #include <cstring>
 #include <string>
 
+#include "ps2host/run.h"
+
+namespace {
+/* PS2HOST_SPU2_TRACE=<file>: every write to the SPU2 by its driver - a
+   parameter, a switch, an address, a core attribute, an effect, sound memory -
+   a line each, with the emulated clock's milliseconds: two ways of driving it
+   (an IOP driver interpreted, a native one) compared write by write. */
+std::FILE* Trace() {
+    static std::FILE* f = [] {
+        const char* path = std::getenv("PS2HOST_SPU2_TRACE");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    return f;
+}
+void TraceWrite(const char* what, unsigned a, unsigned b) {
+    if (std::FILE* f = Trace()) std::fprintf(f, "%.3f %s %X %X\n", double(ps2host::ClockNs()) / 1e6, what, a, b);
+}
+}  // namespace
+
 namespace ps2host {
 namespace iop {
 
@@ -140,6 +159,7 @@ void Spu2::SetInputVolume(u32 core, u32 percent) {
 }
 
 void Spu2::SetParam(u32 entry, u32 value) {
+    TraceWrite("param", entry, value);
     Core& c = cores_[CoreOf(entry)];
     Voice& v = c.voices[VoiceOf(entry)];
     switch (entry >> 8) {
@@ -212,6 +232,7 @@ void Spu2::Decode(Voice& v) {
 }
 
 void Spu2::SetSwitch(u32 entry, u32 value) {
+    TraceWrite("switch", entry, value);
     Core& c = cores_[CoreOf(entry)];
     const u32 which = (entry >> 8) - 0x13;
     if (which < 16) c.switches[which] = value & 0xFFFFFF;
@@ -241,6 +262,7 @@ Spu2::u32 Spu2::GetSwitch(u32 entry) const {
 }
 
 void Spu2::SetAddr(u32 entry, u32 value) {
+    TraceWrite("addr", entry, value);
     Core& c = cores_[CoreOf(entry)];
     Voice& v = c.voices[VoiceOf(entry)];
     value &= kRamMask;
@@ -272,6 +294,7 @@ Spu2::u32 Spu2::GetAddr(u32 entry) const {
 }
 
 void Spu2::SetCoreAttr(u32 entry, u32 value) {
+    TraceWrite("coreattr", entry, value);
     Core& c = cores_[CoreOf(entry)];
     switch (entry & ~1u) {
         case 0x4: c.irq_enabled = value != 0; break;    // SD_CORE_IRQ_ENABLE
@@ -351,6 +374,8 @@ Spu2::s32 Mul(Spu2::s32 a, Spu2::u16 coefficient) {
 }  // namespace
 
 int Spu2::SetEffectAttr(u32 core, u32 mode, s32 depth_left, s32 depth_right, u32 delay, u32 feedback) {
+    TraceWrite("effect", core << 16 | mode, u32(depth_left) & 0xFFFF);
+    TraceWrite("effect2", u32(depth_right) & 0xFFFF, delay << 16 | feedback);
     Core& c = cores_[core & 1];
     const bool clear = (mode & 0x100) != 0;
     mode &= ~0x100u;
@@ -480,6 +505,12 @@ void Spu2::CheckIrq(u32 core_hint, u32 from, u32 to, const std::function<void(u3
 }
 
 void Spu2::Write(u32 address, const u8* data, u32 size) {
+    if (Trace()) {
+        u32 sum = 0;
+        for (u32 i = 0; i < size; ++i) sum = sum * 31 + data[i];
+        TraceWrite("write", address, size);
+        TraceWrite("writesum", address, sum);
+    }
     for (u32 i = 0; i < size; ++i) ram_[(address + i) & kRamMask] = data[i];
     pending_irqs_.push_back(address & kRamMask);
     pending_irqs_.push_back((address + size) & kRamMask);
