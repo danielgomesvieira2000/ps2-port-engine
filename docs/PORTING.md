@@ -115,6 +115,7 @@ Options for finding out why boot stops, passed after `run --`:
 | `--iop-trace` | every IOP library call the game's own modules make |
 | `PS2HOST_RPC_TRACE=<sid>`, `PS2HOST_SPU2_TRACE=FILE` | a module server's RPC calls and answers (sid in hex) - what a native answer must give; every write to the SPU2 with the emulated time, for `engine/tools/spu2_trace_diff.py` (a native driver against the interpreted one) |
 | `PS2HOST_SOUND_THREAD=off` | with native sound drivers: the SPU2 mixed on the game's thread, not the sound worker's |
+| `PS2HOST_SCENE_CAPTURE=FILE`, `PS2HOST_SCENE_MATCH=1`, `PS2HOST_SCENE_WORLD=1` (File #2) | the native renderer's: every model drawn captured as a draw item (FILE, for `scene_census.py` and `scene_meshes.py`); the VU1 draws matched to their items; the pictures between steps drawn from world state (docs/native/RENDERER.md) - `PS2HOST_SCENE_WORLD_CHECK=1` sets the world's rows against the VU's at each step |
 | `--timeout S` | the time limit (30 s); `--budget N` makes a run deterministic |
 
 The guest's own debug output (`kputs`) appears as `[guest]` lines.
@@ -534,3 +535,16 @@ so a new game gets them as soon as its routines are named.
 
 Each stage is measured the same way: run, read the report, implement what
 stopped it.
+
+### Drawing from world state (hooks for a port)
+
+A port moving a game's drawing to world state (Outbreak's
+docs/native/RENDERER.md) has two engine hooks:
+
+- **`ps2host::SetVu1RunHook`** (`vu_native.h`) gives the port VU1's data
+  memory before every VU1 run, native or microcode, to change what the run
+  reads. Outbreak writes a draw's header rows from world state there.
+- **`ps2host::ListBlendCameraAt`** (`display_list.h`) gives the camera a
+  display-list blend shows its world rows through at a fraction t, so a
+  port's own world-state drawing between steps stays in step with the
+  blended rest.
