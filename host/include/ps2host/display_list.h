@@ -286,6 +286,18 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
    a's values, 1: b's). */
 void ApplyListBlend(const ListBlendPlan& plan, float t, std::vector<u32>& words, size_t offset = 0);
 
+/* The view the plan shows its world rows through at `t` (the older view
+   moved along the camera's screw that far: column-major, as `view_a`), for
+   a port drawing things from world state between steps in step with them
+   (Outbreak's native renderer, docs/native/RENDERER.md R2). False: the plan
+   has no cameras (nothing blended in the world). */
+bool ListBlendViewAt(const ListBlendPlan& plan, float t, float view[16]);
+/* Camera `camera` (of world_cameras, by its place there) as the plan shows
+   its world rows through it at `t` (column-major: the VU's rows as stored) -
+   Outbreak's 0 its screen rows' (V times the screen matrix). False: no such
+   camera, or the heading camera. */
+bool ListBlendCameraAt(const ListBlendPlan& plan, float t, size_t camera, float out[16]);
+
 /* Where `words` (a VIF1 list) writes the GS registers `registers` (0x4C:
    FRAME_1, and so on) with A+D in its DIRECTs' GIF packets: each value's
    first word. A list made for one of a double buffer's halves draws to its

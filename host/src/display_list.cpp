@@ -1384,6 +1384,27 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
     return r;
 }
 
+bool ListBlendViewAt(const ListBlendPlan& plan, float t, float view[16]) {
+    if (plan.cameras.empty()) return false;
+    float screw[16];
+    ScrewAt(plan, t, screw);
+    MatMul(plan.view_a, screw, view);
+    return true;
+}
+
+bool ListBlendCameraAt(const ListBlendPlan& plan, float t, size_t camera, float out[16]) {
+    if (camera >= plan.cameras.size() || camera >= 4) return false;
+    if (plan.heading && camera + 1 == plan.cameras.size()) return false;
+    float screw[16], view[16], projection[16];
+    ScrewAt(plan, t, screw);
+    MatMul(plan.view_a, screw, view);
+    for (int k = 0; k < 16; ++k)
+        projection[k] = plan.cameras[camera].projection_a[k] +
+                        t * (plan.cameras[camera].projection_b[k] - plan.cameras[camera].projection_a[k]);
+    MatMul(projection, view, out);
+    return true;
+}
+
 void ApplyListBlend(const ListBlendPlan& plan, float t, std::vector<u32>& words, size_t offset) {
     if (offset > words.size() || words.size() - offset != plan.words) return;       // (not the list it was planned for)
     for (size_t i = 0; i < plan.at.size(); ++i) {
