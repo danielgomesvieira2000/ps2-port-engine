@@ -35,6 +35,10 @@
 namespace ps2host {
 namespace iop {
 
+struct Vm;
+bool RpcTraced(u32 sid);
+void TraceWords(const char* what, u32 sid, u32 procedure, Vm& vm, u32 address, u32 size);
+
 namespace {
 
 constexpr u32 kHleCode = 0x80000u;          // syscall codes at or above this are host calls
@@ -389,8 +393,10 @@ bool g_iop_held = false;
 
 void Run(u64 slice) {
     Vm& vm = TheVm();
+    // (With no IOP code left - the sound's drivers native - the SPU2 still
+    // plays from the start, as it did beside the modules' threads.)
     if (vm.threads.empty() && vm.alarms.empty() && vm.completions.empty() &&
-        vm.hard_timers.empty()) return;
+        vm.hard_timers.empty() && vm.host_timers.empty() && !SoundEnabled()) return;
     const u64 start = vm.instructions;
     bool idle = !g_iop_held;        // nothing to run since the last Run: the sound may catch up
     for (;;) {
@@ -452,6 +458,8 @@ void Run(u64 slice) {
             const RpcRequest& done = best->serving;
             Memory& ee = GuestMemory();
             const u32 answer = best->c.r[2];
+            if (RpcTraced(vm.rpc_servers[done.server].sid) && answer)
+                TraceWords("answer", vm.rpc_servers[done.server].sid, done.procedure, vm, answer, done.receive_size);
             for (u32 i = 0; i < done.receive_size && done.receive && answer; ++i)
                 ee.Write(done.receive + i, vm.Read(answer + i, 1), 1);
             const RpcServerEntry& entry = vm.rpc_servers[done.server];
@@ -663,10 +671,33 @@ bool RpcServer(u32 sid, u32* server, u32* buffer, u32* cbuffer) {
 
 bool OwnsServer(u32 server) { return TheVm().rpc_servers.count(server) != 0; }
 
+/* PS2HOST_RPC_TRACE=<sid, hex>: every call to that module's server - its
+   procedure, the request's words - and every answer's words (what a native
+   answer to the module must give). */
+bool RpcTraced(u32 sid) {
+    static const long long traced = [] {
+        const char* v = std::getenv("PS2HOST_RPC_TRACE");
+        return v && *v ? (long long)std::strtoull(v, nullptr, 16) : -1LL;
+    }();
+    return traced >= 0 && u32(traced) == sid;
+}
+
+void TraceWords(const char* what, u32 sid, u32 procedure, Vm& vm, u32 address, u32 size) {
+    std::string words;
+    for (u32 i = 0; i < size && i < 128; i += 4) {
+        char w[12];
+        std::snprintf(w, sizeof w, " %08X", unsigned(vm.Read(address + i, 4)));
+        words += w;
+    }
+    std::fprintf(stderr, "[rpc] %.3f %s 0x%08X procedure 0x%X (%u bytes):%s\n", double(ClockNs()) / 1e6, what,
+                 unsigned(sid), unsigned(procedure), unsigned(size), words.c_str());
+}
+
 void RpcCall(u32 server, u32 procedure, u32 size, u32 receive, u32 receive_size,
              const std::vector<u8>& packet) {
     Vm& vm = TheVm();
     const RpcServerEntry& entry = vm.rpc_servers[server];
+    if (RpcTraced(entry.sid)) TraceWords("call", entry.sid, procedure, vm, entry.buffer, size);
     char text[160];
     std::snprintf(text, sizeof text, "IOP: RPC 0x%08X procedure %u (%u bytes in, %u out) served by a module",
                   unsigned(entry.sid), unsigned(procedure), unsigned(size), unsigned(receive_size));

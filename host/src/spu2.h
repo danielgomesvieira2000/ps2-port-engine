@@ -117,6 +117,7 @@ public:
     /* Where the mixed output goes: interleaved 16-bit stereo at 48 kHz. */
     using Output = std::function<void(const s16* frames, u32 count)>;
     void SetOutput(Output output) { output_ = std::move(output); }
+    bool HasOutput() const { return bool(output_); }
 
     /* Exposed for tests: one ADPCM block decoded, with the filter history. */
     static void DecodeBlock(const u8* block, s32 out[28], s32* older, s32* old);

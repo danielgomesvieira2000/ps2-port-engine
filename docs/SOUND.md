@@ -41,6 +41,24 @@ movies are (MOVIES.md).
 - The game waits less for its banks (none pending), so later frames of the
   scripted runs shift; recorded again.
 
+## No IOP code for sound (2026-12-19)
+
+- CRI's IOP driver (server 0x90000200), idle with the streams and movies
+  native, is answered too: its only calls are the EE library's start (six
+  procedures making its transfer objects; each answered with IOP memory of
+  the size the module gave). `PS2HOST_RPC_TRACE=<sid>` logs a module
+  server's calls and answers - how its answers were read.
+- With no module left, the SPU2 still plays from boot (`iop::Run` keeps going
+  while the sound is on).
+- The IOP's share: 3.6% to 0.1%. The sound: sample for sample the same up to
+  the first stream; after that a stream can land up to 14 ms (under a frame)
+  apart from the effects, as the SPU2 was played to a different point when
+  the frame started it; every second's level the same (spread 0.11 dB).
+- The SPU2 mixed for native drivers (`libsd::SetNativeMix`): no capture rings
+  written back to sound memory; the output byte for byte the same.
+- `PS2HOST_CRI_DRIVER=emulated` runs CRI's module again (as do
+  `PS2HOST_STREAMS=emulated` and `PS2HOST_MOVIES=emulated`).
+
 `PS2HOST_SOUND_DRIVER=emulated` runs Capcom's and Sony's modules again;
 `PS2HOST_SOUND_LOG=1` logs each bank loaded and each sound started.
 

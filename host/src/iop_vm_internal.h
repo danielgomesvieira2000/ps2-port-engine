@@ -227,6 +227,8 @@ void ServeNext(Vm& vm, Thread& t);
 // Due sound interrupts, the SPU2 run on; `idle`: the IOP has nothing to run,
 // the sound may go on to the present. True while the sound is behind it.
 bool SoundInterrupts(Vm& vm, bool idle = false);
+/* The sound is heard (EnableSound): the SPU2 plays from the start, IOP code or none. */
+bool SoundEnabled();
 
 /* printf-style formatting from IOP memory: `next` yields each argument word. */
 std::string Format(Vm& vm, u32 format, const std::function<u32()>& next);
