@@ -111,6 +111,38 @@ installed there with `OverrideInOverlay`.
 installs: only those functions replace their lifted forms. A port installs
 them before its own overrides, so its hooks keep their addresses.
 
+**Callees stood in for.** A function whose original the interpreter cannot
+run with its real callees - a callee searches a route, waits on the DMA, plays
+a movie - is checked again with them stood in for (`CalleeStandIn`): only the
+function's own machine code runs, and each call (or jump out of it) is
+answered as the native check's stubs answer, from the call's target, its place
+in the sequence, the arguments its callee reads and the case's seed: hashed
+registers where a callee may change them, a result from zero, small counts,
+the function's constants or a pointer into scratch. The calls themselves are
+compared - target and arguments read, in order - with the decompiled form's,
+whose calls the same stand-in answers. A stood-in callee writes no memory, so
+the globals the function reads (fixed addresses it loads, or builds with
+lui/addiu) are given words of each case's own, the same for both forms: a
+movie function that tests the player a callee creates is run both ways.
+Twelve seeds per input, as these runs are cheap. Verdicts say
+`[callees stood in for]`; each callee is checked on its own. On File #2's
+movie player this took 35 of 35 functions from 17 (the rest untestable after
+minutes each), and a call given the wrong file name (`PS2title2` for
+`PS2title1`) was caught by this check, not only the native one.
+
+**What is kept between runs.** `--emit` checks each file in a process of its
+own (`--jobs` at a time) and keeps its outcome under a key of the file's code
+(comments and blank lines left out, so editing notes re-checks nothing), the
+forms it is compared with, the headers, the image, the database, the case
+count and `CHECK_VERSION` - not the tools' own bytes. Change `CHECK_VERSION`
+with any edit that can change an outcome, or run `--recheck`. Separately, a
+function found untestable keeps that verdict under its machine code, the image
+and `CHECK_VERSION` (`build/decomp_cache/untestable/`): it is learnt from the
+original alone, and it is the dearest thing to find out, so it is paid once,
+not each time its file is checked again. Long emits are best run as processes
+of their own with their output in a file (two runs from a session's background
+shell ended without a word).
+
 ## Its limits, said plainly
 
 * It is behavioural evidence on the inputs tried, as every check here is

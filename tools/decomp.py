@@ -157,15 +157,95 @@ def _against_original(func, machine, library, returns: int, cases_of) -> str:
     return "verified (%d cases)" % tested
 
 
-def against_original(func, machine, library, returns: int, pool=(0, 1, -1), seeds=()) -> str:
+def against_original(func, machine, library, returns: int, pool=(0, 1, -1), seeds=(),
+                     arity=None, words=()) -> str:
     """'verified (N cases)', or why not: liftverify's cases and its way of
     running the original, compared at the calling convention. A function the
-    standard plan cannot run is tried again on inputs chosen so that its loops
-    and allocations finish (see bounded_cases); the same comparison is made."""
+    standard plan cannot run is tried again with its callees stood in for
+    (CalleeStandIn: its own code is checked, its calls compared), then on
+    inputs chosen so that its loops and allocations finish with the real
+    callees (see bounded_cases); the same comparison is made each time."""
     outcome = _against_original(func, machine, library, returns,
                                 lambda: liftverify._cases(func, machine))
     if not outcome.startswith("untestable"):
         return outcome
+    stood = None
+    if arity is not None:
+        stood = with_callees_stood_in(func, machine, library, returns, pool, arity, words)
+        if stood.startswith("verified"):
+            return stood
+    bounded = _bounded(func, machine, library, returns, pool, seeds, outcome)
+    # A difference found with the callees stood in for is kept over an
+    # untestable verdict: it is what the source must answer.
+    if bounded.startswith("untestable") and stood is not None and not stood.startswith("untestable"):
+        return stood
+    return bounded
+
+
+# Cases with the callees stood in for: each input the plan (or the bounded
+# search) found, under this many seeds - what the callees answer, and the
+# memory, differ with each. They cost little (only the function's own code
+# runs), and a function that returns early on most answers - a sound that
+# will not stop, a player that will not start - is still run to its end on some.
+STOOD_IN_SEEDS = 12
+
+
+def _reseeded(cases) -> list:
+    return [(args, profile, seed + 7919 * k) for k in range(STOOD_IN_SEEDS)
+            for args, profile, seed in cases]
+
+
+LOADS = {"lb", "lbu", "lh", "lhu", "lw", "lwu", "ld", "lq", "lwc1", "ldl", "ldr", "lwl", "lwr"}
+
+
+def global_words(func, image: bytes, base: int, code) -> list:
+    """The words of fixed addresses the function reads, or reaches through an
+    address it builds (lui, then addiu/ori or a load's offset), outside the
+    code (`code`: the functions' sorted (start, end)): the globals a stand-in's
+    case fills (CalleeStandIn.place)."""
+    import bisect
+    from ps2decomp.r5900 import DISASM
+    start = func["addr"] - base
+    data = image[start:start + size_of(func)]
+    upper, found = {}, []
+    for offset in range(0, len(data) - 3, 4):
+        ins = DISASM.decode(int.from_bytes(data[offset:offset + 4], "little"), func["addr"] + offset)
+        m, low = ins.mnemonic, ins.imm & 0xFFFF
+        signed = low - 0x10000 if low & 0x8000 else low
+        address = None
+        if m == "lui":
+            upper[ins.rt] = (low << 16) & 0xFFFFFFFF
+            continue
+        if m in ("addiu", "daddiu", "ori") and ins.rs in upper:
+            address = (upper[ins.rs] | low) if m == "ori" else (upper[ins.rs] + signed) & 0xFFFFFFFF
+            upper[ins.rt] = address
+        elif m in LOADS and ins.rs in upper:
+            address = (upper[ins.rs] + signed) & 0xFFFFFFFF
+            upper.pop(ins.rt, None)
+        if address is not None:
+            address &= ~3
+            k = bisect.bisect_right(code, (address, 0xFFFFFFFF)) - 1
+            inside = k >= 0 and code[k][0] <= address < code[k][1]
+            if not inside and address not in found:
+                found.append(address)
+    return found[:64]
+
+
+def with_callees_stood_in(func, machine, library, returns: int, pool, arity, words=()) -> str:
+    machine.stand_in = CalleeStandIn(func, arity, pool, words)
+    try:
+        outcome = _against_original(func, machine, library, returns,
+                                    lambda: _reseeded(liftverify._cases(func, machine) or []))
+        if outcome.startswith("untestable"):
+            outcome = _against_original(
+                func, machine, library, returns,
+                lambda: _reseeded(bounded_cases(func, machine, pool, liftverify.CASES)))
+    finally:
+        machine.stand_in = None
+    return outcome + " [callees stood in for]"
+
+
+def _bounded(func, machine, library, returns: int, pool, seeds, outcome) -> str:
     seeded = _Seeded(machine, seeds)
     saved = testplan.VERIFY_BUDGET, library.budget
     testplan.VERIFY_BUDGET = library.budget = BOUNDED_BUDGET
@@ -298,36 +378,171 @@ def bounded_cases(func, machine, pool, want: int) -> list:
     return found
 
 
+class CalleeStandIn:
+    """What answers a function's calls when its callees are stood in for
+    (Machine.stand_in): the original's calls in the interpreter and the
+    decompiled form's alike. The function's own code is all that runs - a
+    callee that searches a route or plays a movie no longer decides whether the
+    function can be checked - and the calls are compared instead: each one's
+    target and the arguments its callee reads (exact_parameters; only the target
+    for a callee whose arguments are not known, whose arguments the native check
+    compares). What a call leaves depends on those alone, as the native check's
+    stubs: the registers a callee may change, its result drawn from hashed
+    words, small counts, the function's constants and pointers into scratch, so
+    that the branches on a result are taken both ways. Each callee is checked on
+    its own, against its own original."""
+
+    UNKNOWN = 0xFFFFFFFF
+    FLOATS = (0x00000000, 0x3F800000, 0xBF800000, 0x3F000000, 0x40000000, 0x42C80000)
+
+    def __init__(self, func, arity: dict, pool, words=()) -> None:
+        self.span = (func["addr"], func["addr"] + size_of(func))
+        self.arity = arity
+        self.pool = tuple(pool) or (0,)
+        self.words = tuple(words)
+        self.calls = []
+        # The case's seed (_check sets it): what the callees answer differs from
+        # case to case, so the function's branches on them are taken both ways.
+        self.seed = 0
+
+    def reset(self) -> None:
+        self.calls = []
+
+    # What the globals the function reads hold in a case (place): with its
+    # callees stood in for, nothing writes them - a player a callee would have
+    # created, a flag it would have set - so the function's paths past them
+    # would never run. Each case gives them words of its own: zero, small
+    # counts, the function's constants, pointers into scratch. Both forms see
+    # the same; they are put back after the case.
+    def place(self, memory, seed: int) -> list:
+        saved = []
+        layout = liftverify.layout.CURRENT
+        for address in self.words:
+            h = self._mix(seed * 0x9E3779B97F4A7C15 ^ address)
+            pick = h % 4
+            if pick == 0:
+                value = 0
+            elif pick == 1:
+                value = BOUNDED_COUNTS[(h >> 8) % len(BOUNDED_COUNTS)]
+            elif pick == 2:
+                value = self.pool[(h >> 8) % len(self.pool)]
+            else:
+                value = layout.scratch + ((h >> 8) % (layout.scratch_size // 2)) // 16 * 16
+            try:
+                old = memory.read(address, 4)
+                memory.write(address, (value & 0xFFFFFFFF).to_bytes(4, "little"))
+            except Exception:
+                continue
+            saved.append((address, old))
+        return saved
+
+    @staticmethod
+    def unplace(memory, saved) -> None:
+        for address, old in reversed(saved):
+            memory.write(address, old)
+
+    @staticmethod
+    def _mix(x: int) -> int:
+        x &= 0xFFFFFFFFFFFFFFFF
+        x ^= x >> 31
+        x = (x * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return x ^ (x >> 29)
+
+    def __call__(self, machine, target: int) -> None:
+        mask = self.arity.get(target, self.UNKNOWN)
+        key = [target, len(self.calls)]
+        if mask != self.UNKNOWN:
+            key += [machine.get(4 + i) for i in range(8) if mask >> i & 1]
+            key += [machine.fpr[12 + i] & 0xFFFFFFFF for i in range(8) if mask >> (8 + i) & 1]
+        self.calls.append(tuple(key))
+        h = int.from_bytes(hashlib.blake2b(repr((self.seed, key)).encode(), digest_size=8).digest(),
+                           "little")
+        mix = self._mix
+        for r in (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25):
+            machine.set32(r, mix(h + r))
+        pick = h % 5
+        if pick == 0:
+            result = mix(h + 2)
+        elif pick == 1:
+            result = BOUNDED_COUNTS[mix(h + 2) % len(BOUNDED_COUNTS)]
+        elif pick == 2:
+            result = self.pool[mix(h + 2) % len(self.pool)]
+        elif pick == 3:
+            layout = liftverify.layout.CURRENT
+            result = layout.scratch + (mix(h + 2) % (layout.scratch_size // 2)) // 16 * 16
+        else:
+            result = (0, 1, -1)[mix(h + 2) % 3]
+        machine.set32(2, result)
+        machine.hi, machine.lo = mix(h + 40), mix(h + 41)
+        for f in range(20):
+            bits = mix(h + 60 + f) & 0xFFFFFFFF
+            if (bits >> 23) & 0xFF == 0xFF:      # a float the EE holds (no 255 exponent)
+                bits ^= 1 << 23
+            machine.fpr[f] = bits
+        if (h >> 8) % 2:
+            machine.fpr[0] = self.FLOATS[mix(h + 59) % len(self.FLOATS)]
+        machine.fp_cond = bool(h >> 16 & 1)
+
+
 def _check(func, machine, library, returns, cases):
-    memory = machine.memory
     tested = 0
     for args, profile, seed in cases:
-        others = tuple(p for p in liftverify.testmem.PROFILES if p != profile)
-        if not liftverify._run_original(func, machine, args, (profile,) + others, seed):
-            continue
-        expected = liftcheck.machine_state(machine)
-        effects = testplan._effects_digest(memory)
-        memory.rollback()
-        context = liftcheck.entry_context(args)
-        why = library.run(func["addr"], context)
-        if why is not None:
-            memory.rollback()
-            memory.end_journal()
-            return tested, "decompiled run failed: " + why
-        actual = liftcheck.context_state(context)
-        replayed = testplan._effects_digest(memory)
+        stand_in = machine.stand_in
+        placed = None
+        if stand_in is not None:
+            stand_in.seed = seed
+            placed = stand_in.place(machine.memory, seed)
+        try:
+            ran, failure = _case(func, machine, library, returns, args, profile, seed, tested)
+        finally:
+            if placed:
+                stand_in.unplace(machine.memory, placed)
+        if failure is not None:
+            return tested, failure
+        tested += ran
+    return tested, None
+
+
+def _case(func, machine, library, returns, args, profile, seed, tested):
+    """(1 if the original ran on the case and the decompiled form agreed, 0 if
+    the original did not run; the disagreement or None)."""
+    memory = machine.memory
+    others = tuple(p for p in liftverify.testmem.PROFILES if p != profile)
+    if not liftverify._run_original(func, machine, args, (profile,) + others, seed):
+        return 0, None
+    expected = liftcheck.machine_state(machine)
+    effects = testplan._effects_digest(memory)
+    stand_in = machine.stand_in
+    called = None
+    if stand_in is not None:
+        called = list(stand_in.calls)
+        stand_in.reset()
+    memory.rollback()
+    context = liftcheck.entry_context(args)
+    why = library.run(func["addr"], context)
+    if why is not None:
         memory.rollback()
         memory.end_journal()
-        a, b = view(actual, returns), view(expected, returns)
-        if a != b:
-            part = next(i for i in range(4) if a[i] != b[i])
-            return tested, "disagrees with the original: %s (case %d: %s, original %s)" % (
-                ("result", "kept registers", "upper halves", "$f20-$f31")[part], tested,
-                _show(a[part]), _show(b[part]))
-        if replayed != effects:
-            return tested, "disagrees with the original: memory (case %d)" % tested
-        tested += 1
-    return tested, None
+        return 0, "decompiled run failed: " + why
+    actual = liftcheck.context_state(context)
+    replayed = testplan._effects_digest(memory)
+    memory.rollback()
+    memory.end_journal()
+    a, b = view(actual, returns), view(expected, returns)
+    if a != b:
+        part = next(i for i in range(4) if a[i] != b[i])
+        return 0, "disagrees with the original: %s (case %d: %s, original %s)" % (
+            ("result", "kept registers", "upper halves", "$f20-$f31")[part], tested,
+            _show(a[part]), _show(b[part]))
+    if replayed != effects:
+        return 0, "disagrees with the original: memory (case %d)" % tested
+    if called is not None and stand_in.calls != called:
+        first = next((i for i, (x, y) in enumerate(zip(called, stand_in.calls)) if x != y),
+                     min(len(called), len(stand_in.calls)))
+        return 0, "disagrees with the original: call %d (case %d: %s, original %s)" % (
+            first, tested, _show(stand_in.calls[first]) if first < len(stand_in.calls) else "none",
+            _show(called[first]) if first < len(called) else "none")
+    return 1, None
 
 
 def _show(values) -> str:
@@ -942,12 +1157,19 @@ def _tree(directory, suffixes) -> list:
     return found
 
 
+# The checks' version. Outcomes are kept under it rather than under the tools'
+# own bytes: an edit to the tools that does not change what the checks decide
+# (a report's wording, a faster search, a new option) then re-checks nothing,
+# where it re-checked every function, hours of them. Change it whenever an edit
+# can change an outcome - what is run, compared, or counted - or run with
+# --recheck.
+CHECK_VERSION = "2026-12-19.1 callees stood in for"
+
+
 def common_key(game, cases: int) -> bytes:
     """What every file's outcome depends on."""
-    digest = hashlib.sha256(b"decomp-emit-1 %d" % cases)
-    paths = [os.path.abspath(__file__), os.path.join(ENGINE, "tools", "lift.py")]
-    paths += _tree(os.path.join(ENGINE, "ps2decomp"), (".py",))
-    paths += _tree(os.path.join(ENGINE, "runtime", "include"), (".h", ".hpp", ".inc"))
+    digest = hashlib.sha256(b"decomp-emit-2 %d %s" % (cases, CHECK_VERSION.encode()))
+    paths = _tree(os.path.join(ENGINE, "runtime", "include"), (".h", ".hpp", ".inc"))
     for g in (game, game.base):
         if g is None:
             continue
@@ -960,13 +1182,76 @@ def common_key(game, cases: int) -> bytes:
     return digest.digest()
 
 
+_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+
+
+def code_only(text: str) -> str:
+    """The source without its comments or blank lines: a file whose notes were
+    edited is not checked again."""
+    text = _COMMENT.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
+    return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
+
+
 def file_key(common: bytes, text: str, forms: dict, addresses) -> str:
     digest = hashlib.sha256(common)
-    digest.update(text.encode("utf-8"))
+    digest.update(code_only(text).encode("utf-8"))
     for address in sorted(addresses):
         digest.update(b"%08X" % address)
         digest.update(forms.get(address, "(lifted afresh)").encode("utf-8"))
     return digest.hexdigest()
+
+
+class UntestableVerdicts:
+    """A function whose original the interpreter cannot run, kept as such.
+
+    That a function is untestable is learnt from its original alone, never from
+    the source that decompiles it, and finding it out is the dearest thing the
+    checks do: every plan, every memory profile, budgets of millions of
+    instructions - an hour for a file of creatures whose callees search a route.
+    So it is kept per function, under its machine code, the image and memory it
+    runs on and CHECK_VERSION, and paid once: a file checked again because one of
+    its other functions changed, or because the tools did, skips it. A function
+    that later passes (its source changed nothing of this) is never asked again
+    while the key holds; --recheck asks again."""
+
+    def __init__(self, game, image: bytes, base: int, recheck: bool) -> None:
+        self.directory = game.path(os.path.join(game.build, "decomp_cache", "untestable"))
+        self.image, self.base, self.recheck = image, base, recheck
+        digest = hashlib.sha256(CHECK_VERSION.encode())
+        paths = [game.elf_path] + [p for p, _a, _s in interpreter_images(game)]
+        for g in (game, game.base):
+            if g is not None:
+                paths.append(g.path(os.path.join("decomp", "interpreter.json")))
+        _hash_files(digest, [p for p in paths if os.path.exists(p)])
+        self.common = digest.digest()
+
+    def _key(self, func) -> str:
+        start = func["addr"] - self.base
+        digest = hashlib.sha256(self.common)
+        digest.update(self.image[start:start + size_of(func)])
+        return digest.hexdigest()
+
+    def _path(self, func) -> str:
+        return os.path.join(self.directory, "%08X.json" % func["addr"])
+
+    def get(self, func):
+        if self.recheck or not os.path.exists(self._path(func)):
+            return None
+        try:
+            with open(self._path(func), encoding="utf-8") as handle:
+                kept = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        return kept["outcome"] + " [kept]" if kept.get("key") == self._key(func) else None
+
+    def put(self, func, outcome: str) -> None:
+        if not outcome.startswith("untestable") or outcome.endswith(" [kept]"):
+            return
+        os.makedirs(self.directory, exist_ok=True)
+        temporary = self._path(func) + ".%d" % os.getpid()
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump({"key": self._key(func), "outcome": outcome}, handle)
+        os.replace(temporary, self._path(func))
 
 
 def emit_parallel(game, args, sources) -> int:
@@ -985,7 +1270,7 @@ def emit_parallel(game, args, sources) -> int:
         if os.path.exists(stored):
             with open(stored, encoding="utf-8") as handle:
                 outcome = json.load(handle)
-        if outcome is not None and outcome.get("key") == key and \
+        if outcome is not None and not args.recheck and outcome.get("key") == key and \
                 set(outcome["functions"]) == {"0x%08X" % a for a, _l, _r in entries}:
             report.update(outcome["functions"])
             reused += 1
@@ -1001,7 +1286,8 @@ def emit_parallel(game, args, sources) -> int:
         if os.path.exists(out):
             os.remove(out)
         command = [sys.executable, os.path.abspath(__file__), "--game", game.directory,
-                   "--file", name, "--cases", str(args.cases), "--report", out]
+                   "--file", name, "--cases", str(args.cases), "--report", out] + \
+            (["--recheck"] if args.recheck else [])
         run = subprocess.run(command, capture_output=True, text=True)
         if not os.path.exists(out):
             return name, None, (run.stdout + run.stderr).strip().splitlines()[-12:]
@@ -1062,6 +1348,9 @@ def main(argv=None) -> int:
     parser.add_argument("--whole", action="store_true",
                         help="--emit: check every function in one run, as before "
                              "(no parallel files, no reuse)")
+    parser.add_argument("--recheck", action="store_true",
+                        help="check everything again: no outcome or untestable verdict kept "
+                             "from an earlier run is reused")
     parser.add_argument("--sources", default=None,
                         help="check the .cpp files of this directory instead of the game's "
                              "decomp/ (drafts, say); nothing is written for the port")
@@ -1136,12 +1425,28 @@ def main(argv=None) -> int:
     library = liftcheck.LiftedFunctions(dll, machine, testplan.VERIFY_BUDGET)
     returns = {a: RETURNS[r] for a, (_l, r) in declared.items()}
 
-    seeds = interpreter_seeds(game)
-    original = {}
+    parameters, unknown = exact_parameters(database, image, section.addr)
+    targets = set()
     for func in functions:
+        targets.update(func.get("calls", ()))
+    arity = {t: 0xFFFFFFFF if t in unknown or t not in parameters
+             else sum(1 << i for i in parameters[t]) for t in targets}
+
+    seeds = interpreter_seeds(game)
+    code = sorted((f["addr"], f["addr"] + size_of(f)) for f in database["functions"])
+    original = {}
+    untestable = UntestableVerdicts(game, image, section.addr, args.recheck)
+    cached = set()
+    for func in functions:
+        known = untestable.get(func)
+        if known is not None:
+            original[func["addr"]] = known
+            cached.add(func["addr"])
+            continue
         original[func["addr"]] = against_original(
             func, machine, library, returns[func["addr"]],
-            constant_pool(image, section.addr, func), seeds)
+            constant_pool(image, section.addr, func), seeds, arity,
+            global_words(func, image, section.addr, code))
     # The null global pointers seeded for testing are found by running every
     # function of the check, so a larger check seeds more of them, and a seed
     # one function needs can make another's original trap or loop. A function
@@ -1149,7 +1454,7 @@ def main(argv=None) -> int:
     # alone - what checking just that function (--only) gives.
     if len(functions) > 1:
         for func in functions:
-            if not original[func["addr"]].startswith("untestable"):
+            if not original[func["addr"]].startswith("untestable") or func["addr"] in cached:
                 continue
             alone = Machine.from_elf(elf)
             load_images(alone, game)
@@ -1157,18 +1462,15 @@ def main(argv=None) -> int:
             library.machine = alone
             try:
                 retry = against_original(func, alone, library, returns[func["addr"]],
-                                         constant_pool(image, section.addr, func), seeds)
+                                         constant_pool(image, section.addr, func), seeds, arity,
+                                         global_words(func, image, section.addr, code))
             finally:
                 library.machine = machine
             if not retry.startswith("untestable"):
                 original[func["addr"]] = retry + " [memory prepared for it alone]"
-
-    parameters, unknown = exact_parameters(database, image, section.addr)
-    targets = set()
     for func in functions:
-        targets.update(func.get("calls", ()))
-    arity = {t: 0xFFFFFFFF if t in unknown or t not in parameters
-             else sum(1 << i for i in parameters[t]) for t in targets}
+        untestable.put(func, original[func["addr"]])
+
     native = {}
     testable = {a: returns[a] for a in returns if a in plain}
     if testable:

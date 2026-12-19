@@ -282,6 +282,9 @@ class Machine:
         self.code_start = base
         self.code_end = base + len(data)
         self.stubbed_calls = 0
+        # When set, what answers the calls of the function under test instead of
+        # running its callees (decomp.py's CalleeStandIn): span, reset(), call.
+        self.stand_in = None
         self.regs = [0] * 32
         # The EE's registers are 128 bits wide. Full SIMD arithmetic is out of
         # scope, but `lq`/`sq` must preserve the upper half, because Metrowerks
@@ -410,6 +413,8 @@ class Machine:
         self.set(31, RETURN_SENTINEL)     # $ra
         self.pc = addr
         self.instructions_executed = 0
+        if self.stand_in is not None:
+            self.stand_in.reset()
         if not self._is_code(addr):
             self._stubbed_call()
             return 0
@@ -504,6 +509,25 @@ class Machine:
                 self._execute(slot_ins)
             if link is not None:
                 self.set(31, saved + 8)
+            if self.stand_in is not None and target is not None and target != RETURN_SENTINEL:
+                # Callees stood in for (decomp.py): a call, or a jump out of
+                # the function (a tail call), is answered by the stand-in, and
+                # the function's own code is all that runs.
+                # A call to its own entry (recursion) is a call too.
+                low, high = self.stand_in.span
+                if link is not None and target == low:
+                    self.stand_in(self, target)
+                    self.pc = saved + 8
+                    return
+                if not low <= target < high:
+                    if link is not None:
+                        self.stand_in(self, target)
+                        self.pc = saved + 8
+                        return
+                    if ins.mnemonic == "j" or (ins.mnemonic == "jr" and ins.rs != 31):
+                        self.stand_in(self, target)
+                        self.pc = self.get32(31)
+                        return
             self.pc = target if target is not None else saved + 8
             indirect = ins.mnemonic == "jalr" or (ins.mnemonic == "jr" and ins.rs != 31)
             if indirect and target != RETURN_SENTINEL and not self._is_code(target):

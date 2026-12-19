@@ -296,6 +296,11 @@ class LiftedFunctions:
     def _on_call(self, target, context, return_address, entry_sp):
         try:
             load_machine(self.machine, context.contents)
+            if self.machine.stand_in is not None:
+                # The function's callees stood in for, as its original's are.
+                self.machine.stand_in(self.machine, target)
+                store_context(context.contents, self.machine)
+                return 0
             self.machine.run_to_return(target, self.budget, return_address, entry_sp)
             store_context(context.contents, self.machine)
             return 0
