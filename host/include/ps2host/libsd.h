@@ -52,7 +52,7 @@ constexpr u32 kPitchMod = 0x1300, kNoiseOn = 0x1400, kKeyOn = 0x1500, kKeyOff = 
               kVmixL = 0x1800, kVmixEL = 0x1900, kVmixR = 0x1A00, kVmixER = 0x1B00;
 constexpr u32 kSsa = 0x2040;
 // A core's (| core): main volume, mix, the inputs' volumes.
-constexpr u32 kMmix = 0x0880, kMvolL = 0x0980, kMvolR = 0x0A80, kAvolL = 0x0D80, kAvolR = 0x0E80, kBvolL = 0x0F80,
+constexpr u32 kMmix = 0x0800, kMvolL = 0x0980, kMvolR = 0x0A80, kAvolL = 0x0D80, kAvolR = 0x0E80, kBvolL = 0x0F80,
               kBvolR = 0x1080;
 // Core attributes (| core): sceSdSetCoreAttr's.
 constexpr u32 kAttrEffectEnable = 0x2, kAttrIrqEnable = 0x4, kAttrMute = 0x6, kAttrNoiseClock = 0x8, kAttrSpdif = 0xA;

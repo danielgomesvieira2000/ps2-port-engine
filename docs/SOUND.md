@@ -15,7 +15,34 @@ movies are (MOVIES.md).
 | Half | On the console | Natively |
 |---|---|---|
 | Streams: music, voices, ambience (CRI ADXT 8.92) | ADX decoded on the EE, the PCM sent over SIF (DTX) to CRI_ADX_Driver on the IOP, which feeds the SPU2's core 1 sound-data input (AutoDMA, dry: no reverb) | **Done (2026-12-19).** ADXT's API answered (`games/re_outbreak2/port/streams.cpp`), ADX decoded by `ps2host/adx.h`, mixed by the host (`HostStream*` in `ps2host/music.h`) |
-| Sound effects: banks of PS-ADPCM, Capcom's driver | commands queued on the EE (a 12-byte ring at 0x00359640: key on with velocity/pan/pitch, volumes, reverb 0x44, bank upload 0x4D/0x4F) sent once a frame by SIF RPC (server 0, procedure 0) to Capcom's driver and Sony's hardware synth (modhsyn, modmsin) on the IOP, which play them on SPU2 voices | To do: the RPC answered on the host, the banks (Sony's HD/BD/SQ) read from EE memory, a native voice mixer (the SPU2's voice and reverb arithmetic, without its registers, DMA or the IOP) |
+| Sound effects: banks of PS-ADPCM, Capcom's driver | commands queued on the EE (a 12-byte ring at 0x00359640) sent once a frame by SIF RPC (server 0, procedure 0) to Capcom's driver - a sequencer: each sound a short script, run at 240 Hz into MIDI messages - and Sony's hardware synthesizer (modhsyn, modmsin), which plays them from Sony's HD/BD banks on SPU2 voices | **Step 1 done (2026-12-19):** the driver answered on the host (`games/re_outbreak2/port/sound_driver.cpp`), Sony's synthesizer natively (`ps2host/hsyn.h`), the SPU2 written through libsd for native code (`ps2host/libsd.h`) - no IOP code. Step 2: a native voice mixer in place of the SPU2's registers |
+
+## Effects, step 1: the drivers native, the SPU2 kept
+
+- What the game sends (Capcom's opcodes, the bank format, the scripts, the
+  synthesizer's formulas) was read from the modules' code and real banks;
+  `sound_driver.cpp` and `hsyn.cpp` say it where they do it.
+- The check is the SPU2's own: `PS2HOST_SPU2_TRACE=<file>` writes every
+  write to it (parameter, switch, address, core attribute, effect, sound
+  memory) with the emulated clock's time; `engine/tools/spu2_trace_diff.py`
+  sets two in order. `desperate_times`, the interpreted modules against the
+  native driver: **598 writes of 598 the same, in the same order, with the
+  same values**; the voices' at the same milliseconds, the banks' uploads
+  17-147 ms sooner (they load at once: no IOP transfer thread), a few
+  start-up writes 26 ms later (the driver starts at the game's first
+  command). The recordings: in step, the level 0.00 dB apart.
+- What took finding: the HD's Head chunk (after its tag: chunk size, HD size,
+  BD size, then the Prog/Sset/Smpl/Vagi offsets); the module keys each
+  core's queued voices on together, core 0 first; the reverb's mode is set
+  without the work area's clear flag; voices are taken from 23 down and
+  freed to the back; the silence at 0x5080 is four ADPCM blocks, the first
+  flagged 7.
+- The IOP's share: 4.9% to 3.6% (CRI's idle driver is what is left of it).
+- The game waits less for its banks (none pending), so later frames of the
+  scripted runs shift; recorded again.
+
+`PS2HOST_SOUND_DRIVER=emulated` runs Capcom's and Sony's modules again;
+`PS2HOST_SOUND_LOG=1` logs each bank loaded and each sound started.
 
 ## Streams, as done
 
