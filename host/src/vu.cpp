@@ -2036,9 +2036,11 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
 
 bool VuNativeRun(Vu& vu, Vu::u32 pc, Vu::u64 limit, Vu::u64* pairs, Vu::u64 generation, int* cache,
                  Vu::u64* cache_generation);     // vu_native.cpp
+void Vu1RunHookCall(Vu& vu, Vu::u32 pc);          // vu_native.cpp
 
 Vu::u64 Vu::RunTimed(u32 pc, u64 limit) {
     if (data_mask_ == 0x3FF) {
+        Vu1RunHookCall(*this, pc & u32(micro.size() - 1) & ~7u);
         Timed timed(Section::Vu1);
         VuRounding rounding;                // (a native program's arithmetic as the VU's)
         u64 pairs = 0;

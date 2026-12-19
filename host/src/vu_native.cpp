@@ -120,6 +120,17 @@ bool Compare(const char* name, Vu::u32 pc, const Outcome& native, const Outcome&
 
 void RegisterVuNative(const VuNativeProgram& program) { Programs().push_back(Registered{program}); }
 
+namespace {
+Vu1RunHook g_run_hook = nullptr;
+}  // namespace
+
+void SetVu1RunHook(Vu1RunHook hook) { g_run_hook = hook; }
+
+/* Vu::RunTimed's: the port's look before a VU1 run. */
+void Vu1RunHookCall(Vu& vu, Vu::u32 pc) {
+    if (g_run_hook) g_run_hook(vu, pc);
+}
+
 void VuNativeAccess::SetClip(Vu& vu, Vu::u32 clip) {
     vu.clip = clip;
     vu.clip_latest_ = clip;

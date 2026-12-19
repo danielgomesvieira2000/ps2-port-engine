@@ -41,6 +41,15 @@ struct VuNativeProgram {
 /* A port's native program (at start-up, before the game runs). */
 void RegisterVuNative(const VuNativeProgram& program);
 
+/* A port's look at VU1 before each of its runs (from `pc`, bytes), whatever
+   runs it - a native program or the microcode: its data memory as the run
+   will read it, which the hook may change (Outbreak's native renderer writes
+   a draw's header rows from world state there, so the microcode's runs -
+   the programs not native, the batches a native one declines - draw with
+   them too). One hook; null: none. */
+using Vu1RunHook = void (*)(Vu& vu, Vu::u32 pc);
+void SetVu1RunHook(Vu1RunHook hook);
+
 /* For a native program's code: VU state a run leaves that the class keeps to
    itself - the clip flags (landed and latest: a run ends with both the same). */
 struct VuNativeAccess {
