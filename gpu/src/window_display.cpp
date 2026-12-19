@@ -618,7 +618,8 @@ void SdlWindowDisplay::UpdateCursor() {
             }
         }
     }
-    const int showing = pointer_hidden_.load() && !overlay_centred_.load() ? 2 : want && cursor_ && !overlay_centred_.load() ? 1 : 0;
+    const bool panel_cursor = overlay_centred_.load() || overlay_docked_.load();
+    const int showing = pointer_hidden_.load() && !panel_cursor ? 2 : want && cursor_ && !panel_cursor ? 1 : 0;
     if (showing == cursor_showing_ && !(showing == 0 && fullscreen_cursor_stale_.load())) return;
     cursor_showing_ = showing;
     fullscreen_cursor_stale_.store(false);
@@ -629,7 +630,7 @@ void SdlWindowDisplay::UpdateCursor() {
         SDL_ShowCursor();
     } else {
         SDL_SetCursor(SDL_GetDefaultCursor());
-        if (Fullscreen() && !overlay_centred_.load()) SDL_HideCursor();
+        if (Fullscreen() && !panel_cursor) SDL_HideCursor();
         else SDL_ShowCursor();
     }
 }

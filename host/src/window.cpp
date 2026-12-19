@@ -974,23 +974,27 @@ void RefreshOverlay(bool force) {
 
 }  // namespace
 
-void SetWindowPanel(std::vector<u32> pixels, u32 width, u32 height) {
+void SetWindowPanel(std::vector<u32> pixels, u32 width, u32 height, WindowPanelAlign align) {
 #ifdef PS2HOST_VULKAN
     if (!g_display) return;
     if (pixels.empty()) {
         if (!g_panel_shown) return;
         g_panel_shown = false;
         g_display->SetOverlayCentred(false);
+        g_display->SetOverlayDocked(false);
+        g_display->SetOverlayRight(false);
         g_display->SetOverlay({}, 0, 0);
         RefreshOverlay(true);
         return;
     }
     g_panel_shown = true;
-    g_display->SetOverlayCentred(true);
-    g_display->SetOverlayRight(false);
+    const bool docked = align != WindowPanelAlign::kCentred;
+    g_display->SetOverlayCentred(!docked);
+    g_display->SetOverlayDocked(docked);
+    g_display->SetOverlayRight(align == WindowPanelAlign::kRightDock);
     g_display->SetOverlay(std::move(pixels), width, height);
 #else
-    (void)pixels, (void)width, (void)height;
+    (void)pixels, (void)width, (void)height, (void)align;
 #endif
 }
 
@@ -1500,6 +1504,7 @@ void EndLauncherWindow(bool recreate_display) {
         return;
     }
     g_display->SetOverlayCentred(false);
+    g_display->SetOverlayDocked(false);
     g_display->SetOverlay({}, 0, 0);
     g_display->SetTitle(g_title);
     g_display->SetAspect(SettingAspect());

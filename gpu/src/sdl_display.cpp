@@ -156,11 +156,16 @@ private:
         float left = 16.0f, top = 16.0f;
         int out_w = 0, out_h = 0;
         if (SDL_GetCurrentRenderOutputSize(renderer_, &out_w, &out_h)) {
-            if (overlay_right_.load() && out_w > int(overlay_width_) + 32)
-                left = float(out_w - int(overlay_width_) - 16);
-            if (overlay_centred_.load() && out_w > int(overlay_width_) && out_h > int(overlay_height_)) {
-                left = float((out_w - int(overlay_width_)) / 2);
-                top = float((out_h - int(overlay_height_)) / 2);
+            if (overlay_docked_.load()) {
+                left = (overlay_right_.load() && out_w > int(overlay_width_)) ? float(out_w - int(overlay_width_)) : 0.0f;
+                top = 0.0f;
+            } else {
+                if (overlay_right_.load() && out_w > int(overlay_width_) + 32)
+                    left = float(out_w - int(overlay_width_) - 16);
+                if (overlay_centred_.load() && out_w > int(overlay_width_) && out_h > int(overlay_height_)) {
+                    left = float((out_w - int(overlay_width_)) / 2);
+                    top = float((out_h - int(overlay_height_)) / 2);
+                }
             }
         }
         const SDL_FRect place{left, top, float(overlay_width_), float(overlay_height_)};

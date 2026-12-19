@@ -96,6 +96,7 @@ public:
     std::uint64_t reticle_slot_generation_[4] = {};
     std::uint64_t reticle_slot_hdr_key_[4] = {};
     static constexpr VkDeviceSize kOverlayBytes = VkDeviceSize(1280) * 720 * 8;
+    VkDeviceSize overlay_slot_bytes_ = 0;
     VkBuffer overlay_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory overlay_memory_ = VK_NULL_HANDLE;
     void* overlay_mapped_ = nullptr;
@@ -920,44 +921,71 @@ std::uint64_t VulkanDisplay::HdrOverlayKey() const {
 void VulkanDisplay::DrawOverlay(VkImage target) {
     std::lock_guard<std::mutex> hold(overlay_lock_);
     if (overlay_.empty() || !overlay_width_ || !overlay_height_) return;
-    if (!overlay_buffer_) {
+    // At the top left - a phone's at the picture's own corner, clear of the
+    // touch controls' shoulder buttons beside it.
+    // (And below the touch controls' button at the top's middle.)
+    std::uint32_t x = 16, y = 16;
+    if (overlay_docked_.load()) {
+        x = (overlay_right_.load() && extent_.width > overlay_width_) ? (extent_.width - overlay_width_) : 0u;
+        y = 0u;
+    } else {
+#ifdef __ANDROID__
+        x = std::uint32_t(std::max(0, shown_x0_.load())) + 16;
+        y = extent_.height / 9;
+#endif
+        if (overlay_right_.load() && extent_.width > overlay_width_ + 32) x = extent_.width - overlay_width_ - 16;
+        if (overlay_centred_.load() && extent_.width > overlay_width_ && extent_.height > overlay_height_) {
+            x = (extent_.width - overlay_width_) / 2;
+            y = (extent_.height - overlay_height_) / 2;
+        }
+        if (x + 16 >= extent_.width) x = 16;
+        if (y + 16 >= extent_.height) y = 16;
+    }
+    const std::uint32_t w = std::min(overlay_width_, extent_.width > x ? extent_.width - x : 0u);
+    const std::uint32_t h = std::min(overlay_height_, extent_.height > y ? extent_.height - y : 0u);
+    const bool hdr_on = hdr_active_.load(std::memory_order_relaxed);
+    const bool fp16 = hdr_on && format_ == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const VkDeviceSize pixel_bytes = fp16 ? 8 : 4;
+    const VkDeviceSize needed = VkDeviceSize(overlay_width_) * overlay_height_ * pixel_bytes;
+    if (!w || !h || !needed) return;
+    if (!overlay_buffer_ || needed > overlay_slot_bytes_) {
+        if (overlay_buffer_) {
+            vkDeviceWaitIdle(device_);
+            vkDestroyBuffer(device_, overlay_buffer_, nullptr);
+            overlay_buffer_ = VK_NULL_HANDLE;
+        }
+        if (overlay_memory_) {
+            vkFreeMemory(device_, overlay_memory_, nullptr);
+            overlay_memory_ = VK_NULL_HANDLE;
+        }
+        overlay_mapped_ = nullptr;
+        overlay_slot_bytes_ = std::max(kOverlayBytes, needed);
+        for (std::uint64_t& g : overlay_slot_generation_) g = 0;
+        for (std::uint64_t& k : overlay_slot_hdr_key_) k = 0;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = kOverlayBytes * kInFlight;
+        bci.size = overlay_slot_bytes_ * kInFlight;
         bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        if (vkCreateBuffer(device_, &bci, nullptr, &overlay_buffer_) != VK_SUCCESS) return;
+        if (vkCreateBuffer(device_, &bci, nullptr, &overlay_buffer_) != VK_SUCCESS) {
+            overlay_slot_bytes_ = 0;
+            return;
+        }
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device_, overlay_buffer_, &req);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (vkAllocateMemory(device_, &mai, nullptr, &overlay_memory_) != VK_SUCCESS) return;
+        if (vkAllocateMemory(device_, &mai, nullptr, &overlay_memory_) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, overlay_buffer_, nullptr);
+            overlay_buffer_ = VK_NULL_HANDLE;
+            overlay_slot_bytes_ = 0;
+            return;
+        }
         vkBindBufferMemory(device_, overlay_buffer_, overlay_memory_, 0);
-        vkMapMemory(device_, overlay_memory_, 0, kOverlayBytes * kInFlight, 0, &overlay_mapped_);
+        vkMapMemory(device_, overlay_memory_, 0, overlay_slot_bytes_ * kInFlight, 0, &overlay_mapped_);
     }
-    // At the top left - a phone's at the picture's own corner, clear of the
-    // touch controls' shoulder buttons beside it.
-    // (And below the touch controls' button at the top's middle.)
-    std::uint32_t x = 16, y = 16;
-#ifdef __ANDROID__
-    x = std::uint32_t(std::max(0, shown_x0_.load())) + 16;
-    y = extent_.height / 9;
-#endif
-    if (overlay_right_.load() && extent_.width > overlay_width_ + 32) x = extent_.width - overlay_width_ - 16;
-    if (overlay_centred_.load() && extent_.width > overlay_width_ && extent_.height > overlay_height_) {
-        x = (extent_.width - overlay_width_) / 2;
-        y = (extent_.height - overlay_height_) / 2;
-    }
-    if (x + 16 >= extent_.width) x = 16;
-    if (y + 16 >= extent_.height) y = 16;
-    const std::uint32_t w = std::min(overlay_width_, extent_.width > x ? extent_.width - x : 0u);
-    const std::uint32_t h = std::min(overlay_height_, extent_.height > y ? extent_.height - y : 0u);
-    const bool hdr_on = hdr_active_.load(std::memory_order_relaxed);
-    const bool fp16 = hdr_on && format_ == VK_FORMAT_R16G16B16A16_SFLOAT;
-    const VkDeviceSize pixel_bytes = fp16 ? 8 : 4;
-    if (!w || !h || VkDeviceSize(overlay_width_) * overlay_height_ * pixel_bytes > kOverlayBytes) return;
     // This slot's copy (BeginPresent waited for its fence: no present reads it).
-    const VkDeviceSize offset = kOverlayBytes * VkDeviceSize(slot_);
+    const VkDeviceSize offset = overlay_slot_bytes_ * VkDeviceSize(slot_);
     const std::uint64_t hdr_key = HdrOverlayKey();
     if (overlay_slot_generation_[slot_] != overlay_generation_ || overlay_slot_hdr_key_[slot_] != hdr_key) {
         char* dst = static_cast<char*>(overlay_mapped_) + offset;
@@ -2703,6 +2731,7 @@ bool VulkanDisplay::ResetDevice() {
     overlay_buffer_ = VK_NULL_HANDLE;
     overlay_memory_ = VK_NULL_HANDLE;
     overlay_mapped_ = nullptr;
+    overlay_slot_bytes_ = 0;
     for (std::uint64_t& g : overlay_slot_generation_) g = 0;
     for (std::uint64_t& k : overlay_slot_hdr_key_) k = 0;
     if (reticle_buffer_) vkDestroyBuffer(device_, reticle_buffer_, nullptr);

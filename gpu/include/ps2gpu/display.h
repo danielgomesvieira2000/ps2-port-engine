@@ -167,6 +167,10 @@ public:
     virtual void SetOverlayRight(bool right) { (void)right; }
     /* The overlay in the window's middle (the PC settings panel), not its corner. */
     virtual void SetOverlayCentred(bool centred) { (void)centred; }
+    /* The overlay docked flush to the left (or right, with SetOverlayRight(true))
+       edge of the window at full height, keeping the system cursor visible in
+       fullscreen. */
+    virtual void SetOverlayDocked(bool docked) { (void)docked; }
     /* A reticle in the picture's middle (a first-person game's dot), under the
        overlay: BGRA pixels, rows top-down - those with alpha 0 not drawn (the
        rest copied, not blended); none when empty. At most 64 x 64. */

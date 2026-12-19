@@ -68,6 +68,9 @@ public:
     void SetOverlayCentred(bool centred) override {
         if (overlay_centred_.exchange(centred) != centred) fullscreen_cursor_stale_.store(true);
     }
+    void SetOverlayDocked(bool docked) override {
+        if (overlay_docked_.exchange(docked) != docked) fullscreen_cursor_stale_.store(true);
+    }
     void SetReticle(std::vector<std::uint32_t> pixels, std::uint32_t width, std::uint32_t height) override {
         std::lock_guard<std::mutex> hold(overlay_lock_);
         if (width > 64 || height > 64 || pixels.size() < std::size_t(width) * height) pixels.clear();
@@ -215,6 +218,7 @@ protected:
     std::uint64_t overlay_generation_ = 1;      // a SetOverlay's
     std::atomic<bool> overlay_right_{false};    // SetOverlayRight's: the top right
     std::atomic<bool> overlay_centred_{false};  // SetOverlayCentred's: the middle
+    std::atomic<bool> overlay_docked_{false};   // SetOverlayDocked's: flush to the side edge
     std::vector<std::uint32_t> reticle_;        // SetReticle's (overlay_lock_)
     std::uint32_t reticle_width_ = 0, reticle_height_ = 0;
     std::uint64_t reticle_generation_ = 1;

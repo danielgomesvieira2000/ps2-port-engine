@@ -548,7 +548,9 @@ struct PanelMouseState {
     float wheel = 0.0f;
     bool moved = false;
 };
-void SetWindowPanel(std::vector<u32> pixels, u32 width, u32 height);
+enum class WindowPanelAlign : u8 { kCentred = 0, kLeftDock = 1, kRightDock = 2 };
+void SetWindowPanel(std::vector<u32> pixels, u32 width, u32 height,
+                    WindowPanelAlign align = WindowPanelAlign::kCentred);
 /* A reticle in the picture's middle, under any panel (a first-person
    style's dot): BGRA pixels, alpha 0 not drawn, at most 64 x 64; none when
    empty. */
