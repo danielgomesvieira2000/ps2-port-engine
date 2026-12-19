@@ -5684,9 +5684,10 @@ void VulkanGsRenderer::Flush() {
                 pass_depth_read_ = pass_depth_read_ || (depth_test && compare >= 2) || stencil_test == 1;
                 pass_depth_written_ = pass_depth_written_ || stencil_test >= 2;
             }
-            // (drawn larger: a vertex on the top or left edge half a pixel out,
-            // the larger picture's first row and column reached - gs.vert)
-            const float size[3] = {float(t->width), float(t->height), t->scale > 1 && GpuEdgeReach() ? 0.5f : 0.0f};
+            // (drawn larger or multisampled: a vertex on the top or left edge half a pixel out,
+            // the larger picture's first row and column - or pixel 0's sub-pixel MSAA samples
+            // before 0.5 - reached - gs.vert)
+            const float size[3] = {float(t->width), float(t->height), (t->scale > 1 || msaa) && GpuEdgeReach() ? 0.5f : 0.0f};
             if (size[0] != d.size[0] || size[1] != d.size[1] || size[2] != d.size[2]) {
                 d.size[0] = size[0];
                 d.size[1] = size[1];

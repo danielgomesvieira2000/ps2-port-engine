@@ -571,6 +571,41 @@ void Multisampled(ps2gpu::GsRenderer& renderer) {
             if (pages[g]) std::printf("    page at (%zu, %zu): %u bytes\n", g % 8 * 64, g / 8 * 32, pages[g]);
     }
     Check(differ == 0, "MSAA: through memory, the same as without");
+
+    // A 1x multisampled target cleared from (0, 0) - such as a 256x256 shadow
+    // RTT whose ScaleOf stays 1 even at higher internal resolution: gs.vert's
+    // edge reach must extend vertices at 0 by half a pixel so pixel column 0
+    // and row 0 cover every MSAA sub-pixel sample rather than resolving stale
+    // border pixels.
+    for (std::uint32_t samples : {2u, 4u}) {
+        ps2gpu::SetGpuMsaa(samples);
+        renderer.Kick();
+        const std::uint32_t fbp = samples == 2u ? 0x1D0u : 0x1D8u;
+        std::vector<std::uint32_t> dirty(256 * 256, Rgba(240, 120, 60, 0x80));
+        renderer.UploadTarget(fbp, 4, 0, dirty.data(), 256, 256);
+        ps2gpu::GsDrawState clear = Target(fbp);
+        clear.fbw = 4;
+        clear.width = 256;
+        clear.height = 256;
+        clear.scissor_x1 = 255;
+        clear.scissor_y1 = 255;
+        clear.sprite = true;
+        Rect(renderer, clear, 0, 0, 256, 256, Rgba(0, 0, 0, 0));
+        std::vector<std::uint32_t> out;
+        std::uint32_t w = 0, h = 0;
+        const bool ok = renderer.ReadTarget(fbp, 4, 0, &out, &w, &h) && w == 256 && h == 256;
+        const std::uint32_t p00 = ok ? out[0] : 0xDEADBEEF;
+        const std::uint32_t p0y = ok ? out[100 * 256 + 0] : 0xDEADBEEF;
+        const std::uint32_t px0 = ok ? out[0 * 256 + 100] : 0xDEADBEEF;
+        const std::uint32_t mid = ok ? out[100 * 256 + 100] : 0xDEADBEEF;
+        const std::uint32_t end = ok ? out[255 * 256 + 255] : 0xDEADBEEF;
+        std::printf("  msaa %ux 1x-edge clear: (0,0)=%08X (0,100)=%08X (100,0)=%08X (100,100)=%08X (255,255)=%08X\n",
+                    samples, p00, p0y, px0, mid, end);
+        Check(ok && p00 == 0 && p0y == 0 && px0 == 0 && mid == 0 && end == 0,
+              "MSAA: full-target clear from (0,0) on 1x target clears border samples");
+        ps2gpu::SetGpuMsaa(1);
+        renderer.Kick();
+    }
 }
 
 // A target taller than a depth buffer (512 rows, whatever draws with it) with the destination alpha test and
