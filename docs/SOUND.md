@@ -56,6 +56,10 @@ movies are (MOVIES.md).
   the frame started it; every second's level the same (spread 0.11 dB).
 - The SPU2 mixed for native drivers (`libsd::SetNativeMix`): no capture rings
   written back to sound memory; the output byte for byte the same.
+- Scripted runs: the driver's interrupts (48 a second) were stopping points
+  for `--virtual-time`'s jumps to the next event; without them one cutscene
+  (`flashback`) runs about a frame differently (the same scenes, in step
+  again by its end), and the 120 fps walk after it with it - recorded again.
 - `PS2HOST_CRI_DRIVER=emulated` runs CRI's module again (as do
   `PS2HOST_STREAMS=emulated` and `PS2HOST_MOVIES=emulated`).
 
