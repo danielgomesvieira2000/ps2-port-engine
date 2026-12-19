@@ -81,6 +81,8 @@ MIN_NATIVE = 200
 # its end, differed first at case 19,553.
 CASES = 50000
 SECONDS = 5.0
+LOOP_BUDGET = 4000               # loop iterations a native case may spend (harness g_budget)
+LONG_BUDGET_FACTOR = 64          # the second pass's, for functions that finished too few
 
 
 def read_sources(directory: str) -> list:
@@ -753,12 +755,18 @@ struct Outcome {
     std::vector<u64> calls;
 };
 
+// The loop iterations a case may spend (Context::budget). A function whose
+// loops are long by design (128 things of 4 parts each, packed into a save)
+// finishes none of its cases in the first; decomp_set_budget raises it for a
+// second pass over those alone.
+s64 g_budget = 4000;
+
 Outcome Run(Fn f, const lifted::Context& start, u64 seed, bool decompiled) {
     Outcome o{0, start, {}, {}};
     g_written.clear(); g_calls.clear(); g_seed = seed; g_steps = 0;
     g_decompiled_run = decompiled; g_call_index = 0; g_noted = g_variadic = false;
     if (decompiled) { g_compared.clear(); g_short = false; }
-    o.c.budget = 4000;
+    o.c.budget = g_budget;
     try { f(o.c); } catch (const Unbounded&) { o.status = 2; } catch (...) { o.status = 1; }
     o.written = g_written; o.calls = g_calls;
     return o;
@@ -795,6 +803,8 @@ int Differ(const Outcome& a, const Outcome& b, int returns, u32 sp, bool short_c
 /* For each pair: the first case that differs (case * 1000 + Differ's code) or
    -1; how many cases ran; how many of them were compared (the lifted form
    finished). */
+extern "C" __declspec(dllexport) void decomp_set_budget(long long budget) { g_budget = budget; }
+
 extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long long* first_difference,
                                                 int* ran, int* compared, int* ticks, int first, int last) {
     const int count = int(sizeof kPairs / sizeof kPairs[0]);
@@ -1051,16 +1061,29 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
     compared = (ctypes.c_int * count)()
     ticks = (ctypes.c_int * count)()
     library.decomp_run(cases, SECONDS, first, ran, compared, ticks, 0, count)
+    # A function whose lifted form finished too few cases in the loop budget
+    # is run again alone with a budget LONG_BUDGET_FACTOR times as long: long
+    # loops by design (a save's 128 things of 4 parts) rather than a case
+    # wandering forever. The same cases, compared the same way.
+    library.decomp_set_budget.argtypes = [ctypes.c_longlong]
+    long_budget = set()
+    for i in range(count):
+        if first[i] < 0 and compared[i] < MIN_NATIVE:
+            library.decomp_set_budget(LOOP_BUDGET * LONG_BUDGET_FACTOR)
+            library.decomp_run(cases, SECONDS, first, ran, compared, ticks, i, i + 1)
+            library.decomp_set_budget(LOOP_BUDGET)
+            long_budget.add(i)
     outcomes = {}
     for i, address in enumerate(addresses):
+        longer = (", loop budget x%d" % LONG_BUDGET_FACTOR) if i in long_budget else ""
         if first[i] >= 0:
             case, what = divmod(first[i], 1000)
-            outcomes[address] = "differs from the lifted form: case %d, %s" % (case, _what(what))
+            outcomes[address] = "differs from the lifted form: case %d, %s%s" % (case, _what(what), longer)
         elif compared[i] < MIN_NATIVE:
-            outcomes[address] = ("untestable natively: the lifted form finished %d of %d cases"
-                                 % (compared[i], ran[i]))
+            outcomes[address] = ("untestable natively: the lifted form finished %d of %d cases%s"
+                                 % (compared[i], ran[i], longer))
         else:
-            outcomes[address] = "equivalent (%d of %d cases compared)" % (compared[i], ran[i])
+            outcomes[address] = "equivalent (%d of %d cases compared%s)" % (compared[i], ran[i], longer)
             if ticks[i]:
                 outcomes[address] += (" - loop ticks differ in %d: a --virtual-time run shifts"
                                       % ticks[i])
@@ -1163,7 +1186,12 @@ def _tree(directory, suffixes) -> list:
 # where it re-checked every function, hours of them. Change it whenever an edit
 # can change an outcome - what is run, compared, or counted - or run with
 # --recheck.
-CHECK_VERSION = "2026-12-19.1 callees stood in for"
+CHECK_VERSION = "2026-12-20.1 long loops given a longer budget"
+
+# The original check's own version, which keys the untestable verdicts: change
+# it only with an edit that can change what the interpreter run of an original
+# decides (not the native check's), since those verdicts are the dearest kept.
+ORIGINAL_CHECK_VERSION = "2026-12-19.1 callees stood in for"
 
 
 def common_key(game, cases: int) -> bytes:
@@ -1209,7 +1237,7 @@ class UntestableVerdicts:
     checks do: every plan, every memory profile, budgets of millions of
     instructions - an hour for a file of creatures whose callees search a route.
     So it is kept per function, under its machine code, the image and memory it
-    runs on and CHECK_VERSION, and paid once: a file checked again because one of
+    runs on and ORIGINAL_CHECK_VERSION, and paid once: a file checked again because one of
     its other functions changed, or because the tools did, skips it. A function
     that later passes (its source changed nothing of this) is never asked again
     while the key holds; --recheck asks again."""
@@ -1217,7 +1245,7 @@ class UntestableVerdicts:
     def __init__(self, game, image: bytes, base: int, recheck: bool) -> None:
         self.directory = game.path(os.path.join(game.build, "decomp_cache", "untestable"))
         self.image, self.base, self.recheck = image, base, recheck
-        digest = hashlib.sha256(CHECK_VERSION.encode())
+        digest = hashlib.sha256(ORIGINAL_CHECK_VERSION.encode())
         paths = [game.elf_path] + [p for p, _a, _s in interpreter_images(game)]
         for g in (game, game.base):
             if g is not None:

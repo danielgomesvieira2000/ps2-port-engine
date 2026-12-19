@@ -81,7 +81,12 @@ function that passed when it should not have:
   differed at case 19,553 - hence the 50,000.
 * **A case the lifted form does not finish** (its loop budget, a fault) is set
   aside; one where it finishes and the decompiled form does not is a
-  difference. Fewer than 200 compared cases is "untestable natively".
+  difference. A function with fewer than 200 compared cases is run again
+  alone with a loop budget 64 times as long (4000 iterations a case at
+  first): long loops by design, such as File #2's save packing (128 things of
+  4 parts), finished none of their cases in the first budget and were
+  "untestable natively"; they compare on 1,000-2,000 cases now, and the verdict
+  says `loop budget x64`. Still fewer than 200 is "untestable natively".
 
 **Loop ticks.** A `--virtual-time` run's clock advances as loops spend their
 budget (`Tick` at the lifted form's loop heads), so a function that ticks
