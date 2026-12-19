@@ -89,9 +89,9 @@ class TestConditionalAssignment(unittest.TestCase):
 
 
 class _Block:
-    def __init__(self, code, kind="cond", taken=None, next=None, condition=None):
+    def __init__(self, code, kind="cond", taken=None, next=None, condition=None, slot="", likely=False):
         self.code, self.kind, self.taken, self.next = code, kind, taken, next
-        self.condition, self.slot = condition, ""
+        self.condition, self.slot, self.likely = condition, slot, likely
 
 
 class TestLeavingBranch(unittest.TestCase):
@@ -108,6 +108,70 @@ class TestLeavingBranch(unittest.TestCase):
         self.assertIn("s3", live[0x100])
         code, _ = liveness.fold(blocks[0x100].code, "v1 == s3", live[0x100], synced, set())
         self.assertIn("s3 = 0x5ull;", code)
+
+
+class TestBranchLikelySlot(unittest.TestCase):
+    def test_likely_slot_write_does_not_kill_fallthrough_use(self):
+        # AC2:AA 0x001E4A60 (0x001E5C2C..0x001E5C54): block 0x100 sets v1 and
+        # uses it once; block 0x110 is a branch-likely whose delay slot overwrites
+        # v1 on the taken edge only; fall-through 0x120 reads the original v1.
+        synced = {"v0", "v1", "a1", "s0", "gp"}
+        blocks = {
+            0x100: _Block(["v1 = Sx32(a1 + s0);", "v0 = ReadS8((u32)v1 + 0x1520u);"],
+                          taken=0x130, next=0x110, condition="v0 != 0ull",
+                          slot="v0 = ReadS32((u32)a1 + 0x4504u);", likely=True),
+            0x110: _Block(["v0 = ReadS8((u32)gp + 0xFFFFB5E9u);"],
+                          taken=0x140, next=0x120, condition="v0 != 0ull",
+                          slot="v1 = ReadS32((u32)gp + 0xFFFFADE8u);", likely=True),
+            0x120: _Block(["v1 = ReadS8((u32)v1 + 0x1526u);"], kind="return"),
+            0x130: _Block([], kind="return"),
+            0x140: _Block(["v0 = ReadS8((u32)v1 + 0x23A2u);"], kind="return"),
+        }
+        succs = {0x100: [0x130, 0x110], 0x110: [0x140, 0x120], 0x120: [], 0x130: [], 0x140: []}
+        live = liveness.live_out(blocks, succs, synced, {"v0"},
+                                 lambda b: b.condition, lambda b: b.slot)
+        self.assertIn("v1", live[0x100])
+        self.assertIn("v1", live[0x110])
+        code, _ = liveness.fold(blocks[0x100].code, blocks[0x100].condition, live[0x100],
+                                synced, {"v0"}, [blocks[0x100].slot])
+        self.assertIn("v1 = Sx32(a1 + s0);", code)
+
+    def test_likely_slot_write_still_kills_taken_only_use(self):
+        # When v1 is used only on the taken edge and overwritten by the likely
+        # delay slot, v1 is genuinely dead before the branch-likely block.
+        synced = {"v0", "v1", "a1", "s0", "gp"}
+        blocks = {
+            0x100: _Block(["v1 = Sx32(a1 + s0);", "v0 = ReadS8((u32)v1 + 0x1520u);"],
+                          kind="fall", next=0x110),
+            0x110: _Block(["v0 = ReadS8((u32)gp + 0xFFFFB5E9u);"],
+                          taken=0x130, next=0x120, condition="v0 != 0ull",
+                          slot="v1 = ReadS32((u32)gp + 0xFFFFADE8u);", likely=True),
+            0x120: _Block(["v0 = 0ull;"], kind="return"),
+            0x130: _Block(["v0 = ReadS8((u32)v1 + 0x23A2u);"], kind="return"),
+        }
+        succs = {0x100: [0x110], 0x110: [0x130, 0x120], 0x120: [], 0x130: []}
+        live = liveness.live_out(blocks, succs, synced, {"v0"},
+                                 lambda b: b.condition, lambda b: b.slot)
+        self.assertNotIn("v1", live[0x100])
+
+    def test_likely_slot_read_keeps_operand_live(self):
+        # A register read only by a branch-likely delay slot must stay live
+        # across both its own block and any preceding block.
+        synced = {"v0", "v1", "a0", "gp"}
+        blocks = {
+            0x0F0: _Block(["v1 = Sx32(a0 + 0x4u);", "a0 = ReadS32((u32)v1);"],
+                          kind="fall", next=0x100),
+            0x100: _Block(["v0 = ReadS32((u32)gp);"],
+                          taken=0x120, next=0x110, condition="v0 != 0ull",
+                          slot="v0 = ReadS32((u32)v1 + 0x8u);", likely=True),
+            0x110: _Block(["v0 = 0ull;"], kind="return"),
+            0x120: _Block([], kind="return"),
+        }
+        succs = {0x0F0: [0x100], 0x100: [0x120, 0x110], 0x110: [], 0x120: []}
+        live = liveness.live_out(blocks, succs, synced, {"v0"},
+                                 lambda b: b.condition, lambda b: b.slot)
+        self.assertIn("v1", live[0x100])
+        self.assertIn("v1", live[0x0F0])
 
 
 if __name__ == "__main__":

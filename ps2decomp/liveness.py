@@ -110,7 +110,7 @@ def uses_defs(statement: str, synced: set, returned: set):
 
 def live_out(blocks, succs, synced, returned, condition_of, slot_of):
     """{block: registers live after it}, by backward dataflow to a fixed point."""
-    use, define, leaving = {}, {}, {}
+    use, define, leaving, likely_slot = {}, {}, {}, {}
     for address, block in blocks.items():
         # A conditional branch out of the function is a tail transfer on its
         # taken path - often into the middle of this same function, cut short by
@@ -123,8 +123,16 @@ def live_out(blocks, succs, synced, returned, condition_of, slot_of):
         sequence = list(block.code)
         if condition_of(block):
             sequence.append("if (%s)" % condition_of(block))
-        if slot_of(block):
-            sequence.append(slot_of(block))
+        slot = slot_of(block)
+        if getattr(block, "likely", False) and slot:
+            # A branch-likely delay slot runs only on the taken edge and is
+            # nullified on fall-through. Counting its write as killing the whole
+            # block folded `v1 = a1 + s0` into `ReadS8(v1 + 0x1520)` before a
+            # `bnel` whose slot wrote `v1`, leaving `v1` stale on fall-through
+            # (AC2:AA 0x001E4A60 Assembly crash).
+            likely_slot[address] = uses_defs(slot, synced, returned)
+        elif slot:
+            sequence.append(slot)
         if block.kind == "return":
             sequence.append("leave(); return;")
         elif block.kind == "tail" or (block.next is not None and block.next not in blocks
@@ -141,9 +149,23 @@ def live_out(blocks, succs, synced, returned, condition_of, slot_of):
     while changed:
         changed = False
         for address in blocks:
-            new_out = set(leaving[address])
-            for s in succs.get(address, ()):
-                new_out |= live_in.get(s, set())
+            if address in likely_slot:
+                block = blocks[address]
+                slot_use, slot_def = likely_slot[address]
+                taken = getattr(block, "taken", None)
+                taken_live = (live_in.get(taken, set()) if taken in blocks
+                              else set(synced) if taken is not None else set())
+                new_out = slot_use | (taken_live - slot_def)
+                fall = getattr(block, "next", None)
+                if fall is not None:
+                    new_out |= live_in.get(fall, set()) if fall in blocks else set(synced)
+                for s in succs.get(address, ()):
+                    if s != taken and s != fall:
+                        new_out |= live_in.get(s, set())
+            else:
+                new_out = set(leaving[address])
+                for s in succs.get(address, ()):
+                    new_out |= live_in.get(s, set())
             if new_out != out[address]:
                 out[address] = new_out
                 changed = True
