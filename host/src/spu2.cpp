@@ -640,27 +640,46 @@ Spu2::u32 Spu2::InputHalf(u32 core) const {
 
 void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                    const std::function<void(u32 core)>& input_half) {
+    PendingIrqs(irq);
+    u64 first_sample = 0;
+    const u32 count = Due(now_us, &first_sample);
+    if (!count) return;
+    const u32 n = Mix(first_sample, count, irq, input_half);
+    clock_ -= count - n;                // a stopped batch's rest is due still
+    if (output_ && n) output_(mixed_.data(), n);
+}
+
+void Spu2::PendingIrqs(const std::function<void(u32 core)>& irq) {
     // Transfers that touched IRQA.
     for (std::size_t i = 0; i + 1 < pending_irqs_.size(); i += 2)
         CheckIrq(0, pending_irqs_[i], pending_irqs_[i + 1] > pending_irqs_[i] ? pending_irqs_[i + 1] : pending_irqs_[i] + 1, irq);
     pending_irqs_.clear();
+}
+
+Spu2::u32 Spu2::Due(u64 now_us, u64* first_sample) {
     // Samples are counted from the clock's start - the first Advance at a time
     // past 0 (at 0 it has not begun) - those due by `now_us`, less those
-    // played: exact, in whole samples (a stopped Advance's rest is due still).
+    // played: exact, in whole samples.
     if (!start_us_) start_us_ = now_us;
-    if (!start_us_) return;
+    if (!start_us_) return 0;
     const u64 due = (now_us - std::min(now_us, start_us_)) * 48000 / 1000000;
-    if (due <= clock_) return;
-    // The voices, a sample at a time; at most a second's worth at once (a host
-    // that stalled longer than that catches up the clock, not the sound).
+    if (due <= clock_) return 0;
+    // At most a second's worth at once (a host that stalled longer than that
+    // catches up the clock, not the sound).
     if (due - clock_ > u64(kRate)) clock_ = due - u64(kRate);
-    u32 count = u32(due - clock_);
-    const u64 first_sample = clock_;
+    const u32 count = u32(due - clock_);
+    *first_sample = clock_;
+    clock_ += count;
+    return count;
+}
+
+Spu2::u32 Spu2::Mix(u64 first_sample, u32 count, const std::function<void(u32 core)>& irq,
+                    const std::function<void(u32 core)>& input_half) {
     // PS2HOST_SPU_LOG=1: once a second, the voices sounding and how their
     // volumes are set (fixed, or a sweep), and the cores' main volumes.
     static const bool log = std::getenv("PS2HOST_SPU_LOG") != nullptr;
-    if (log && clock_ / 48000 != logged_second_) {
-        logged_second_ = clock_ / 48000;
+    if (log && first_sample / 48000 != logged_second_) {
+        logged_second_ = first_sample / 48000;
         for (u32 core = 0; core < 2; ++core) {
             const Core& c = cores_[core];
             u32 sounding = 0, sweeping = 0;
@@ -890,9 +909,7 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
         mixed_[2 * n] = s16(Clamp16(left));
         mixed_[2 * n + 1] = s16(Clamp16(right));
     }
-    count = n;
-    clock_ += count;
-    if (output_ && count) output_(mixed_.data(), count);
+    return n;
 }
 
 // A half of a core's input buffer begun: counted, and whether it is as it

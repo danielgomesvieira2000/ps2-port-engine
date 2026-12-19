@@ -59,6 +59,30 @@ movies are (MOVIES.md).
 - `PS2HOST_CRI_DRIVER=emulated` runs CRI's module again (as do
   `PS2HOST_STREAMS=emulated` and `PS2HOST_MOVIES=emulated`).
 
+## The sound off the game's thread (2026-12-19)
+
+With no IOP code driving the SPU2, a sound worker mixes it
+(`libsd::RunOffThread`, `iop_libs.cpp`). The game's thread only:
+
+- counts the samples due at each IOP run (`Spu2::Due`, the clock's same
+  arithmetic) and takes the host's streams, the movie's sound and the music
+  for them (`MusicTake`: their clocks move on there, as the game reads them);
+- posts, in order: the mixing of those samples (`Spu2::Mix`, then
+  `MusicApply` - the same sums), every libsd Set and Write, each 240 Hz tick
+  of the native driver, each frame's commands (the banks they load copied
+  from EE memory first) - handed over a batch per IOP run.
+
+The worker runs them in that order, so the sound is the same sample for
+sample as mixed on the game's thread: `desperate_times` and `main_menu`
+recorded both ways, byte for byte the same. The game's thread: SPU2 12.7%
+of it to ~1.3% (the counting and taking; the profile's SPU2 line now the
+worker's - its sections add every thread's). Wall time of `desperate_times`
+9.25 s to 8.6-8.8 s (it runs some 14x real time, the worker at times
+behind it; at real time the worker has room to spare). At most 1,024
+batches queue ahead of the worker. Drained at exit, before the audio
+device and the WAV close. `PS2HOST_SOUND_THREAD=off` mixes on the game's
+thread again.
+
 `PS2HOST_SOUND_DRIVER=emulated` runs Capcom's and Sony's modules again;
 `PS2HOST_SOUND_LOG=1` logs each bank loaded and each sound started.
 

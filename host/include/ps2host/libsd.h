@@ -46,6 +46,19 @@ void SetNativeMix(bool on);
    service, until the program ends. */
 void AddHostTimer(std::uint64_t period_us, std::function<void()> tick);
 
+/* The sound off the thread that runs the game: a sound worker mixes the SPU2
+   and runs what is posted to it (the timers' ticks, a native driver's work,
+   every Set and Write above), in the order posted, at the samples the IOP's
+   thread counted for them - the same sound, sample for sample, as on that
+   thread, which then only counts the samples and takes the host's streams
+   for them. Only with no IOP code driving the SPU2 (native drivers). Gets
+   from other threads wait for the worker to catch up. */
+void RunOffThread(bool on);
+bool OffThread();                       // on: and this is not the worker
+void Post(std::function<void()> work);  // run on the worker in order (now, if off)
+void Flush();                           // hand what was posted to the worker (each IOP run's samples)
+void Drain();                           // wait for what was posted
+
 }  // namespace ps2host::libsd
 
 namespace ps2host::libsd::entry {

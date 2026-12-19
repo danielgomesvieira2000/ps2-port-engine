@@ -21,6 +21,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +43,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
+#include "ps2host/music.h"
 
 namespace ps2host {
 namespace iop {
@@ -1400,6 +1406,30 @@ void EnableSound() {
 // half-buffer. Called by the interpreter's scheduler (iop_vm.cpp).
 bool SoundInterrupts(Vm& vm, bool idle) {
     Sound& s = S();
+    if (libsd::OffThread()) {
+        // No IOP code drives the SPU2: the samples due counted here, the
+        // host's streams taken for them, the mixing posted to the worker.
+        const u64 now = vm.NowUs();
+        u64 first = 0;
+        const u32 count = s.spu.Due(now, &first);
+        if (count) {
+            auto taken = std::make_shared<MixTaken>();
+            const bool heard = s.spu.HasOutput();
+            if (heard) *taken = AudioTake(count);
+            libsd::Post([first, count, taken, heard] {
+                Sound& w = S();
+                Timed timed(Section::Spu2);
+                const std::function<void(u32)> none = [](u32) {};
+                w.spu.PendingIrqs(none);
+                const u32 n = w.spu.Mix(first, count, none, none);
+                if (n != count) std::fprintf(stderr, "[spu2] the worker's batch stopped at %u of %u samples\n", unsigned(n), unsigned(count));
+                if (heard && n) AudioFramesTaken(w.spu.Mixed(), n, *taken);
+            });
+            libsd::Flush();
+        }
+        (void)idle;
+        return s.spu.PlayedUs() + 21 < now;
+    }
     std::vector<u32> due;
     due.swap(s.pending);
     const u64 now = vm.NowUs();
@@ -1516,20 +1546,112 @@ std::string SoundIrqTrace() {
 
 namespace ps2host::libsd {
 using iop::S;
+
+namespace {
+// The sound worker: a queue run in order on its own thread. Kept for the
+// process's life (never destroyed: it is drained at exit, before the audio
+// device and the SPU2 go).
+struct Worker {
+    std::mutex lock;
+    std::condition_variable wake, done;
+    std::deque<std::vector<std::function<void()>>> queue;    // batches
+    bool busy = false;
+    std::vector<std::function<void()>> gathering;            // the IOP's thread's, not yet handed over
+};
+Worker& W() {
+    static Worker* worker = new Worker;
+    return *worker;
+}
+std::atomic<bool> g_off_thread{false};
+thread_local bool t_worker = false;
+constexpr std::size_t kMostQueued = 1024;    // batches ahead of the worker (seconds of sound): the IOP's thread waits
+
+void WorkerLoop() {
+    t_worker = true;
+    Worker& w = W();
+    for (;;) {
+        std::vector<std::function<void()>> batch;
+        {
+            std::unique_lock<std::mutex> hold(w.lock);
+            w.wake.wait(hold, [&] { return !w.queue.empty(); });
+            batch = std::move(w.queue.front());
+            w.queue.pop_front();
+            w.busy = true;
+        }
+        for (auto& work : batch) work();
+        {
+            std::lock_guard<std::mutex> hold(w.lock);
+            w.busy = false;
+        }
+        w.done.notify_all();
+    }
+}
+
+void DrainAtExit() {
+    Drain();
+    g_off_thread = false;               // what comes after (nothing, as a rule) runs where it is
+}
+}  // namespace
+
+void RunOffThread(bool on) {
+    if (!on || g_off_thread) return;
+    // The audio device and the SPU2 made before the exit hook is set: their
+    // destructors then run after it (the worker drained into them).
+    (void)AudioActive();
+    (void)S();
+    std::thread(WorkerLoop).detach();
+    std::atexit(DrainAtExit);
+    g_off_thread = true;
+}
+
+bool OffThread() { return g_off_thread && !t_worker; }
+
+void Post(std::function<void()> work) {
+    if (!OffThread()) {
+        work();
+        return;
+    }
+    // Gathered; handed over a batch at a time (Flush: each IOP run's samples).
+    W().gathering.push_back(std::move(work));
+}
+
+void Flush() {
+    if (!OffThread()) return;
+    Worker& w = W();
+    if (w.gathering.empty()) return;
+    {
+        std::unique_lock<std::mutex> hold(w.lock);
+        w.done.wait(hold, [&] { return w.queue.size() < kMostQueued; });
+        w.queue.push_back(std::move(w.gathering));
+    }
+    w.gathering.clear();
+    w.wake.notify_one();
+}
+
+void Drain() {
+    if (!OffThread()) return;
+    Flush();
+    Worker& w = W();
+    std::unique_lock<std::mutex> hold(w.lock);
+    w.done.wait(hold, [&] { return w.queue.empty() && !w.busy; });
+}
+
 void Init() {
     // As sceSdInit is answered (SdInit): every voice of both cores mixed, dry and into the effect.
-    for (u32 core = 0; core < 2; ++core)
-        for (u32 which : {0x18u, 0x19u, 0x1Au, 0x1Bu}) S().spu.SetSwitch((which << 8) | core, 0xFFFFFF);
+    Post([] {
+        for (u32 core = 0; core < 2; ++core)
+            for (u32 which : {0x18u, 0x19u, 0x1Au, 0x1Bu}) S().spu.SetSwitch((which << 8) | core, 0xFFFFFF);
+    });
 }
-void SetParam(u32 entry, u32 value) { S().spu.SetParam(entry & 0xFFFF, value & 0xFFFF); }
-u32 GetParam(u32 entry) { return S().spu.GetParam(entry & 0xFFFF); }
-void SetSwitch(u32 entry, u32 value) { S().spu.SetSwitch(entry & 0xFFFF, value); }
-u32 GetSwitch(u32 entry) { return S().spu.GetSwitch(entry & 0xFFFF); }
-void SetAddr(u32 entry, u32 value) { S().spu.SetAddr(entry & 0xFFFF, value); }
-u32 GetAddr(u32 entry) { return S().spu.GetAddr(entry & 0xFFFF); }
-void SetCoreAttr(u32 entry, u32 value) { S().spu.SetCoreAttr(entry & 0xFFFF, value); }
+void SetParam(u32 entry, u32 value) { Post([=] { S().spu.SetParam(entry & 0xFFFF, value & 0xFFFF); }); }
+u32 GetParam(u32 entry) { Drain(); return S().spu.GetParam(entry & 0xFFFF); }
+void SetSwitch(u32 entry, u32 value) { Post([=] { S().spu.SetSwitch(entry & 0xFFFF, value); }); }
+u32 GetSwitch(u32 entry) { Drain(); return S().spu.GetSwitch(entry & 0xFFFF); }
+void SetAddr(u32 entry, u32 value) { Post([=] { S().spu.SetAddr(entry & 0xFFFF, value); }); }
+u32 GetAddr(u32 entry) { Drain(); return S().spu.GetAddr(entry & 0xFFFF); }
+void SetCoreAttr(u32 entry, u32 value) { Post([=] { S().spu.SetCoreAttr(entry & 0xFFFF, value); }); }
 void SetEffectAttr(u32 core, u32 mode, s32 depth_left, s32 depth_right, u32 delay, u32 feedback) {
-    S().spu.SetEffectAttr(core, mode, depth_left, depth_right, delay, feedback);
+    Post([=] { S().spu.SetEffectAttr(core, mode, depth_left, depth_right, delay, feedback); });
 }
 u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine) {
     // As the modules' sceSdNote2Pitch is answered (SdNote2Pitch).
@@ -1538,6 +1660,14 @@ u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine) {
     const double pitch = 4096.0 * std::pow(2.0, semitones / 12.0);
     return u32(pitch > 0x3FFF ? 0x3FFF : pitch);
 }
-void Write(u32 spu_address, const std::uint8_t* data, u32 size) { S().spu.Write(spu_address, data, size); }
-void SetNativeMix(bool on) { S().spu.SetNativeMix(on); }
+void Write(u32 spu_address, const std::uint8_t* data, u32 size) {
+    if (!OffThread()) {
+        S().spu.Write(spu_address, data, size);
+        return;
+    }
+    Post([spu_address, bytes = std::vector<std::uint8_t>(data, data + size)] {
+        S().spu.Write(spu_address, bytes.data(), u32(bytes.size()));
+    });
+}
+void SetNativeMix(bool on) { Post([on] { S().spu.SetNativeMix(on); }); }
 }  // namespace ps2host::libsd

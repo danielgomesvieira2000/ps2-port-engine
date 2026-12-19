@@ -358,44 +358,66 @@ bool MusicMixing() {
     return m.loaded && !m.song.ended;
 }
 
-void MusicMix(short* frames, unsigned count) {
+void MusicMix(short* frames, unsigned count) { MusicApply(MusicTake(count), frames, count); }
+
+void MusicApply(const MixTaken& taken, short* frames, unsigned count) {
+    // The host's streams: added to the game's sound, as the SPU2's sound-data
+    // input adds a stream to its voices - each stream's sum held to 16 bits.
+    for (const std::vector<int>& add : taken.streams)
+        for (std::size_t k = 0; k < add.size() / 2 && k < count; ++k) {
+            frames[2 * k] = short(std::clamp(frames[2 * k] + add[2 * k], -32768, 32767));
+            frames[2 * k + 1] = short(std::clamp(frames[2 * k + 1] + add[2 * k + 1], -32768, 32767));
+        }
+    // A movie's own sound: in the game's place (muted under it).
+    if (taken.movie) {
+        const std::size_t n = std::min<std::size_t>(count, taken.movie_frames.size() / 2);
+        for (std::size_t k = 0; k < n; ++k) {
+            frames[2 * k] = taken.movie_frames[2 * k];
+            frames[2 * k + 1] = taken.movie_frames[2 * k + 1];
+        }
+        for (std::size_t k = n; k < count; ++k) frames[2 * k] = frames[2 * k + 1] = 0;
+    }
+    for (std::size_t k = 0; k < taken.music.size() / 2 && k < count; ++k) {
+        frames[2 * k] = short(std::clamp(int(frames[2 * k]) + taken.music[2 * k], -32768, 32767));
+        frames[2 * k + 1] = short(std::clamp(int(frames[2 * k + 1]) + taken.music[2 * k + 1], -32768, 32767));
+    }
+}
+
+MixTaken MusicTake(unsigned count) {
+    MixTaken taken;
+    taken.mixing = true;
     {
-        // The host's streams: added to the game's sound, as the SPU2's
-        // sound-data input adds a stream to its voices.
         HostStreams& h = Streams();
         std::lock_guard<std::mutex> hold(h.lock);
         for (HostStream& st : h.s) {
             if (st.paused || st.frames.empty()) continue;
             const std::size_t n = std::min<std::size_t>(count, st.frames.size() / 2);
+            std::vector<int> add(2 * n);
             for (std::size_t k = 0; k < n; ++k) {
-                const int l = frames[2 * k] + int(std::lround(st.frames[2 * k] * st.left));
-                const int r = frames[2 * k + 1] + int(std::lround(st.frames[2 * k + 1] * st.right));
-                frames[2 * k] = short(std::clamp(l, -32768, 32767));
-                frames[2 * k + 1] = short(std::clamp(r, -32768, 32767));
+                add[2 * k] = int(std::lround(st.frames[2 * k] * st.left));
+                add[2 * k + 1] = int(std::lround(st.frames[2 * k + 1] * st.right));
             }
+            taken.streams.push_back(std::move(add));
             st.frames.erase(st.frames.begin(), st.frames.begin() + std::ptrdiff_t(2 * n));
             st.played += n;
         }
         h.Note();
     }
     {
-        // A movie's own sound: in the game's place (muted under it).
         MovieSound& s = Movie();
         std::lock_guard<std::mutex> hold(s.lock);
         if (s.on) {
             const std::size_t n = std::min<std::size_t>(count, s.frames.size() / 2);
-            for (std::size_t k = 0; k < n; ++k) {
-                frames[2 * k] = s.frames[2 * k];
-                frames[2 * k + 1] = s.frames[2 * k + 1];
-            }
-            for (std::size_t k = n; k < count; ++k) frames[2 * k] = frames[2 * k + 1] = 0;
+            taken.movie = true;
+            taken.movie_frames.assign(s.frames.begin(), s.frames.begin() + std::ptrdiff_t(2 * n));
             s.frames.erase(s.frames.begin(), s.frames.begin() + std::ptrdiff_t(2 * n));
             s.played += double(n);
         }
     }
     Music& m = M();
     std::lock_guard<std::mutex> hold(m.lock);
-    if (!m.loaded || m.paused || m.song.ended) return;
+    if (!m.loaded || m.paused || m.song.ended) return taken;
+    taken.music.reserve(2 * std::size_t(count));
     Song& s = m.song;
     const double step = double(s.hz) / kRate;
     for (unsigned k = 0; k < count; ++k) {
@@ -412,10 +434,8 @@ void MusicMix(short* frames, unsigned count) {
         const float l = a[0] + (a[2] - a[0]) * t, r = a[1] + (a[3] - a[1]) * t;
         if (m.gain < m.volume) m.gain = std::min(m.volume, m.gain + kRamp);
         else if (m.gain > m.volume) m.gain = std::max(m.volume, m.gain - kRamp);
-        const int left = int(frames[2 * k]) + int(std::lround(l * m.gain * 32767.0f));
-        const int right = int(frames[2 * k + 1]) + int(std::lround(r * m.gain * 32767.0f));
-        frames[2 * k] = short(std::clamp(left, -32768, 32767));
-        frames[2 * k + 1] = short(std::clamp(right, -32768, 32767));
+        taken.music.push_back(int(std::lround(l * m.gain * 32767.0f)));
+        taken.music.push_back(int(std::lround(r * m.gain * 32767.0f)));
         s.phase += step;
         const std::size_t whole = std::size_t(s.phase);
         s.phase -= double(whole);
@@ -428,6 +448,7 @@ void MusicMix(short* frames, unsigned count) {
             s.first = 0;
         }
     }
+    return taken;
 }
 
 }  // namespace ps2host

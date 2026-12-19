@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace ps2host {
 
@@ -67,6 +68,20 @@ unsigned long long HostStreamPlayed(int id);
 /* The SPU2's frames (stereo, 48 kHz) with the music mixed in: audio.cpp's,
    before they go out. */
 void MusicMix(short* frames, unsigned count);
+/* MusicMix in two: what `count` frames take from the host's streams, the
+   movie's sound and the music - taken now, their clocks moved on - and that
+   added to the game's frames later, the same sums (a sound worker mixes the
+   game's sound off the thread that runs it: iop_libs.cpp). */
+struct MixTaken {
+    bool loading = false;                       // a port's loading screen: the game's sound unheard
+    bool mixing = false;                        // anything of the host's to add
+    std::vector<std::vector<int>> streams;      // each stream's additions, frame by frame (L, R)
+    bool movie = false;                         // a movie's sound in the game's place
+    std::vector<short> movie_frames;            // ...its frames (the rest silence)
+    std::vector<int> music;                     // the music's additions, while it lasts
+};
+MixTaken MusicTake(unsigned count);
+void MusicApply(const MixTaken& taken, short* frames, unsigned count);
 bool MusicMixing();
 /* A vertical blank (devices.cpp's FrameDone): with no sound going out (no
    device, no --audio-wav), nothing mixes, so the song goes on by the

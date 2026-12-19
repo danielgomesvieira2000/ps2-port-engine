@@ -430,7 +430,7 @@ void Run(u64 slice) {
         }
         for (Vm::HostTimer& timer : vm.host_timers) {
             if (now < timer.due_us) continue;
-            timer.tick();
+            libsd::Post(timer.tick);        // on the sound worker, in order with the samples (or here)
             timer.due_us = std::max(timer.due_us + timer.period_us, now);
         }
         Thread* best = nullptr;

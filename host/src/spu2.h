@@ -110,6 +110,16 @@ public:
                  const std::function<void(u32 core)>& input_half = nullptr);
     /* The time played to: the last Advance's, or short of it where it stopped. */
     u64 PlayedUs() const { return start_us_ + clock_ * 1000000 / 48000; }
+    /* Advance in two: the samples due by `now_us` counted (the clock moved
+       on; the first's number given), then mixed - into Mixed(), not given to
+       the output - and the transfers' IRQA checks. A sound worker mixes what
+       the IOP's thread counted (iop_libs.cpp): the same samples, the same
+       order. Mix returns the samples mixed (fewer: stopped at an interrupt). */
+    u32 Due(u64 now_us, u64* first_sample);
+    u32 Mix(u64 first_sample, u32 count, const std::function<void(u32 core)>& irq,
+            const std::function<void(u32 core)>& input_half);
+    void PendingIrqs(const std::function<void(u32 core)>& irq);
+    const s16* Mixed() const { return mixed_.data(); }
     /* The half of its buffer a core's sound-data input is playing (0 or 1). */
     u32 InputHalf(u32 core) const;
     bool InputActive(u32 core) const { return cores_[core & 1].input != nullptr; }

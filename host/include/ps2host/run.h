@@ -870,6 +870,12 @@ void SetPadHold(bool hold);
 /* ...and/or recorded to a WAV file (--audio-wav). */
 bool OpenWavDump(const std::string& path);
 void AudioFrames(const short* frames, unsigned count);
+/* AudioFrames in two (music.h's MixTaken): the host's sound taken for
+   `count` frames, then the game's frames given out with it - the second
+   possibly on another thread (iop_libs.cpp's sound worker). */
+struct MixTaken;
+MixTaken AudioTake(unsigned count);
+void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken);
 /* Whether the SPU2's output goes anywhere (a device or --audio-wav). */
 bool AudioActive();
 /* What the ring holds beyond its target dropped (faded in from where it

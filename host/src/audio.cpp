@@ -577,7 +577,16 @@ bool AudioActive() {
     return d.open || d.wav;
 }
 
-void AudioFrames(const short* frames, unsigned count) {
+MixTaken AudioTake(unsigned count) {
+    MixTaken taken;
+    taken.loading = LoadingScreenShown();
+    if (!taken.loading && MusicMixing()) taken = MusicTake(count);
+    return taken;
+}
+
+void AudioFrames(const short* frames, unsigned count) { AudioFramesTaken(frames, count, AudioTake(count)); }
+
+void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken) {
     Device& d = D();
     // PS2HOST_MUSIC_TEST=file.mp3: that MP3 played over the game from its
     // first sound (music.h's check).
@@ -588,12 +597,12 @@ void AudioFrames(const short* frames, unsigned count) {
     (void)music_test;
     // The host's music mixed in (music.h): into a copy, the SPU2's own as it is.
     static thread_local std::vector<short> mixed;
-    if (LoadingScreenShown()) {             // a port's loading screen: the game behind it unheard
+    if (taken.loading) {                    // a port's loading screen: the game behind it unheard
         mixed.assign(2 * std::size_t(count), 0);
         frames = mixed.data();
-    } else if (MusicMixing()) {
+    } else if (taken.mixing) {
         mixed.assign(frames, frames + 2 * std::size_t(count));
-        MusicMix(mixed.data(), count);
+        MusicApply(taken, mixed.data(), count);
         frames = mixed.data();
     }
     if (d.wav) {
