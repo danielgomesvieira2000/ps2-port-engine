@@ -341,6 +341,10 @@ u64 FrameNumber();
 /* Real time: when the last vertical blank was due (ClockNs), on the timer's
    own grid - not when the EE took it, which it does at its next loop head. */
 u64 LastVblankNs();
+/* Real time: the nominal timestamp (steady_clock ns) of the vertical blank
+   most recently taken by TakeVblank() - advancing cleanly by one blank period
+   even when blanks were queued/owed. 0 before any real-time blank is taken. */
+u64 TakenVblankNs();
 /* The calling thread runs the game in real time (the EE's, the GS thread,
    VIF1's worker): Windows is asked not to slow it for power (on a hybrid
    processor, not to park it on an efficiency core) and to run it above

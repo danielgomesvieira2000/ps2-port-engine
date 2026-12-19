@@ -4131,6 +4131,19 @@ void HighFpsCapsAndUnlocked() {
     Check(ps2host::HighFpsRate() == -1.0, "unlocked reports sentinel rate -1");
     Check(ps2host::BlankUnlocked(), "unlocked sets BlankUnlocked true");
 
+    // In unlocked real-time mode, HighFpsPicture() refreshes HighFpsPictureTime()
+    // after step work so step CPU time advances t on the step frame itself
+    // instead of phase-inverting onto the next non-step frame.
+    const int s0 = ps2host::HighFpsSteps(1, 1);
+    const float t_before_step = ps2host::HighFpsPictureTime();
+    Check(s0 == 1 && t_before_step <= 0.01f, "first unlocked step starts near t=0");
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    ps2host::HighFpsFrameSteps(81, 1);
+    ps2host::HighFpsPicture();
+    const float t_after_step = ps2host::HighFpsPictureTime();
+    Check(t_after_step > t_before_step + 0.1f && t_after_step <= 1.0f,
+          "unlocked HighFpsPicture refreshes t after step work");
+
     // Leave resets everything cleanly back to 60.
     ps2host::HighFpsLeave("test");
     Check(!ps2host::HighFpsActive() && !ps2host::HighFpsUnlocked(), "HighFpsLeave resets active/unlocked");

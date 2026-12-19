@@ -656,6 +656,8 @@ u64 FrameDue(u64 frame) {
     // than a period and a half behind - a frame later than that goes at once.
     static u64 delays[120] = {};
     static int next = 0;
+    static u64 smooth_keep = 0;
+    static u64 last_due = 0;
     // The blanks' rate changed: the delays at the old forgotten (the frame
     // across the change came a period late; kept, every picture after it
     // waited that long, the most, for two seconds).
@@ -663,6 +665,8 @@ u64 FrameDue(u64 frame) {
     if (BlankPeriodNs() != period) {
         period = BlankPeriodNs();
         std::fill(std::begin(delays), std::end(delays), u64(0));
+        smooth_keep = 0;
+        last_due = 0;
     }
     const u64 ended = FrameEndedNs(frame);
     const u64 now = SteadyNowNs();
@@ -672,15 +676,24 @@ u64 FrameDue(u64 frame) {
     if (timeline::On()) timeline::Instant("frame's delay (us)", timeline::Now(), (now - ended) / 1000);
     u64 keep = 0;
     for (u64 d : delays) keep = std::max(keep, d);
-    // At least 6 ms: a frame that alone takes longer on its way (a heavy
-    // frame's VU1 work, 12 ms past its blank) still goes out on time, for
-    // under a third of a frame's delay where all is quick.
-    // And under two periods of the blanks: the display keeps three pictures,
-    // one shown - two waiting; held back more (at 144 a second, 25 ms is
-    // 3.6 periods), the oldest waiting was dropped unshown, 3 a second.
-    const u64 most = std::min<u64>(25'000'000, 2 * BlankPeriodNs() - 1'000'000);
-    keep = std::min<u64>(std::max<u64>(keep + 500'000, std::min<u64>(6'000'000, most)), most);
-    u64 due = std::max(now, ended + keep);
+    // At least 6 ms at 60 Hz (scaled to 3/4 of a blank period above 60 Hz so
+    // 144/165 Hz keeps queue headroom), and under two periods of the blanks.
+    // Rise immediately to absorb spikes, but decay gradually (<= 250 us/frame)
+    // so a single spike aging out of the 120-frame window never snaps `due`
+    // backwards and compresses two presents together.
+    const u64 most = std::min<u64>(25'000'000, 2 * period - 1'000'000);
+    const u64 floor_keep = std::min<u64>(6'000'000, std::min<u64>(most, period * 3 / 4));
+    const u64 target_keep = std::min<u64>(std::max<u64>(keep + 500'000, floor_keep), most);
+    if (smooth_keep == 0 || target_keep >= smooth_keep) {
+        smooth_keep = target_keep;
+    } else {
+        constexpr u64 kDecayStepNs = 250'000;
+        smooth_keep = smooth_keep > target_keep + kDecayStepNs ? smooth_keep - kDecayStepNs : target_keep;
+    }
+    u64 due = std::max(now, ended + smooth_keep);
+    if (last_due && due < last_due + period / 2 && now < last_due + period) {
+        due = last_due + period / 2;
+    }
     // The blanks locked to the screen's (RefreshLocked): a picture on time
     // handed over in the middle of a refresh, then shown at the next one
     // whichever way a wake-up errs - at a refresh's very end it was now that
@@ -693,6 +706,7 @@ u64 FrameDue(u64 frame) {
         if (middle - ended > most) middle -= u64(refresh);      // (the middle before)
         due = std::max(now, middle);
     }
+    last_due = due;
     // Its blank to its time to be shown: the host's share of what a press
     // takes to reach the screen (the display's refresh and compositor after).
     if (timeline::On()) timeline::Instant("due after its blank (us)", timeline::Now(), (due - ended) / 1000);
@@ -714,7 +728,8 @@ bool GsFrame(u64 frame) {
         // The frame's vertical blank as the timer had it: frames a period
         // apart however late the EE took each (a long loop runs on to its
         // next loop head first).
-        const u64 blank = VirtualClock() ? 0 : LastVblankNs();
+        const u64 taken = VirtualClock() ? 0 : TakenVblankNs();
+        const u64 blank = taken ? taken : (VirtualClock() ? 0 : LastVblankNs());
         g_frame_ended[frame & 255].store(blank ? blank : SteadyNowNs(), std::memory_order_relaxed);
         if (g_hitch) {
             g_way[frame & 255].ee.store(ClockNs(), std::memory_order_relaxed);

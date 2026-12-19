@@ -382,8 +382,46 @@ void StopTimer() {
 std::atomic<u64> g_blank_due_ns{0};
 const bool g_hitch_blanks = std::getenv("PS2HOST_HITCH") != nullptr;
 
+// Nominal steady_clock timestamps of pending blanks queued between VblankTimer
+// and TakeVblank(), so HighFpsSteps() and GsFrame() see the exact VBlank grid
+// timestamp of the blank that just ran instead of noisy EE wake-up wall time.
+std::mutex g_vblank_ts_lock;
+constexpr std::size_t kVblankTsCap = kOwedVblanks + 2;
+u64 g_vblank_ts[kVblankTsCap] = {};
+std::size_t g_vblank_ts_head = 0;
+std::size_t g_vblank_ts_count = 0;
+std::atomic<u64> g_last_vblank_ns{0};       // LastVblankNs
+std::atomic<u64> g_taken_vblank_ns{0};      // TakenVblankNs
+
+void PushVblankTs(u64 ts_ns, bool replace_all) {
+    std::lock_guard<std::mutex> hold(g_vblank_ts_lock);
+    if (replace_all) {
+        g_vblank_ts_head = 0;
+        g_vblank_ts_count = 0;
+    }
+    if (g_vblank_ts_count < kVblankTsCap) {
+        g_vblank_ts[(g_vblank_ts_head + g_vblank_ts_count) % kVblankTsCap] = ts_ns;
+        ++g_vblank_ts_count;
+    } else {
+        // Queue full (a blank was lost): keep the newest timestamp at the tail
+        // so real elapsed time across lost blanks is preserved.
+        g_vblank_ts[(g_vblank_ts_head + g_vblank_ts_count - 1) % kVblankTsCap] = ts_ns;
+    }
+}
+
+u64 PopVblankTs(u64 fallback_ns) {
+    std::lock_guard<std::mutex> hold(g_vblank_ts_lock);
+    if (g_vblank_ts_count == 0) return fallback_ns;
+    const u64 ts = g_vblank_ts[g_vblank_ts_head];
+    g_vblank_ts_head = (g_vblank_ts_head + 1) % kVblankTsCap;
+    --g_vblank_ts_count;
+    return ts;
+}
+
 bool TakeVblank(Scheduler& s) {
     if (!s.vblank_due.exchange(false)) return false;
+    const u64 taken = PopVblankTs(g_last_vblank_ns.load(std::memory_order_relaxed));
+    if (taken) g_taken_vblank_ns.store(taken, std::memory_order_relaxed);
     if (g_hitch_blanks) {
         const u64 due = g_blank_due_ns.load(std::memory_order_relaxed), now = ClockNs();
         if (due && now > due + 4'000'000) {
@@ -434,7 +472,6 @@ void TimerTick() {
     g_timer_seq.fetch_add(1, std::memory_order_release);
     WakeByAddressAll(&g_timer_seq);
 }
-std::atomic<u64> g_last_vblank_ns{0};       // LastVblankNs
 
 /* Asleep until `when`, to a tenth of a millisecond or so: a high-resolution
    waitable timer (Windows 10 1803 on), not Sleep's millisecond steps that can
@@ -566,6 +603,7 @@ bool TryDeliverUnlockedBlank(Scheduler& s) {
     const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch()).count());
     g_last_vblank_ns.store(now_ns, std::memory_order_relaxed);
+    PushVblankTs(now_ns, true);
     s.vblank_due.store(true, std::memory_order_release);
     return true;
 }
@@ -666,12 +704,13 @@ void VblankTimer() {
                 if (late > std::chrono::milliseconds(1) && timeline::On())
                     timeline::Instant("blank late (us)", timeline::Now(),
                                       u64(std::chrono::duration_cast<std::chrono::microseconds>(late).count()));
-                g_last_vblank_ns.store(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count()),
-                                       std::memory_order_relaxed);
+                const u64 blank_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count());
+                g_last_vblank_ns.store(blank_ns, std::memory_order_relaxed);
+                PushVblankTs(blank_ns, false);
                 unsigned factor = g_fast_forward.load(std::memory_order_relaxed);
                 if (S().frames < g_fast_until.load(std::memory_order_relaxed)) factor = std::max(factor, g_fast_until_factor.load(std::memory_order_relaxed));
                 const s64 own = g_blank_period_ns.load(std::memory_order_relaxed);
-                next += LockedStep(factor > 1 ? clock::duration(period / factor)
+                next += LockedStep(factor > 1 ? std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(16'683'000 / factor))
                                    : own > 0  ? std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(own))
                                               : clock::duration(period),
                                    next);
@@ -1589,6 +1628,8 @@ bool RefreshLocked(double* period_ns, u64* blank_ns) {
 }
 
 u64 LastVblankNs() { return g_last_vblank_ns.load(std::memory_order_relaxed); }
+
+u64 TakenVblankNs() { return g_taken_vblank_ns.load(std::memory_order_relaxed); }
 
 void SetRefreshLead(u64 ns) { g_refresh_lead.store(ns, std::memory_order_relaxed); }
 

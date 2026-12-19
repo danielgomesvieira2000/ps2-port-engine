@@ -57,6 +57,7 @@ double g_per_picture = 1.0;
 // taken off (HighFpsSteps).
 double g_time = 1.0;
 u64 g_last_step_clock_ns = 0;
+u64 g_step_clock_ns = 0;
 std::chrono::steady_clock::time_point g_last_frame_at{};
 bool Active() { return g_unlocked || g_rate > 0.0; }
 bool UseRealClockSteps() { return !VirtualClock() && (g_unlocked || g_game.real_clock_steps); }
@@ -682,6 +683,7 @@ void Reset() {
     g_stepped_before.clear();
     g_time = 1.0;
     g_last_step_clock_ns = 0;
+    g_step_clock_ns = 0;
     g_behind = 0.0;
     g_counted = false;
 }
@@ -817,6 +819,19 @@ void HighFpsPicture() {
         }
     }
     if (!g_unlocked) Rise();
+    // In unlocked real-time mode, frames are presented as soon as they finish
+    // rendering rather than on a fixed VBlank grid. Step frames run more CPU
+    // work than non-step frames, so refresh g_picture_time right before
+    // rendering (after the step finished) from the continuous step-boundary
+    // clock instead of keeping the pre-step timestamp from HighFpsSteps().
+    if (g_unlocked && !VirtualClock() && g_step_clock_ns != 0) {
+        const u64 now_ns = ClockNs();
+        const double step_period_ns = 1e9 / (kStepRate * g_game.steps_per_blank);
+        if (now_ns >= g_step_clock_ns) {
+            const double t_now = double(now_ns - g_step_clock_ns) / step_period_ns;
+            g_picture_time = float(std::clamp(t_now, 0.0, 1.0));
+        }
+    }
     if (Active() && Blend()) {
         PutBack();
         PlaceBetween(g_picture_time);
@@ -828,14 +843,20 @@ void HighFpsPicture() {
 int HighFpsSteps(unsigned blanks, int most) {
     if (!Active()) return -1;
     if (UseRealClockSteps()) {
-        const u64 now_ns = ClockNs();
+        // In capped modes, sample the VBlank timer's exact nominal grid
+        // timestamp (TakenVblankNs) rather than noisy EE wake-up wall time
+        // (ClockNs): FrameDue() paces display presents on that same grid, so
+        // interpolation time stays locked to display time with zero wake-up
+        // jitter while still tracking exact 60 Hz across any lost blanks.
+        const u64 vblank_ns = !g_unlocked ? TakenVblankNs() : 0ull;
+        const u64 now_ns = vblank_ns ? vblank_ns : ClockNs();
+        const double step_period_ns = 1e9 / (kStepRate * g_game.steps_per_blank);
         if (g_last_step_clock_ns == 0 || now_ns < g_last_step_clock_ns) {
             g_last_step_clock_ns = now_ns;
             g_time = 1.0;
         } else {
             const double dt_ns = std::min(double(now_ns - g_last_step_clock_ns), 100e6);
             g_last_step_clock_ns = now_ns;
-            const double step_period_ns = 1e9 / (kStepRate * g_game.steps_per_blank);
             g_time += dt_ns / step_period_ns;
         }
         int steps = 0;
@@ -847,7 +868,14 @@ int HighFpsSteps(unsigned blanks, int most) {
             steps = most;
             g_time = 0.0;
         }
-        g_picture_time = float(std::clamp(g_time, 0.0, 1.0));
+        const double clamped = std::clamp(g_time, 0.0, 1.0);
+        if (g_unlocked) {
+            const u64 phase_ns = u64(clamped * step_period_ns);
+            g_step_clock_ns = now_ns > phase_ns ? now_ns - phase_ns : 1ull;
+        } else {
+            g_step_clock_ns = 0;
+        }
+        g_picture_time = float(clamped);
         return steps;
     }
     g_time += g_per_picture * std::max(1u, blanks);

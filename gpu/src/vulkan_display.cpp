@@ -2311,11 +2311,13 @@ void VulkanDisplay::PresentLoop() {
 #endif
     for (;;) {
         int slot;
+        std::uint64_t due_ns = 0;
         {
             std::unique_lock<std::mutex> hold(paced_lock_);
             paced_wake_.wait(hold, [&] { return stop_ || !ready_.empty(); });
             if (stop_) return;
             slot = ready_.front();
+            due_ns = paced_[slot].due_ns;
         }
         // The swapchain's next image, and the last present's command buffer
         // done, ahead of the picture's time: what may wait (the compositor
@@ -2325,16 +2327,22 @@ void VulkanDisplay::PresentLoop() {
         std::uint32_t index = 0;
         bool ok = true;
         const bool began = BeginPresent(&index, &ok);
-        // In order, each when it is due.
-        const Clock::time_point due = std::min(Clock::time_point{std::chrono::nanoseconds(paced_[slot].due_ns)},
-                                               Clock::now() + std::chrono::milliseconds(50));
-        if (!SpareCores()) {
-            SleepUntil(due);
-        } else {
-            if (Clock::now() + std::chrono::microseconds(1500) < due) SleepUntil(due - std::chrono::microseconds(700));
-            while (Clock::now() < due) std::this_thread::yield();
-        }
-        {
+        auto wait_until_due = [](std::uint64_t target_ns) {
+            const Clock::time_point due = std::min(Clock::time_point{std::chrono::nanoseconds(target_ns)},
+                                                   Clock::now() + std::chrono::milliseconds(50));
+            if (!SpareCores()) {
+                SleepUntil(due);
+            } else {
+                if (Clock::now() + std::chrono::microseconds(1500) < due)
+                    SleepUntil(due - std::chrono::microseconds(700));
+                while (Clock::now() < due) std::this_thread::yield();
+            }
+        };
+        // In order, each when it is due. Re-check after waking: if CopyPaced
+        // replaced the oldest slot while we slept, sleep until the new front's
+        // due_ns instead of presenting a future frame a full period early.
+        for (;;) {
+            wait_until_due(due_ns);
             std::unique_lock<std::mutex> hold(paced_lock_);
             if (stop_) {
                 if (began) vkEndCommandBuffer(cmd_);
@@ -2373,12 +2381,24 @@ void VulkanDisplay::PresentLoop() {
                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
                     Submit(index);
                 }
+                slot = -1;
+                break;
+            }
+            const int front = ready_.front();
+            const std::uint64_t front_due = paced_[front].due_ns;
+            const std::uint64_t now_ns =
+                std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+            if (front != slot && front_due > now_ns + 500'000ull) {
+                slot = front;
+                due_ns = front_due;
                 continue;
             }
-            slot = ready_.front();
+            slot = front;
             ready_.pop_front();
             taken_ = slot;
+            break;
         }
+        if (slot < 0) continue;
         {
             if (began) {
                 FinishPresent(index, paced_[slot].image, paced_[slot].width, paced_[slot].height);
