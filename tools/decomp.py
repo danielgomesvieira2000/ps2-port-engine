@@ -46,11 +46,14 @@ fails, or was never checked, stays lifted in the game.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
+import hashlib
 import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 
@@ -220,6 +223,30 @@ def interpreter_seeds(game) -> list:
                 for item in json.load(handle).get("memory", ()):
                     seeds.append((int(item["address"], 0), [int(w, 0) for w in item["words"]]))
     return seeds
+
+
+def interpreter_images(game) -> list:
+    """[(path, address, size)] from the "images" of the game's (an overlay's)
+    decomp/interpreter.json: other overlays the game has in memory whenever this
+    one's code runs - the game overlay, whose code submain's drawing calls, say.
+    Only the interpreter's check sees them: the port and its analysis do not."""
+    path = game.path(os.path.join("decomp", "interpreter.json"))
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as handle:
+        described = json.load(handle).get("images", ())
+    return [(os.path.normpath(game.path(item["image"])), int(item["address"], 0),
+             int(item.get("size", "0"), 0)) for item in described]
+
+
+def load_images(machine, game) -> None:
+    for path, address, size in interpreter_images(game):
+        with open(path, "rb") as handle:
+            data = handle.read()
+        machine.memory.write(address, data + bytes(max(0, size - len(data))))
+        # Its code runs as the program's (the interpreter runs only addresses
+        # inside the program's code).
+        machine.code_end = max(machine.code_end, address + len(data))
 
 
 def bounded_cases(func, machine, pool, want: int) -> list:
@@ -563,9 +590,15 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
         ticks[i] = 0;
         const auto started = std::chrono::steady_clock::now();
         for (int k = 0; k < cases; ++k) {
-            if ((k & 63) == 0 && std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - started).count() > seconds)
-                break;
+            // The time allowed ends the cases only once enough were compared
+            // (or at twelve times it): a slow function on a busy machine is
+            // still compared on as many cases as on a quiet one, so the
+            // outcome does not depend on the load.
+            if ((k & 63) == 0) {
+                const double spent = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - started).count();
+                if (spent > seconds && (compared[i] >= 1000 || spent > seconds * 12)) break;
+            }
             ran[i] = k + 1;
             const u64 seed = Mix(u64(kPairs[i].address) * 7919 + u64(k));
             lifted::Context start{};
@@ -882,6 +915,134 @@ def write_verified(game, verified: list) -> str:
     return path
 
 
+# ---- --emit: each file on its own, in parallel, remembered -------------------
+#
+# A file's functions are checked with just that file compiled and the test
+# memory prepared for just its functions (as --file does), so its outcome
+# depends on nothing but what goes into the key below: the file, the shared
+# headers, the runtime's headers, these tools, the image and its analysis, the
+# interpreter's seeds, the forms it is compared with, and the number of cases.
+# An outcome whose key is unchanged is reused; every other file is checked
+# again, several at a time.
+
+ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _hash_files(digest, paths) -> None:
+    for path in sorted(paths):
+        digest.update(os.path.relpath(path, ENGINE).replace(os.sep, "/").encode())
+        with open(path, "rb") as handle:
+            digest.update(hashlib.sha256(handle.read()).digest())
+
+
+def _tree(directory, suffixes) -> list:
+    found = []
+    for root, _dirs, names in os.walk(directory):
+        found += [os.path.join(root, n) for n in names if n.endswith(suffixes)]
+    return found
+
+
+def common_key(game, cases: int) -> bytes:
+    """What every file's outcome depends on."""
+    digest = hashlib.sha256(b"decomp-emit-1 %d" % cases)
+    paths = [os.path.abspath(__file__), os.path.join(ENGINE, "tools", "lift.py")]
+    paths += _tree(os.path.join(ENGINE, "ps2decomp"), (".py",))
+    paths += _tree(os.path.join(ENGINE, "runtime", "include"), (".h", ".hpp", ".inc"))
+    for g in (game, game.base):
+        if g is None:
+            continue
+        paths += _tree(g.path(os.path.join("decomp", "include")), (".h", ".hpp", ".inc"))
+        seeds = g.path(os.path.join("decomp", "interpreter.json"))
+        if os.path.exists(seeds):
+            paths.append(seeds)
+    paths += [game.elf_path, game.database_path] + [p for p, _a, _s in interpreter_images(game)]
+    _hash_files(digest, [p for p in paths if os.path.exists(p)])
+    return digest.digest()
+
+
+def file_key(common: bytes, text: str, forms: dict, addresses) -> str:
+    digest = hashlib.sha256(common)
+    digest.update(text.encode("utf-8"))
+    for address in sorted(addresses):
+        digest.update(b"%08X" % address)
+        digest.update(forms.get(address, "(lifted afresh)").encode("utf-8"))
+    return digest.hexdigest()
+
+
+def emit_parallel(game, args, sources) -> int:
+    """--emit: every file's outcome, reused or checked again (args.jobs at a
+    time), then the port's list."""
+    cache = game.path(os.path.join(game.build, "decomp_cache"))
+    os.makedirs(cache, exist_ok=True)
+    common = common_key(game, args.cases)
+    forms = shipped_forms(game, [a for _p, _t, entries in sources for a, _l, _r in entries])
+    report, todo, reused = {}, [], 0
+    for path, text, entries in sources:
+        name = os.path.basename(path)
+        key = file_key(common, text, forms, [a for a, _l, _r in entries])
+        stored = os.path.join(cache, name + ".json")
+        outcome = None
+        if os.path.exists(stored):
+            with open(stored, encoding="utf-8") as handle:
+                outcome = json.load(handle)
+        if outcome is not None and outcome.get("key") == key and \
+                set(outcome["functions"]) == {"0x%08X" % a for a, _l, _r in entries}:
+            report.update(outcome["functions"])
+            reused += 1
+        else:
+            todo.append((name, key, stored))
+    print("  %d files: %d unchanged (outcomes reused), %d to check, %d at a time"
+          % (len(sources), reused, len(todo), args.jobs))
+    started = time.time()
+
+    def check(item):
+        name, key, stored = item
+        out = os.path.join(cache, name + ".new.json")
+        if os.path.exists(out):
+            os.remove(out)
+        command = [sys.executable, os.path.abspath(__file__), "--game", game.directory,
+                   "--file", name, "--cases", str(args.cases), "--report", out]
+        run = subprocess.run(command, capture_output=True, text=True)
+        if not os.path.exists(out):
+            return name, None, (run.stdout + run.stderr).strip().splitlines()[-12:]
+        with open(out, encoding="utf-8") as handle:
+            functions = json.load(handle)
+        os.remove(out)
+        with open(stored, "w", encoding="utf-8") as handle:
+            json.dump({"key": key, "functions": functions}, handle, indent=1)
+        return name, functions, None
+
+    broken = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for name, functions, why in pool.map(check, todo):
+            if functions is None:
+                broken.append(name)
+                print("  %s: no outcome - %s" % (name, " / ".join(why or ["?"])))
+                continue
+            report.update(functions)
+            failed = [a for a, o in functions.items() if not o["decompiled"]]
+            print("  %-34s %d of %d%s" % (name, len(functions) - len(failed), len(functions),
+                                        (" - not: " + ", ".join(failed)) if failed else ""))
+    verified = sorted(int(a, 16) for a, o in report.items() if o["decompiled"])
+    for address in sorted(report):
+        outcome = report[address]
+        if not outcome["decompiled"]:
+            print("FAIL %s %-32s %s; %s" % (address, outcome["name"], outcome["original"],
+                                            outcome["lifted"]))
+    size = sum(o["bytes"] for o in report.values() if o["decompiled"])
+    print("decompiled and verified: %d of %d functions, %s bytes  (%.0fs)"
+          % (len(verified), len(report), format(size, ","), time.time() - started))
+    with open(os.path.join(game.path(game.build), "decomp_outcomes.json"), "w",
+              encoding="utf-8") as handle:
+        json.dump(report, handle, indent=1)
+    if broken:
+        # A file that could not be checked (it does not compile, say) keeps
+        # nothing of it installed, and the list is still written for the rest.
+        print("could not check: %s" % ", ".join(broken))
+    print("wrote %s" % write_verified(game, verified))
+    return 0 if len(verified) == len(report) and not broken else 1
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     game_config.add_argument(parser)
@@ -894,6 +1055,13 @@ def main(argv=None) -> int:
                         help="write the port's list of verified decompiled functions")
     parser.add_argument("--cases", type=int, default=CASES,
                         help="native cases per function (default %(default)s)")
+    parser.add_argument("--jobs", type=int, default=6,
+                        help="--emit: files checked at a time (default %(default)s)")
+    parser.add_argument("--report", default=None,
+                        help="write each function's outcome to this JSON file")
+    parser.add_argument("--whole", action="store_true",
+                        help="--emit: check every function in one run, as before "
+                             "(no parallel files, no reuse)")
     parser.add_argument("--sources", default=None,
                         help="check the .cpp files of this directory instead of the game's "
                              "decomp/ (drafts, say); nothing is written for the port")
@@ -916,6 +1084,8 @@ def main(argv=None) -> int:
     file_of = {a: os.path.basename(path) for path, _t, entries in sources for a, _l, _r in entries}
     if args.only:
         declared = {a: v for a, v in declared.items() if a in set(args.only)}
+    if args.emit and not (args.only or args.file or args.sources or args.whole):
+        return emit_parallel(game, args, sources)
     if not declared:
         print("no decompiled functions in %s" % directory)
         return 0
@@ -934,6 +1104,7 @@ def main(argv=None) -> int:
                          % ", ".join("0x%08X" % a for a in unknown))
     functions = [by_address[a] for a in sorted(declared)]
     machine = Machine.from_elf(elf)
+    load_images(machine, game)
     testplan.prepare_test_memory(machine, database, image, section.addr, functions)
     # A directory of its own: several checks may run at once (one per file).
     work = game.path(os.path.join(game.build, "decomp", "run_%d" % os.getpid()))
@@ -981,6 +1152,7 @@ def main(argv=None) -> int:
             if not original[func["addr"]].startswith("untestable"):
                 continue
             alone = Machine.from_elf(elf)
+            load_images(alone, game)
             testplan.prepare_test_memory(alone, database, image, section.addr, [func])
             library.machine = alone
             try:
@@ -1026,6 +1198,11 @@ def main(argv=None) -> int:
     size = sum(size_of(by_address[a]) for a in verified)
     print("decompiled and verified: %d of %d functions, %s bytes  (%.0fs)"
           % (len(verified), len(declared), format(size, ","), time.time() - started))
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=1)
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
     if args.only or args.file or args.sources:
         return 0 if len(verified) == len(declared) else 1
     import shutil
