@@ -10,8 +10,9 @@
  * order with their times; sound as 16-bit stereo at 48 kHz (the SPU2's rate:
  * what ps2host's mixer takes), resampled when the file's is another.
  *
- * Elsewhere than Windows, Open says it cannot (MPEG-1 and MPEG-2 files play
- * everywhere through ps2host/mpeg_video.h instead).
+ * A file of sound alone (an Opus WebM, an M4A) opens too: HasVideo false.
+ * AV1 and Opus in WebM/Matroska are decoded by the engine itself on every
+ * system (webm_file.cpp); other files by the system's decoders, on Windows.
  */
 #pragma once
 

@@ -67,6 +67,29 @@ MovieSound& Movie() {
     return m;
 }
 
+// The host's own streams (HostStream*): a game's streamed sound, natively.
+struct HostStream {
+    std::deque<short> frames;           // stereo, 48 kHz, not yet played
+    float left = 1.0f, right = 1.0f;
+    bool paused = false;
+    unsigned long long played = 0;
+    double owed = 0;                    // MusicBlank's frames due and not yet taken
+};
+struct HostStreams {
+    std::mutex lock;
+    HostStream s[kHostStreams];
+    bool any = false;                   // frames queued in one of them
+    void Note() {
+        any = false;
+        for (const HostStream& h : s) any = any || (!h.frames.empty() && !h.paused);
+    }
+};
+
+HostStreams& Streams() {
+    static HostStreams h;
+    return h;
+}
+
 /* Where an ID3v2 tag ends (its frames, and album art, can be large: the
    decoder's own search for a frame would give up inside one). */
 std::size_t AfterId3(const std::vector<std::uint8_t>& f) {
@@ -235,8 +258,70 @@ void MovieSoundStop() {
     s.frames.clear();
 }
 
+void HostStreamPush(int id, const short* frames, std::size_t count) {
+    if (id < 0 || id >= kHostStreams) return;
+    HostStreams& h = Streams();
+    std::lock_guard<std::mutex> hold(h.lock);
+    h.s[id].frames.insert(h.s[id].frames.end(), frames, frames + 2 * count);
+    h.Note();
+}
+
+std::size_t HostStreamQueued(int id) {
+    if (id < 0 || id >= kHostStreams) return 0;
+    HostStreams& h = Streams();
+    std::lock_guard<std::mutex> hold(h.lock);
+    return h.s[id].frames.size() / 2;
+}
+
+void HostStreamGain(int id, float left, float right) {
+    if (id < 0 || id >= kHostStreams) return;
+    HostStreams& h = Streams();
+    std::lock_guard<std::mutex> hold(h.lock);
+    h.s[id].left = left;
+    h.s[id].right = right;
+}
+
+void HostStreamPause(int id, bool paused) {
+    if (id < 0 || id >= kHostStreams) return;
+    HostStreams& h = Streams();
+    std::lock_guard<std::mutex> hold(h.lock);
+    h.s[id].paused = paused;
+    h.Note();
+}
+
+void HostStreamClear(int id) {
+    if (id < 0 || id >= kHostStreams) return;
+    HostStreams& h = Streams();
+    std::lock_guard<std::mutex> hold(h.lock);
+    h.s[id].frames.clear();
+    h.s[id].played = 0;
+    h.s[id].owed = 0;
+    h.Note();
+}
+
+unsigned long long HostStreamPlayed(int id) {
+    if (id < 0 || id >= kHostStreams) return 0;
+    HostStreams& h = Streams();
+    std::lock_guard<std::mutex> hold(h.lock);
+    return h.s[id].played;
+}
+
 void MusicBlank() {
     if (AudioActive()) return;
+    {
+        // No sound going out: the host's streams taken by the blanks, silently.
+        HostStreams& h = Streams();
+        std::lock_guard<std::mutex> hold(h.lock);
+        for (HostStream& st : h.s) {
+            if (st.paused || st.frames.empty()) continue;
+            st.owed += kRate / 59.94;
+            const std::size_t n = std::min<std::size_t>(st.frames.size() / 2, std::size_t(st.owed));
+            st.owed = std::min(st.owed - double(n), kRate / 59.94);
+            st.frames.erase(st.frames.begin(), st.frames.begin() + std::ptrdiff_t(2 * n));
+            st.played += n;
+        }
+        h.Note();
+    }
     {
         // No sound going out: the movie's taken by the blanks instead, silently.
         MovieSound& s = Movie();
@@ -259,6 +344,11 @@ void MusicBlank() {
 
 bool MusicMixing() {
     {
+        HostStreams& h = Streams();
+        std::lock_guard<std::mutex> hold(h.lock);
+        if (h.any) return true;
+    }
+    {
         MovieSound& s = Movie();
         std::lock_guard<std::mutex> hold(s.lock);
         if (s.on) return true;
@@ -269,6 +359,25 @@ bool MusicMixing() {
 }
 
 void MusicMix(short* frames, unsigned count) {
+    {
+        // The host's streams: added to the game's sound, as the SPU2's
+        // sound-data input adds a stream to its voices.
+        HostStreams& h = Streams();
+        std::lock_guard<std::mutex> hold(h.lock);
+        for (HostStream& st : h.s) {
+            if (st.paused || st.frames.empty()) continue;
+            const std::size_t n = std::min<std::size_t>(count, st.frames.size() / 2);
+            for (std::size_t k = 0; k < n; ++k) {
+                const int l = frames[2 * k] + int(std::lround(st.frames[2 * k] * st.left));
+                const int r = frames[2 * k + 1] + int(std::lround(st.frames[2 * k + 1] * st.right));
+                frames[2 * k] = short(std::clamp(l, -32768, 32767));
+                frames[2 * k + 1] = short(std::clamp(r, -32768, 32767));
+            }
+            st.frames.erase(st.frames.begin(), st.frames.begin() + std::ptrdiff_t(2 * n));
+            st.played += n;
+        }
+        h.Note();
+    }
     {
         // A movie's own sound: in the game's place (muted under it).
         MovieSound& s = Movie();

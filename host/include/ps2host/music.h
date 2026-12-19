@@ -47,6 +47,23 @@ std::size_t MovieSoundQueued();
 double MovieSoundPosition();
 void MovieSoundStop();
 
+/* Streams of the host's own: a port's native answer to a game's streamed
+   sound (File #2's CRI ADXT players: music, voices, ambience), mixed into the
+   SPU2's output with the rest of the game's sound - where the SPU2's
+   sound-data input would have put them. Each is stereo 48 kHz frames pushed
+   by the game's thread (a few tenths of a second ahead), taken by the same
+   clock as MovieSound's; a gain per side (linear); paused, it holds where it
+   is; running dry, it is silent. `HostStreamPlayed` - its frames taken so far
+   - says how far it is. */
+constexpr int kHostStreams = 8;
+void HostStreamPush(int id, const short* frames, std::size_t count);
+std::size_t HostStreamQueued(int id);
+void HostStreamGain(int id, float left, float right);
+void HostStreamPause(int id, bool paused);
+/* Its queued frames dropped (a stop, a new start); its count of played from 0. */
+void HostStreamClear(int id);
+unsigned long long HostStreamPlayed(int id);
+
 /* The SPU2's frames (stereo, 48 kHz) with the music mixed in: audio.cpp's,
    before they go out. */
 void MusicMix(short* frames, unsigned count);

@@ -137,8 +137,8 @@ public:
             }
             if (!audio_) reader_->SetStreamSelection(kAudio, FALSE);
         }
-        if (!video_) {
-            *error = "no picture the system can decode";
+        if (!video_ && !audio_) {
+            *error = "no picture or sound the system can decode";
             return false;
         }
         return true;

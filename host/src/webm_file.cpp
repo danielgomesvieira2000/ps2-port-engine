@@ -202,7 +202,10 @@ public:
             if (t.type == 1 && t.codec == "V_AV1" && !video_) video_ = &t;
             if (t.type == 2 && t.codec == "A_OPUS" && !audio_) audio_ = &t;
         }
-        if (!video_) return Fail(error, "no AV1 picture (WebM and MKV play natively with AV1 video and Opus sound)");
+        if (audio_ && !OpenOpus()) audio_ = nullptr;
+        if (!video_ && !audio_)
+            return Fail(error, "no AV1 picture or Opus sound (WebM and MKV play natively with those)");
+        if (!video_) return true;                          // sound alone (a stream's replacement)
         Dav1dSettings settings;
         dav1d_default_settings(&settings);
         settings.n_threads = 0;                             // as many as the processor has
@@ -211,18 +214,18 @@ public:
         width_ = int(video_->width);
         height_ = int(video_->height);
         if (video_->default_duration) rate_ = 1e9 / double(video_->default_duration);
-        if (audio_ && !OpenOpus()) audio_ = nullptr;
         return true;
     }
 
     int Width() const override { return width_; }
     int Height() const override { return height_; }
     double FrameRate() const override { return rate_; }
-    bool HasVideo() const override { return true; }
+    bool HasVideo() const override { return video_ != nullptr; }
     bool HasAudio() const override { return audio_ != nullptr; }
     const char* Decoder() const override { return "the engine (AV1, Opus)"; }
 
     bool NextVideo(std::vector<u32>* bgra, double* seconds) override {
+        if (!video_) return false;
         for (;;) {
             Dav1dPicture picture{};
             const int got = dav1d_get_picture(dav1d_, &picture);
