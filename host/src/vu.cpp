@@ -9,6 +9,10 @@
 
 #include "ps2host/vu.h"
 
+#include <mutex>
+#include <memory>
+#include <fstream>
+#include <ctime>
 #include <algorithm>
 #include <map>
 #include <atomic>
@@ -365,8 +369,7 @@ std::vector<Vu::u32> Reachable(const Vu::Span& micro, Vu::u32 entry) {
     return pcs;
 }
 
-void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry) {
-    const std::vector<Vu::u32> pcs = Reachable(micro, entry);
+std::string ProgramLine(const Vu::Span& micro, int unit, Vu::u32 entry, const std::vector<Vu::u32>& pcs) {
     std::string line = "vu" + std::to_string(unit);
     char text[32];
     std::snprintf(text, sizeof text, " %X ", unsigned(entry));
@@ -383,9 +386,149 @@ void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry) {
         std::snprintf(text, sizeof text, "%s%X,%X", starts ? "" : ",", unsigned(lower), unsigned(upper));
         line += text;
     }
+    return line;
+}
+
+void RecordProgram(const Vu::Span& micro, int unit, Vu::u32 entry) {
+    const std::string line = ProgramLine(micro, unit, entry, Reachable(micro, entry));
     if (!Recorded().insert(std::hash<std::string>{}(line)).second) return;
     std::fprintf(g_record, "%s\n", line.c_str());
     std::fflush(g_record);
+}
+
+// ---------------------------------------------------------------- misses (PS2HOST_VU_MISS_LOG=file)
+
+/* For ordinary play, where --vu-record is too dear (it writes out every run's
+   program to see whether it is new): only a start that finds no compiled
+   program costs anything. Each such program is appended to the file once, in
+   --vu-record's form, so it can be added to the manifest and compiled; the
+   log says what the interpreter then ran for them, at most once a minute. */
+struct Missed {
+    int unit = 0;
+    Vu::u32 entry = 0;
+    std::vector<Vu::u32> pcs;
+    std::vector<std::uint64_t> words;
+    std::uint64_t times = 0, pairs = 0;
+};
+
+struct MissLog {
+    std::mutex mutex;
+    std::FILE* file = nullptr;
+    std::unordered_set<std::string> in_file;
+    std::unordered_map<std::uint64_t, std::vector<std::unique_ptr<Missed>>> programs;
+    std::uint64_t other_pairs = 0, said_pairs = 0;
+    std::atomic<std::uint64_t> all_pairs{0};
+    std::chrono::steady_clock::time_point said = std::chrono::steady_clock::now();
+    int announced = 0;
+};
+
+void SayMisses();
+
+MissLog* Misses() {
+    static MissLog* const log = []() -> MissLog* {
+        const char* path = std::getenv("PS2HOST_VU_MISS_LOG");
+        if (!path || !*path) return nullptr;
+        auto* m = new MissLog;      // (never freed: the VU threads may outlive exit's destructors)
+        std::ifstream before(path);
+        for (std::string line; std::getline(before, line);) m->in_file.insert(line);
+        m->file = std::fopen(path, "a");
+        if (!m->file) {
+            std::fprintf(stderr, "[vu] cannot write %s\n", path);
+            delete m;
+            return nullptr;
+        }
+        std::fprintf(stderr, "[vu] logging programs with no compiled code to %s (%zu there already)\n", path,
+                     m->in_file.size());
+        std::atexit(SayMisses);
+        return m;
+    }();
+    return log;
+}
+
+// The miss the interpreter is running for, on this thread (null: none).
+thread_local Missed* t_missed = nullptr;
+
+// (The caller holds the log's mutex.)
+void SayMissesHeld(MissLog& m) {
+    std::uint64_t pairs = m.other_pairs;
+    std::vector<const Missed*> top;
+    for (const auto& [key, variants] : m.programs)
+        for (const auto& v : variants) {
+            pairs += v->pairs;
+            top.push_back(v.get());
+        }
+    if (pairs == m.said_pairs) return;
+    m.said_pairs = pairs;
+    const std::uint64_t all = m.all_pairs.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[vu] interpreted so far: %llu of %llu pairs (%.4f%%), %zu programs without compiled code",
+                 (unsigned long long)pairs, (unsigned long long)all, all ? 100.0 * double(pairs) / double(all) : 0.0,
+                 top.size());
+    std::sort(top.begin(), top.end(), [](const Missed* a, const Missed* b) { return a->pairs > b->pairs; });
+    for (std::size_t i = 0; i < top.size() && i < 5; ++i)
+        std::fprintf(stderr, "; VU%d 0x%X: %llu pairs, %llu starts", top[i]->unit, unsigned(top[i]->entry),
+                     (unsigned long long)top[i]->pairs, (unsigned long long)top[i]->times);
+    std::fprintf(stderr, "\n");
+}
+
+void SayMisses() {
+    if (MissLog* m = Misses()) {
+        std::lock_guard<std::mutex> lock(m->mutex);
+        SayMissesHeld(*m);
+    }
+}
+
+// No compiled program starts at `entry` with the code now in memory.
+void NoteMiss(const Vu::Span& micro, int unit, Vu::u32 entry, bool other_code) {
+    MissLog* m = Misses();
+    if (!m) return;
+    std::lock_guard<std::mutex> lock(m->mutex);
+    auto& variants = m->programs[std::uint64_t(unit) << 32 | entry];
+    for (const auto& v : variants) {
+        std::size_t i = 0;
+        while (i < v->pcs.size() && std::memcmp(micro.data() + v->pcs[i], &v->words[i], 8) == 0) ++i;
+        if (i == v->pcs.size()) {
+            ++v->times;
+            t_missed = v.get();
+            return;
+        }
+    }
+    auto v = std::make_unique<Missed>();
+    v->unit = unit;
+    v->entry = entry;
+    v->times = 1;
+    v->pcs = Reachable(micro, entry);
+    v->words.resize(v->pcs.size());
+    for (std::size_t i = 0; i < v->pcs.size(); ++i) std::memcpy(&v->words[i], micro.data() + v->pcs[i], 8);
+    const std::string line = ProgramLine(micro, unit, entry, v->pcs);
+    if (m->in_file.insert(line).second) {
+        std::fprintf(m->file, "%s\n", line.c_str());
+        std::fflush(m->file);
+        if (m->announced < 200) {
+            ++m->announced;
+            char when[16] = "";
+            const std::time_t now = std::time(nullptr);
+            std::strftime(when, sizeof when, "%H:%M:%S", std::localtime(&now));
+            std::fprintf(stderr, "[vu] %s no compiled code: VU%d from 0x%X, %zu pairs of program (%s)\n", when, unit,
+                         unsigned(entry), v->pcs.size(),
+                         other_code ? "other code compiled there" : "nothing compiled there");
+        }
+    }
+    t_missed = v.get();
+    variants.push_back(std::move(v));
+}
+
+// The interpreter ran `pairs`: for the miss before it, or for another reason.
+void Charge(std::uint64_t pairs) {
+    MissLog* m = Misses();
+    if (!m || !pairs) return;
+    std::lock_guard<std::mutex> lock(m->mutex);
+    if (t_missed) t_missed->pairs += pairs;
+    else m->other_pairs += pairs;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m->said >= std::chrono::seconds(60)) {
+        m->said = now;
+        SayMissesHeld(*m);
+    }
 }
 
 }  // namespace
@@ -848,6 +991,8 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
     std::fclose(in);
     Vu vu(1);
     vu.fast = fast;
+    // PS2HOST_VU_BENCH_INTERPRET: the interpreter alone (a program not compiled).
+    if (std::getenv("PS2HOST_VU_BENCH_INTERPRET")) vu.use_compiled = false;
     vu.on_kick = [](u64, u64) {};
     vu.on_kick_block = [](const u32*, u32) {};
     // PS2HOST_VU_FIND=x,y,z,w (hex words): the run that leaves that quadword
@@ -1127,6 +1272,9 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
                 " (but MAC and STATUS: %016llX)\n",
                 runs.size(), (unsigned long long)pairs, best * 1000, pairs ? best * 1e9 / double(pairs) : 0.0,
                 (unsigned long long)hash, (unsigned long long)data_hash);
+    std::printf("vu-bench: %.1f%% of pairs compiled, %llu stale entries a pass\n",
+                vu.pairs() ? 100.0 * double(vu.compiled_pairs()) / double(vu.pairs()) : 0.0,
+                (unsigned long long)(vu.compiled_stale() / u64(passes)));
     return 0;
 }
 
@@ -2132,6 +2280,7 @@ Vu::u64 Vu::RunEmulated(u32 pc, u64 limit) {
                          state.count >= limit ? " - its limit" : "");
         }
     }
+    if (MissLog* m = Misses()) m->all_pairs.fetch_add(state.count, std::memory_order_relaxed);
     return state.count;
 }
 
@@ -2145,6 +2294,7 @@ bool KnowsAt(const VuCompiled* program, Vu::u32 pc) {
 }
 
 bool Vu::RunCompiled(VuRunState& state, u64 limit) {
+    t_missed = nullptr;
     if (!use_compiled || !use_aot || Compiled().empty()) return false;
     const int unit = data_mask_ == 0x3FF ? 1 : 0;
     bool ran = false;
@@ -2216,8 +2366,10 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
                 }
             }
             if (!program) {
-                if (found != Compiled().end()) ++compiled_stale_;
+                const bool stale = found != Compiled().end();
+                if (stale) ++compiled_stale_;
                 else if (g_record && ran) RecordProgram(micro, unit, state.pc);
+                NoteMiss(micro, unit, state.pc, stale);
                 break;
             }
             if (!blocks) {
@@ -2292,6 +2444,7 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
     unclean_ = ~1u;                     // the interpreter does not keep track
     acc_unclean_ = true;
     u64 count = state.count;
+    u64 since = count;                  // interpreted from here on
     u32 delayed = state.delayed;
     bool stopping = state.stopping;
     u32 pc = state.pc;
@@ -2391,8 +2544,11 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
             state.count = count;
             state.delayed = delayed;
             state.stopping = stopping;
+            Charge(count - since);
+            since = count;
             state.interpret = false;        // (compiled code may go on here: RunCompiled says where)
             if (RunCompiled(state, limit)) {
+                since = state.count;
                 if (state.done) return;
                 pc = state.pc;
                 count = state.count;
@@ -2402,6 +2558,7 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
             }
         }
     }
+    Charge(count - since);
     state.pc = pc;
     state.count = count;
     state.delayed = delayed;

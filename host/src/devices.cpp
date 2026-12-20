@@ -43,6 +43,7 @@
 #include "ps2host/timeline.h"
 #ifdef PS2HOST_VULKAN
 #include "ps2gpu/display.h"
+#include "ps2gpu/gs_renderer.h"
 #endif
 #include "ps2host/gs.h"
 #include "ps2host/ipu.h"
@@ -608,6 +609,102 @@ void FrameTimes(u64 frame) {
     last_frame = frame;
     last_transfers = g_vif1_transfers;
 }
+/* PS2HOST_SLOW_LOG=1: a line for each second that fell behind - pictures
+   slow to be finished on the GPU, or the game short of its vertical blanks -
+   with what each thread did and waited for in it, and one a minute otherwise,
+   to set them beside ("all": every second). At most 900 a run. Real time. */
+void SlowWatch(u64 frame) {
+    static const char* const want = std::getenv("PS2HOST_SLOW_LOG");
+    if (!want || VirtualClock()) return;
+    using Clock = std::chrono::steady_clock;
+    struct Totals {
+        Clock::time_point at;
+        u64 frame, transfers, lost, idle_ns, join_us, behind_us, full_us, vif1_us, gs_us, gs_behind_us, gpu_us;
+        double ee_cpu_ms, renderer_cpu_ms;
+#ifdef PS2HOST_VULKAN
+        ps2gpu::SlowTotals gpu;
+#endif
+    };
+    static Totals last{};
+    static bool started = false;
+    const Clock::time_point now = Clock::now();
+    if (started && now - last.at < std::chrono::seconds(1)) return;
+    Totals t{};
+    t.at = now;
+    t.frame = frame;
+    t.transfers = g_vif1_transfers;
+    t.lost = LostVblanks();
+    t.idle_ns = IdleNanoseconds();
+    Vif1WaitMicroseconds(&t.join_us, &t.behind_us, &t.full_us);
+    t.vif1_us = Vif1BusyMicroseconds();
+    t.gs_us = GsBusyMicroseconds();
+    t.gs_behind_us = GsBehindMicroseconds();
+    t.gpu_us = GpuBusyMicroseconds();
+#ifndef _WIN32
+    timespec cpu{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) == 0)       // (this is the EE's thread)
+        t.ee_cpu_ms = double(cpu.tv_sec) * 1e3 + double(cpu.tv_nsec) / 1e6;
+#endif
+    t.renderer_cpu_ms = RendererThreadCpuMs();
+#ifdef PS2HOST_VULKAN
+    t.gpu = ps2gpu::ReadSlowTotals();
+#endif
+    u64 shown = 0, delay_sum = 0, delay_longest = 0;
+    TakeGpuDoneDelays(&shown, &delay_sum, &delay_longest);
+    const Totals was = last;
+    last = t;
+    if (!started) {
+        started = true;
+        return;
+    }
+    const double s = std::chrono::duration<double>(now - was.at).count();
+    const double blanks = double(t.frame - was.frame) / s;
+    const double delay = shown ? double(delay_sum) / double(shown) / 1000.0 : 0.0;
+    const double longest = double(delay_longest) / 1000.0;
+    const bool saturated = t.vif1_us - was.vif1_us >= u64(s * 9e5) || t.gpu_us - was.gpu_us >= u64(s * 9e5);
+    const bool behind = delay > 20.0 || longest > 50.0 || blanks < 57.0 || saturated;
+    static Clock::time_point reference = now;
+    static unsigned lines = 0;
+    const bool due = now - reference >= std::chrono::seconds(60);
+    if (!behind && !due && std::strcmp(want, "all") != 0) return;
+    if (!behind) reference = now;
+    if (lines >= 900) return;
+    ++lines;
+    const auto us = [&](u64 a, u64 b) { return int(100.0 * double(a - b) / 1e6 / s + 0.5); };
+    const std::time_t clock = std::time(nullptr);
+    std::tm tm{};
+    localtime_s(&tm, &clock);
+    double load[1] = {0};
+#if !defined(_WIN32) && !defined(__ANDROID__)      // (bionic has it only from API 29)
+    if (getloadavg(load, 1) != 1) load[0] = 0;
+#endif
+    char gpu_text[320] = "";
+#ifdef PS2HOST_VULKAN
+    const double pictures = double(std::max<u64>(1, shown ? shown : t.transfers - was.transfers));
+    std::snprintf(gpu_text, sizeof gpu_text,
+                  " | GS thread busy %d%% (waiting: GPU %d%%, screen image %d%%, submit+present %d%%) | renderer CPU %d%%"
+                  " | GPU busy %d%%; a frame: %.0f passes, %.0f draws, %.0f copies",
+                  us(t.gs_us, was.gs_us), us(t.gpu.gpu_wait_ns / 1000, was.gpu.gpu_wait_ns / 1000),
+                  us(t.gpu.acquire_ns / 1000, was.gpu.acquire_ns / 1000),
+                  us(t.gpu.present_ns / 1000, was.gpu.present_ns / 1000),
+                  int((t.renderer_cpu_ms - was.renderer_cpu_ms) / 10.0 / s + 0.5), us(t.gpu_us, was.gpu_us),
+                  double(t.gpu.passes - was.gpu.passes) / pictures, double(t.gpu.draws - was.gpu.draws) / pictures,
+                  double(t.gpu.copies - was.gpu.copies) / pictures);
+#endif
+    const char* defer = std::getenv("PS2HOST_GPU_DEFER_PASSES");
+    std::fprintf(stderr,
+                 "[slow] %02d:%02d:%02d %s: %.1f blanks/s (%llu lost), %.1f VIF1 frames/s, %.1f shown/s, "
+                 "frame to GPU done %.1f ms (longest %.1f) | EE CPU %d%%, idle %d%%, waiting for VIF1: joins %d%%, "
+                 "frames %d%%, room %d%% | VIF1 worker busy %d%% (waiting for the GS thread %d%%)%s | load %.1f, "
+                 "rate %s, defer %s\n",
+                 tm.tm_hour, tm.tm_min, tm.tm_sec, behind ? "behind" : "for comparison", blanks,
+                 static_cast<unsigned long long>(t.lost - was.lost), double(t.transfers - was.transfers) / s,
+                 double(shown) / s, delay, longest, int((t.ee_cpu_ms - was.ee_cpu_ms) / 10.0 / s + 0.5),
+                 us((t.idle_ns - was.idle_ns) / 1000, 0), us(t.join_us, was.join_us), us(t.behind_us, was.behind_us),
+                 us(t.full_us, was.full_us), us(t.vif1_us, was.vif1_us), us(t.gs_behind_us, was.gs_behind_us),
+                 gpu_text, load[0], Setting("frame_rate", "60").c_str(), defer ? defer : "unset");
+}
+
 bool UntilFrameReached() { return g_until_reached; }
 
 // F12 (or L3+R3): the next frame captured whole, for looking into what it
@@ -698,6 +795,7 @@ void SetCaptureHook(void (*hook)(const std::string& dir)) { g_capture_hook = hoo
 
 void FrameDone(u64 frame) {
     FrameTimes(frame);
+    SlowWatch(frame);
     MusicBlank();
     timeline::Frame(frame);
     HeavyThreadsFrame();                // a phone's: the frame's work told to the system

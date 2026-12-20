@@ -533,6 +533,16 @@ std::string RendererCounters();
 /* The GPU's time on the frames' command buffers, in all (nanoseconds; 0
    where the GPU keeps no time). */
 std::uint64_t GpuBusyNanoseconds();
+/* In all since the start, for the host's slow-moment log: the CPU's waits for
+   the GPU; the display's waits for a slot and a screen image, and its time in
+   submit and present (both on the presenting thread); rendering passes, draws
+   and feedback copies recorded (read from another thread: approximate). */
+struct SlowTotals {
+    std::uint64_t gpu_wait_ns, acquire_ns, present_ns, passes, draws, copies;
+};
+SlowTotals ReadSlowTotals();
+std::uint64_t DisplayAcquireNanoseconds();
+std::uint64_t DisplayPresentNanoseconds();
 /* PS2HOST_GPU_PROFILE: the GPU's time since the last call, by what it did. */
 std::string GpuProfileReport();
 

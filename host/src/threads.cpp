@@ -37,6 +37,9 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -477,7 +480,10 @@ void TimerTick() {
    waitable timer (Windows 10 1803 on), not Sleep's millisecond steps that can
    overshoot by more; sleep_until where there is none. */
 void SleepUntil(std::chrono::steady_clock::time_point when) {
-#ifndef _WIN32
+#if defined(__APPLE__)
+    // (macOS has no clock_nanosleep: the library's own absolute sleep.)
+    std::this_thread::sleep_until(when);
+#elif !defined(_WIN32)
     // (POSIX: an absolute sleep on the monotonic clock steady_clock reads.)
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
     if (ns <= 0) return;
@@ -527,7 +533,7 @@ bool SpareCores() {
             cores = 0;
             for (DWORD_PTR m = process; m; m &= m - 1) ++cores;
         }
-#else
+#elif !defined(__APPLE__)       // (macOS has no affinity masks: every core counts)
         cpu_set_t set;
         if (sched_getaffinity(0, sizeof set, &set) == 0) cores = CPU_COUNT(&set);
 #endif
@@ -1639,6 +1645,22 @@ void SetHostPriority(HostPriority priority) {
                                           : priority == HostPriority::kHighest      ? THREAD_PRIORITY_HIGHEST
                                           : priority == HostPriority::kBelowNormal  ? THREAD_PRIORITY_BELOW_NORMAL
                                                                                     : THREAD_PRIORITY_ABOVE_NORMAL);
+#elif defined(__APPLE__)
+    // macOS refuses a negative nice value to a process that is not root, so the
+    // threads would run at an ordinary priority beside whatever else the Mac is
+    // doing. Apple silicon schedules by quality-of-service class: the frame's
+    // threads in the interactive class keep a fast core and are preempted last.
+    // PS2HOST_QOS=0 leaves them as they were (to compare).
+    static const bool qos = [] {
+        const char* v = std::getenv("PS2HOST_QOS");
+        return !(v && v[0] == '0');
+    }();
+    if (qos)
+        pthread_set_qos_class_self_np(priority == HostPriority::kTimeCritical || priority == HostPriority::kHighest
+                                          ? QOS_CLASS_USER_INTERACTIVE
+                                      : priority == HostPriority::kBelowNormal ? QOS_CLASS_UTILITY
+                                                                               : QOS_CLASS_USER_INITIATED,
+                                      0);
 #else
     // Linux's nice values, as Android's own threads have them (its display
     // -8, its audio -16): taken where the system allows.
@@ -1660,6 +1682,12 @@ void FastThread() {
     // core busy, and at a higher priority the threads they depend on - the
     // GPU driver's, the window's - waited seconds for one (until Windows
     // lifts a starved thread, after about four).
+#ifdef __APPLE__
+    // (A Mac's cores are many and its classes do not starve the driver's threads
+    // as a raised Windows priority did: the frame's threads, the interactive class.)
+    if (std::thread::hardware_concurrency() >= 6) SetHostPriority(HostPriority::kHighest);
+    else
+#endif
     if (SpareCores()) SetHostPriority(HostPriority::kAboveNormal);
 }
 

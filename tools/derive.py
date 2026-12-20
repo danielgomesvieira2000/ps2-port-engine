@@ -1770,7 +1770,7 @@ def check_compiled(verified, machine, out_dir: str, database: dict, work: str,
     # rather than aborting the whole check: one rendering gap must not cost every
     # other function its verdict.
     source = os.path.join(out_dir, "accessors.cpp")
-    for _attempt_number in range(24):
+    for _attempt_number in range(200):
         try:
             stage = time.time()
             dll, _functions = cppcheck.build(source, runtime,

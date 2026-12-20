@@ -243,6 +243,13 @@ void SetGsNativeDraws(bool on);
 /* The player's NATIVE RENDERER (PC SETTINGS; the setting native_renderer, on by default): native draws on where
    the renderer draws meshes, now (PS2HOST_NATIVE_DRAW=0 off whatever it says). */
 void ApplyNativeRendererSetting();
+/* The setting native_renderer where the player has not chosen. Off on Apple: the native draws are untested on its
+   GPUs, so they are asked for (the menu, or PS2HOST_NATIVE_DRAW=1). */
+#ifdef __APPLE__
+constexpr bool kNativeRendererDefault = false;
+#else
+constexpr bool kNativeRendererDefault = true;
+#endif
 /* The native draws' enhancements (ps2gpu::SetMeshEnhancements: 1 lit per pixel, 2 precise places): always,
    with the native renderer - but a scripted run on its virtual clock draws the GS's picture to the pixel (its
    recorded pictures; PS2HOST_ENHANCE=<bits> a test's, either way). NativeEnhancements: their bits for a draw
@@ -390,6 +397,12 @@ u64 FrameEndedNs(u64 frame);
 u64 FrameDue(u64 frame);
 /* How long the GS thread has worked, in all (microseconds). */
 u64 GsBusyMicroseconds();
+/* How long VIF1's worker (or the EE) has waited for the GS thread to finish a
+   frame (PS2HOST_GS_BEHIND), in all (microseconds). */
+u64 GsBehindMicroseconds();
+/* Pictures finished on the GPU since the last call, their summed and longest
+   time from the end of the game's frame (window.cpp; none headless). */
+void TakeGpuDoneDelays(u64* pictures, u64* sum_us, u64* longest_us);
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;
    0 without it, or where the GPU keeps no time). */
 u64 GpuBusyMicroseconds();

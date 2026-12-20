@@ -171,6 +171,7 @@ u32 PixelBits(u32 psm) {
 }
 
 bool Is16(u32 psm) { return psm == gs::PSMCT16 || psm == gs::PSMCT16S || psm == gs::PSMZ16 || psm == gs::PSMZ16S; }
+bool Is24(u32 psm) { return psm == gs::PSMCT24 || psm == gs::PSMZ24; }
 
 /* The blocks a buffer's first `rows` rows take: whole rows of pages (32 blocks
    each), FBW pages wide. */
@@ -227,6 +228,10 @@ struct Owned {
     // depth buffer, while drawing Z into other pages of it - 200 reloads,
     // each with the depth buffer's write-back, a picture).
     Pages stale_pages, dirty_pages;
+    // Of stale_pages, those whose change may reach a 32-bit word's top byte
+    // (anything but a 24-bit image's drawing): what a PSMT8H texture sampled
+    // from this image needs.
+    Pages stale_high;
     // The page rectangle last drawn (x0, x1, y0, y1, inclusive), all of it
     // in dirty_pages while `rect_dirty`: most primitives land inside it.
     u32 rect[4] = {};
@@ -539,7 +544,8 @@ void Coherent(Bridge& b, u32 begin, u32 end, bool to_gpu) {
 
 /* `o` stale for `why`, in the rows over blocks [b0, b1) (all of it, past its
    blocks or by default). */
-void MarkStale(Owned& o, int why, u32 b0 = 0, u32 b1 = ~0u, const Pages* pages = nullptr, bool by16 = false) {
+void MarkStale(Owned& o, int why, u32 b0 = 0, u32 b1 = ~0u, const Pages* pages = nullptr, bool by16 = false,
+               bool keeps_high = false) {
     ++g_mutations;
     if (pages) {
         o.stale_pages |= *pages;
@@ -547,6 +553,13 @@ void MarkStale(Owned& o, int why, u32 b0 = 0, u32 b1 = ~0u, const Pages* pages =
         for (u32 p = b0 / 32; p <= (b1 - 1) / 32 && p < 512; ++p) o.stale_pages.set(p);
     } else {
         o.stale_pages.set();
+    }
+    if (!o.stale) o.stale_high.reset();
+    if (!keeps_high) {
+        if (pages) o.stale_high |= *pages;
+        else if (b1 != ~0u && b0 < b1)
+            for (u32 p = b0 / 32; p <= (b1 - 1) / 32 && p < 512; ++p) o.stale_high.set(p);
+        else o.stale_high.set();
     }
     u32 r0 = 0, r1 = ~0u;
     if (b1 != ~0u && b0 < b1 && b1 > o.begin) {
@@ -808,6 +821,7 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         o.full_end = Blocks(fbp, fbw, psm, height).second;
         o.drawn_end = o.begin;
         o.stale_pages.set();
+        o.stale_high.set();
     } else {
         const u32 end = Blocks(fbp, fbw, psm, rows).second;
         if (end > o.end) {
@@ -830,7 +844,7 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         if (&other != &o && other.gpu_newer && other.dirty_begin < o.end && o.begin < other.dirty_end) {
             const u32 b0 = other.dirty_begin, b1 = other.dirty_end;
             WriteBack(b, other);
-            MarkStale(o, 3, b0, b1, nullptr, Is16(other.psm));
+            MarkStale(o, 3, b0, b1, nullptr, Is16(other.psm), Is24(other.psm));
         }
     o.checked = b.newer_epoch;
     if (o.stale) {
@@ -873,6 +887,7 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
         o.stale_row0 = 0;
         o.stale_row1 = ~0u;
         o.stale_pages.reset();
+        o.stale_high.reset();
         ++o.reloads[o.why];
         o.stale = false;
         if (full_reload || r1 >= o.height) o.stale_beyond = false;
@@ -940,7 +955,7 @@ void Drew(Bridge& b, Owned& o, u32 x0, u32 x1, u32 y1, u32 y0) {
     for (auto& [key, other] : b.owned) {
         if (&other == &o || de <= other.begin || other.full_end <= db) continue;
         if (db < other.end) {
-            MarkStale(other, 2, db, de, &pages, Is16(o.psm));
+            MarkStale(other, 2, db, de, &pages, Is16(o.psm), Is24(o.psm));
         } else {
             other.stale_beyond = true;
         }
@@ -1022,10 +1037,17 @@ bool SampledPages(const Owned& o, u64 clamp, u32 tw, u32 th, const ps2gpu::GsVer
 /* Target `o` about to be sampled as a texture, over `pages`: brought up to
    date (Use) only if what it lacks lies there - changed under it since it
    was loaded, or drawn by another image the GPU has not written back. */
-void Sample(Bridge& b, Owned& o, const Pages& pages) {
-    bool needed = o.stale && (o.stale_pages & pages).any();
+void Sample(Bridge& b, Owned& o, const Pages& pages, bool high_only) {
+    // `high_only`: read as PSMT8H, the words' top bytes alone - which a
+    // 24-bit image's drawing leaves be (HighBitsOf24, as for textures
+    // decoded from memory): neither written back nor reloaded for it.
+    // PS2HOST_GPU_NO_HIGH24=1: as before (comparisons).
+    static const bool off = std::getenv("PS2HOST_GPU_NO_HIGH24") != nullptr;
+    high_only = high_only && !off && !Is16(o.psm);
+    bool needed = o.stale && ((high_only ? o.stale_high : o.stale_pages) & pages).any();
     for (auto it = b.owned.begin(); !needed && it != b.owned.end(); ++it)
-        needed = &it->second != &o && it->second.gpu_newer && (it->second.dirty_pages & pages).any();
+        needed = &it->second != &o && it->second.gpu_newer && !(high_only && Is24(it->second.psm)) &&
+                 (it->second.dirty_pages & pages).any();
     if (needed) Use(b, o.fbp, o.fbw, o.psm, false, o.width, o.height, 1);   // sampling grows nothing
 }
 
@@ -2587,12 +2609,12 @@ void OnDrawSingle(const gs::Gs::DrawCall& call, u32 min_rows = 0) {
                         // far as the target reaches - brought up to date only where it lacks something)
                         g_native->texture_moved = t_offset != 0;
                         if (tw <= std::max(1u, source.fbw) * 64)
-                            Sample(s, source, PagesOf(source, 0, tw, 0, std::max(1u, th)));
+                            Sample(s, source, PagesOf(source, 0, tw, 0, std::max(1u, th)), false);
                         else
                             Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);
                     } else if (!(source.stale_beyond && past_end) &&
                                SampledPages(source, c.clamp, tw, th, v, n, &sampled, t_offset)) {
-                        Sample(s, source, sampled);
+                        Sample(s, source, sampled, tex_format == 4);
                     } else {
                         Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height,
                             source.stale_beyond && past_end ? sample_rows : 1u);
@@ -3659,6 +3681,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
         o.stale_row0 = 0;
         o.stale_row1 = ~0u;
         o.stale_pages.set();
+        o.stale_high.set();
         o.gpu_newer = false;
         o.dirty_begin = ~0u;
         o.dirty_end = 0;
@@ -3718,6 +3741,7 @@ void Rescale(Bridge& b, u32 scale) {
         o.stale_row0 = 0;
         o.stale_row1 = ~0u;
         o.stale_pages.set();
+        o.stale_high.set();
         o.gpu_newer = false;
         o.dirty_begin = ~0u;
         o.dirty_end = 0;
@@ -3746,6 +3770,7 @@ void RescaleRule(Bridge& b, u32 fbp_begin, u32 fbp_end, u32 max_fbw) {
         o.stale_row0 = 0;
         o.stale_row1 = ~0u;
         o.stale_pages.set();
+        o.stale_high.set();
         o.gpu_newer = false;
         o.dirty_begin = ~0u;
         o.dirty_end = 0;
@@ -4348,7 +4373,9 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
 
 void ApplyNativeRendererSetting() {
     const char* native = std::getenv("PS2HOST_NATIVE_DRAW");
-    SetGsNativeDraws(g_meshes_drawn && !(native && std::string(native) == "0") && SettingOn("native_renderer", true));
+    // (PS2HOST_NATIVE_DRAW=0 or 1 goes before the setting)
+    SetGsNativeDraws(g_meshes_drawn && (native ? std::string(native) != "0"
+                                               : SettingOn("native_renderer", kNativeRendererDefault)));
 }
 
 bool g_enhance_forced = false;           // (PS2HOST_ENHANCE: a test's, on the virtual clock too)

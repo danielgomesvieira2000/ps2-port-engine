@@ -58,6 +58,18 @@ namespace ps2gpu {
 
 namespace {
 
+// The slow-moment log's: time spent waiting for a slot and a screen image, and in submit and present.
+std::atomic<std::uint64_t> g_acquire_ns{0}, g_present_ns{0};
+struct SpentIn {
+    std::atomic<std::uint64_t>& total;
+    std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+    ~SpentIn() {
+        total.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - began).count()),
+                        std::memory_order_relaxed);
+    }
+};
+
 class VulkanDisplay final : public SdlWindowDisplay {
 public:
     ~VulkanDisplay() override;
@@ -411,6 +423,23 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
         }
     }
     VkDebugExtensions(&instance_extensions);
+
+#ifdef __APPLE__
+    // MoltenVK is a portability driver: the loader lists it only for an
+    // instance that asks for portability enumeration.
+    {
+        std::uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> offered(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
+        for (const VkExtensionProperties& e : offered) {
+            if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) != 0) continue;
+            instance_extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            break;
+        }
+    }
+#endif
     ici.enabledExtensionCount = std::uint32_t(instance_extensions.size());
     ici.ppEnabledExtensionNames = instance_extensions.data();
     if (!Check(vkCreateInstance(&ici, nullptr, &instance_), "vkCreateInstance")) return false;
@@ -694,6 +723,13 @@ bool VulkanDisplay::CreateSwapchain() {
     sci.surface = surface_;
     sci.minImageCount = std::max(caps.minImageCount, 2u);
     if (caps.maxImageCount) sci.minImageCount = std::min(sci.minImageCount + 1, caps.maxImageCount);
+    // PS2HOST_SWAPCHAIN_IMAGES=n: the images the swapchain holds (each one a
+    // picture that can wait to be shown: fewer, less lag).
+    if (const char* images = std::getenv("PS2HOST_SWAPCHAIN_IMAGES")) {
+        const unsigned wanted = unsigned(std::atoi(images));
+        if (wanted >= 2) sci.minImageCount = std::max(caps.minImageCount, wanted);
+        if (caps.maxImageCount) sci.minImageCount = std::min(sci.minImageCount, caps.maxImageCount);
+    }
     sci.imageFormat = format_;
     sci.imageColorSpace = chosen.colorSpace;
     sci.imageExtent = extent_;
@@ -872,6 +908,7 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     const std::uint64_t limit = bounded_ ? 25'000'000ull : kGpuHangNanoseconds;
     const int next = (slot_ + 1) % kInFlight;
     over("swapchain made", t0);
+    const SpentIn waiting{g_acquire_ns};
     t0 = stamp();
     const VkResult slot_wait = bounded_ ? vkWaitForFences(device_, 1, &fences_[next], VK_TRUE, limit)
                                         : WaitForFence(device_, fences_[next], "a present's slot");
@@ -2469,6 +2506,7 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
     present.pImageIndices = &index;
     VkResult r;
     {
+        const SpentIn presenting_time{g_present_ns};
         std::lock_guard<std::mutex> hold(g_queue_lock);
         if (!Check(vkQueueSubmit(queue_, 1, &submit, fence_), "vkQueueSubmit")) return false;
         r = vkQueuePresentKHR(queue_, &present);
@@ -2828,5 +2866,8 @@ std::unique_ptr<Display> CreateVulkanDisplay(const char* title, int width, int h
     }
     return display;
 }
+
+std::uint64_t DisplayAcquireNanoseconds() { return g_acquire_ns.load(std::memory_order_relaxed); }
+std::uint64_t DisplayPresentNanoseconds() { return g_present_ns.load(std::memory_order_relaxed); }
 
 }  // namespace ps2gpu

@@ -53,6 +53,7 @@ inline void WaitIdle(VkDevice device) {
     if (!Lost()) NoteResult(vkDeviceWaitIdle(device));
 }
 inline double g_wait_seconds = 0;
+inline std::atomic<std::uint64_t> g_wait_ns_total{0};      // (the same, readable from any thread)
 inline GpuWaitObserver g_wait_observer = nullptr;      // SetGpuWaitObserver
 /* The GPU's time on the command buffers handed over, in all (timestamps at
    each one's start and end; GpuBusyNanoseconds). */
@@ -346,6 +347,7 @@ inline bool VulkanGpu::Retire(int slot, const char* why) {
     const auto end = std::chrono::steady_clock::now();
     const double waited = std::chrono::duration<double>(end - start).count();
     g_wait_seconds += waited;
+    g_wait_ns_total.fetch_add(std::uint64_t(waited * 1e9), std::memory_order_relaxed);
     if (g_wait_observer && waited > 0.0001)
         g_wait_observer(why, std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count()),
                         std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count()));

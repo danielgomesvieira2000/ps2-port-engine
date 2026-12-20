@@ -337,6 +337,33 @@ Feed& TheBack() {
 
 u64 Value(const u32* at) { return u64(at[0]) | u64(at[1]) << 32; }
 
+/* Frame ends in the feed (and, split, the second ring) that the GS thread has
+   not finished. VIF1's worker holds the EE to a couple of frames, but counts a
+   frame done once it has passed its end on: without a bound here a GS thread
+   slower than the worker (the display or the GPU holding it) let the 16 MB
+   feed fill with frames, each one more picture of lag (measured on a Mac:
+   14-16 MB, about five race frames). PS2HOST_GS_BEHIND=n: at most n (0: no
+   bound but the ring's size). The producer waits before the next frame's end
+   goes in, so the frame after the ones waiting is still made beside the GS
+   thread's work. */
+std::atomic<u32> g_gs_frames_out{0};
+std::atomic<u64> g_gs_behind_us{0};       // waited for it (GsBehindMicroseconds)
+std::mutex g_gs_frames_mutex;
+std::condition_variable g_gs_frames_done;
+
+u32 GsBehindLimit() {
+    static const u32 limit = [] {
+        const char* v = std::getenv("PS2HOST_GS_BEHIND");
+#ifdef __APPLE__
+        constexpr u32 unset = 1;
+#else
+        constexpr u32 unset = 0;        // (not measured elsewhere)
+#endif
+        return v ? u32(std::atoi(v)) : unset;
+    }();
+    return limit;
+}
+
 void FrameEnd(const u32* e) {
     gs::TheGs().RecordBlank();          // (a capture's replay.bin: the frames apart)
     if (!g_frame_handler) {
@@ -350,6 +377,13 @@ void FrameEnd(const u32* e) {
     g_gs_frames_completed.fetch_add(1, std::memory_order_release);
     WakeBlankTimer();
     if (g_hitch) HitchFrame(frame, took, ClockNs());
+    if (g_gs_frames_out.load() > 0) {
+        {
+            std::lock_guard<std::mutex> lock(g_gs_frames_mutex);
+            --g_gs_frames_out;
+        }
+        g_gs_frames_done.notify_all();
+    }
 }
 
 /* The GS thread's entries, unsplit: the calls the EE side made. */
@@ -713,6 +747,8 @@ u64 FrameDue(u64 frame) {
     return due;
 }
 
+u64 GsBehindMicroseconds() { return g_gs_behind_us.load(std::memory_order_relaxed); }
+
 u64 GsBusyMicroseconds() { return g_gs_busy_us.load(std::memory_order_relaxed); }
 
 u64 GsFramesInFlight() {
@@ -748,6 +784,23 @@ bool GsFrame(u64 frame) {
         g_gs_frames_completed.fetch_add(1, std::memory_order_release);
         WakeBlankTimer();
         return true;
+    }
+    if (const u32 limit = GsBehindLimit()) {
+        if (g_gs_frames_out.load() >= limit) {
+            g_feed->Flush(true);
+            Timed timed(Section::GsWait);
+            struct Waiting {
+                u64 began = ClockNs();
+                ~Waiting() { g_gs_behind_us.fetch_add((ClockNs() - began) / 1000, std::memory_order_relaxed); }
+            } waiting;
+            std::unique_lock<std::mutex> lock(g_gs_frames_mutex);
+            while (!g_gs_frames_done.wait_for(lock, std::chrono::milliseconds(1),
+                                              [&] { return g_gs_frames_out.load() < limit; })) {
+                // (A failure on the GS's side skips frames' ends: the EE takes it.)
+                if (g_feed->has_failed.load() || (g_back && g_back->has_failed.load())) break;
+            }
+        }
+        ++g_gs_frames_out;
     }
     u32* e = g_feed->Reserve(3);
     e[0] = Header(kFrame, 0, 0);

@@ -206,10 +206,15 @@ void RunFmac(Context& c, const FmacOp& f) {
    (eefpu.cpp: what verification compares against). */
 extern const bool kMacroNearest = std::getenv("PS2RT_EE_ROUND_NEAREST") != nullptr;
 
+/* The control word is written only where it is not the VU's already - inside
+   a microprogram run (the interpreter's lower operations and non-FMAC uppers
+   come here) or a MacroRun: a write of FPCR costs even of the value it holds
+   (about 1% of the interpreter's time on an M1 Max). */
 struct MacroRounding {
     unsigned saved = FpuControl();
-    MacroRounding() { if (!kMacroNearest) SetFpuControl(VuFpuControl(saved)); }
-    ~MacroRounding() { if (!kMacroNearest) SetFpuControl(saved); }
+    bool changed = !kMacroNearest && VuFpuControl(saved) != saved;
+    MacroRounding() { if (changed) SetFpuControl(VuFpuControl(saved)); }
+    ~MacroRounding() { if (changed) SetFpuControl(saved); }
 };
 
 void Cop2Slow(Context& c, u32 word) {
