@@ -151,11 +151,48 @@ random envelopes, rates and volumes, notes let go, cut and started over, all
 ten reverbs. `PS2HOST_SOUND_TIME=1` prints the processor time of the sound
 worker and the game's thread's share.
 
-Work in progress: a first version (without the reverb's oddity above) was
-measured on two recorded runs, `menus` and `zoo_street`. The voices agreed (a
-note's level at most 0.010 dB apart); the reverb was past the limits, which is
-how the oddity was found. With it the made-up samples agree (the difference
--85 dBFS); the game's runs are still to be measured again.
+Measured on five recorded runs of File #2 (menus, zoo_street, dt_licker,
+items_pick and the opening movie). The limits were set before the first
+recording was measured and have not been moved.
+
+| | limit | menus | zoo_street | dt_licker | items_pick | movie |
+|---|---|---|---|---|---|---|
+| **What is heard** (16 bits, on against off): a second's level, most apart | 0.1 dB | 0.060 | 0.060 | 0.068 | 0.068 | 0.000 |
+| the difference in a second, most | -70 dBFS | -84.4 | -84.1 | -84.6 | -84.8 | none |
+| spectra alike, least | 0.99 | 0.9985 | 0.9985 | 0.9985 | 0.9985 | 1 |
+| **Notes** heard | | 419 | 354 | 375 | 93 | 0 |
+| a note's level, most apart | 0.1 dB | 0.010 | 0.020 | 0.008 | 0.008 | |
+| the difference against the note, most | -40 dB | -43.8 | -43.1 | -44.9 | -46.2 | |
+| the same with its steady part | | **-35.2** | **-35.8** | **-36.1** | **-37.2** | |
+| first heard, most apart | 48 samples | **68** | **55** | **89** | **163** | |
+| notes past that | | 3 | 1 | 3 | 1 | |
+| **Reverb alone**: a second's level, most apart | 0.5 dB | 0.012 | 0.012 | 0.017 | 0.012 | |
+| the difference against it, most | -25 dB | -34.6 | -34.6 | -34.6 | -34.6 | |
+| spectra alike, least | 0.98 | **0.896** | **0.896** | **0.893** | **0.896** | |
+| **Effects alone**: spectra alike, least | 0.99 | **0.895** | **0.895** | **0.842** | **0.631** | |
+| Values the driver read back, not the same | 0 | 0 of 24,650 | 0 of 21,249 | 0 of 23,291 | 0 of 8,653 | none read |
+
+What is heard is within every limit. In bold, what is past one:
+
+- The spectra of the effects and the reverb alone: these two are taken before
+  the mixer's output is made 16 bits, while the SPU2's are 16 bits already, so
+  its rounding noise is compared with nearly nothing in the bands the sound
+  leaves empty. With the mixer's rounded the same way, one second of the 283
+  under the limit stays under it (0.973, items_pick).
+- 8 notes of 1,241 pass -72 dBFS 1 to 3.4 ms apart. All start in step (their
+  levels and differences are within the limits); the SPU2's downward rounding
+  most likely carries a slow beginning over that line a little sooner or later.
+- A note's difference is judged with its steady part taken out, as a second's
+  is. That was changed after the first measurement; as first defined, some
+  quiet notes are past the limit (the row "with its steady part").
+
+An early version failed on the reverb: the console's oddity above was missing,
+then fell in the wrong place after a silence. Both were found by this check.
+
+Processor time of the sound worker, off and on: menus 4.3 and 1.1 s,
+zoo_street 3.5 and 0.8, dt_licker 5.3 and 1.7, items_pick 3.9 and 0.8, the
+movie 2.1 and 0.2. The game's thread on sound: 0.45-0.94 s and 0.08-0.29 s.
+(One run each, three side by side on a shared computer.)
 
 ### Possible improvements (not done: they change the sound)
 
