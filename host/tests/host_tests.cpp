@@ -2415,6 +2415,62 @@ void NumberedPacketsDrawNatively() {
     gs.rasterize = rasterize_before;
 }
 
+// A packet of register writes marked as a pass: its draws handed over whole,
+// each with the state written before it, the registers left as the packet
+// leaves them; one with a write no pass has, the GS's (scene_2d.h).
+void PassesDrawNatively() {
+    using namespace ps2host;
+    auto packet = [](std::vector<std::pair<u32, u64>> writes) {
+        const u64 low = scene::TagAsPass(0x8000ull | writes.size() | 1ull << 60);
+        std::vector<u32> w = {u32(low), u32(low >> 32), 0xE, 0};
+        for (const auto& [to, value] : writes) w.insert(w.end(), {u32(value), u32(value >> 32), to, 0});
+        return w;
+    };
+    const std::vector<std::pair<u32, u64>> writes = {
+        {0x47, 0x30000}, {0x4C, 0xA080151}, {0x00, 6}, {0x01, 0x80808080}, {0x05, 0x00010001}, {0x05, 0x00200020},
+        {0x42, 0x68}, {0x00, 0x44}, {0x05, 1}, {0x05, 2}, {0x05, 3}, {0x05, 4}, {0x47, 0x7000F}};
+    gs::Gs& gs = gs::TheGs();
+    const auto draw_before = gs.on_draw;
+    const auto native_before = gs.on_native;
+    const bool rasterize_before = gs.rasterize, on_before = GsNativeDraws();
+    gs.rasterize = false;
+    int drawn = 0, passes = 0;
+    bool right = true;
+    u64 test = 0;
+    gs.on_draw = [&](const gs::Gs::DrawCall& d) { ++drawn, test = d.context->test; };
+    gs.on_native = [&](const gs::Gs::NativeCall& d) {
+        ++passes;
+        scene::PassDraw a, b;
+        const u32 second = scene::kPassHead + scene::kPassDrawWords + 2 * scene::kVertexWords;
+        right = d.words[5] == 2 && d.count == second + scene::kPassDrawWords + 6 * scene::kVertexWords;
+        if (!right) return true;
+        std::memcpy(&a, d.words + scene::kPassHead, sizeof a);
+        std::memcpy(&b, d.words + second, sizeof b);
+        const u32* v = d.words + second + scene::kPassDrawWords;
+        right = a.prim == 6 && a.vertices == 2 && a.set == (1u << scene::kPassTest | 1u << scene::kPassFrame) &&
+                a.value[scene::kPassTest] == 0x30000 && a.value[scene::kPassFrame] == 0xA080151 && b.prim == 0x43 &&
+                b.vertices == 6 && b.set == (a.set | 1u << scene::kPassAlpha) && b.value[scene::kPassAlpha] == 0x68;
+        for (int k = 0; k < 6; ++k) right = right && v[k * scene::kVertexWords] == u32(k < 3 ? k + 1 : k - 1);
+        return true;
+    };
+    SetGsNativeDraws(true);
+    std::vector<u32> words = packet(writes);
+    scene::DirectWords(words.data(), u32(words.size()), ~0u);
+    Check(passes == 1 && drawn == 0 && right, "a pass: its draws, each in its state");
+    words = packet({{0x00, 6}, {0x01, 0}, {0x05, 0}, {0x05, 0x00200020}});
+    words[1] &= ~0x3FFFu;                                           // (not marked: the GS's)
+    scene::DirectWords(words.data(), u32(words.size()), ~0u);
+    Check(passes == 1 && drawn == 1 && test == 0x7000F, "a pass: the registers left as its packet leaves them");
+    drawn = 0;
+    words = packet({{0x00, 6}, {0x01, 0}, {0x18, 0}, {0x05, 0}, {0x05, 0x00200020}});
+    scene::DirectWords(words.data(), u32(words.size()), ~0u);
+    Check(passes == 1 && drawn == 1, "a pass: another kind of packet the GS's");
+    SetGsNativeDraws(on_before);
+    gs.on_draw = draw_before;
+    gs.on_native = native_before;
+    gs.rasterize = rasterize_before;
+}
+
 // The port's own mixer against the SPU2's model: notes of made-up samples (one
 // shots and loops, every filter), envelopes, rates, volumes, let go, cut and
 // started again at random on both - what a driver reads back the same at every
@@ -2656,6 +2712,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--save-worker") == 0) return SaveWorker(argv[2]);
     const std::string program = argc > 0 ? std::filesystem::absolute(argv[0]).string() : std::string();
     NumberedPacketsDrawNatively();
+    PassesDrawNatively();
     SettingsReadPastAByteOrderMark();
     BlanksLockToTheScreen();
     BindingsKeepAndSwap();
