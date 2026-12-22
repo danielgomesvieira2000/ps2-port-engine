@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "ps2host/run.h"
 
@@ -95,6 +96,97 @@ bool Vertices(const u32* packet, u64 low, u64 regs, u32 nloop, u32 nreg, u32 flg
     return true;
 }
 
+/* A pass's packet (PACKED A+D, `count` writes at `at`) as draws, into `out`
+   after its head; false: something in it this does not draw. `last`: every
+   register it writes and the value it leaves there, as A+D quadwords. */
+bool Pass(const u32* at, u32 count, std::vector<u32>* out, std::vector<u32>* last) {
+    PassDraw state;
+    std::array<int, 128> place;                             // where in `last` a register's write is
+    place.fill(-1);
+    std::vector<u32>& o = *out;
+    o.assign(kPassHead, 0);
+    last->assign(4, 0);
+    std::size_t draw = 0;                                   // the draw being added to, in `o`; 0: none
+    u32 strip[2][kVertexWords];
+    u32 prim = 0, rgba = 0, q = 0, s = 0, t = 0, uv = 0, queued = 0, draws = 0;
+    bool has_prim = false, has_colour = false, other = false;
+    for (u32 i = 0; i < count; ++i) {
+        const u32* p = at + 4 * i;
+        const u32 to = p[2] & 0xFF;
+        const u64 value = Low(p);
+        if (to >= 0x50) return false;                       // (a transfer, or no register of a pass's)
+        int is = -1;
+        switch (to) {
+            case 0x00:
+                prim = p[0] & 0x7FF;
+                // (sprites, lines, triangles and strips; no fog, no antialiasing, the first context)
+                if (((prim & 7) != 6 && (prim & 7) != 1 && (prim & 7) != 3 && (prim & 7) != 4) || (prim & 0x2A0)) return false;
+                has_prim = true, queued = 0;
+                break;
+            case 0x01: rgba = p[0], q = p[1], has_colour = true; break;
+            case 0x02: s = p[0], t = p[1]; break;
+            case 0x03: uv = p[0]; break;
+            case 0x05: {
+                if (!has_prim || !has_colour || other) return false;
+                const u32 type = prim & 7, each = type == 6 || type == 1 ? 2 : 3;
+                const u32 v[kVertexWords] = {p[0], p[1], rgba, s, t, q, uv};
+                if (queued + 1 < each) {
+                    std::memcpy(strip[queued++], v, sizeof v);
+                    break;
+                }
+                state.prim = type == 4 ? (prim & ~7u) | 3 : prim;
+                PassDraw* d = draw ? reinterpret_cast<PassDraw*>(&o[draw]) : nullptr;
+                if (!d || d->prim != state.prim || d->set != state.set || std::memcmp(d->value, state.value, sizeof state.value)) {
+                    draw = o.size();
+                    o.resize(draw + kPassDrawWords);
+                    std::memcpy(&o[draw], &state, sizeof state);
+                    ++draws;
+                    d = reinterpret_cast<PassDraw*>(&o[draw]);
+                }
+                d->vertices += each;
+                for (u32 k = 0; k + 1 < each; ++k) o.insert(o.end(), strip[k], strip[k] + kVertexWords);
+                o.insert(o.end(), v, v + kVertexWords);
+                if (type == 4) {
+                    std::memcpy(strip[0], strip[1], sizeof strip[0]);
+                    std::memcpy(strip[1], v, sizeof v);
+                } else {
+                    queued = 0;
+                }
+                continue;                                   // (not a register left)
+            }
+            case 0x04: case 0x0C: case 0x0D: case 0x16: return false;
+            case 0x06: is = kPassTex0; break;
+            case 0x08: is = kPassClamp; break;
+            case 0x14: is = kPassTex1; break;
+            case 0x34: is = kPassMip1; break;
+            case 0x36: is = kPassMip2; break;
+            case 0x40: is = kPassScissor; break;
+            case 0x42: is = kPassAlpha; break;
+            case 0x47: is = kPassTest; break;
+            case 0x4A: is = kPassFba; break;
+            case 0x4C: is = kPassFrame; break;
+            case 0x4E: is = kPassZbuf; break;
+            case 0x18: case 0x1A: case 0x1B: case 0x3B: case 0x3D: case 0x49:
+                other = true;                               // (the picture's of a vertex after it: none such known)
+                break;
+            default: break;
+        }
+        if (is >= 0) state.value[is] = value, state.set |= 1u << is;
+        if (place[to] < 0) {
+            place[to] = int(last->size());
+            last->resize(last->size() + 4, 0);
+            (*last)[place[to] + 2] = to;
+        }
+        (*last)[place[to]] = p[0], (*last)[place[to] + 1] = p[1];
+    }
+    if (!draws || queued == 1 || (queued == 2 && (prim & 7) == 3)) return false;
+    // (a tag: PACKED, one register, A+D)
+    (*last)[0] = 0x8000 | u32(last->size() / 4 - 1), (*last)[1] = 0x10000000, (*last)[2] = 0xE, (*last)[3] = 0;
+    o[0] = kPayloadPass | kPayloadMaterial | 4;
+    o[3] = 6, o[5] = draws;
+    return true;
+}
+
 enum Kind { kNative, kLate, kLeft, kPlain };
 
 /* PS2HOST_2D_LOG=1: the packets of path 2 that draw, every 20,000 - native
@@ -158,7 +250,8 @@ u32 MaterialNumber(const Material& material, bool late) {
 }
 
 void DirectWords(const u32* words, u32 count, u32 from) {
-    const bool on = g_count.load(std::memory_order_acquire) != 0 && GsNativeDraws();
+    static const bool native = std::getenv("PS2HOST_EFFECTS_NATIVE") != nullptr;
+    const bool on = (g_count.load(std::memory_order_acquire) != 0 || native) && GsNativeDraws();
     // (a packet going on from the DIRECT before - an upload's pixels: words, not tags)
     static thread_local u32 open = 0;
     if (!on && !Logged()) {
@@ -200,6 +293,14 @@ void DirectWords(const u32* words, u32 count, u32 from) {
             } else if (Logged()) {
                 Count(kLeft);
             }
+        } else if (static thread_local std::vector<u32> pass, last;
+                   on && ((low >> 32) & 0x3FFF) == kPassMagic && flg == 0 && !((low >> 46) & 1) && nreg == 1 && (regs & 15) == 0xE &&
+                   Pass(packet + 4, nloop, &pass, &last)) {
+            if (at > sent) GsWords(2, words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
+            GsNative(pass.data(), u32(pass.size()));
+            GsWords(2, last.data(), u32(last.size()));
+            sent = at + size;
+            if (Logged()) Count(kNative);
         } else if (Logged() && Draws(packet, regs, nloop, nreg, flg)) {
             Count(kPlain, packet, size);
         }

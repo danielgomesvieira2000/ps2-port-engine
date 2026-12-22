@@ -2830,6 +2830,18 @@ void OwnContext(const gs::Context& registers, const scene::Material& material, b
     own->miptbp2 = 0;
 }
 
+/* A 2D packet's vertex, as GifDecode's Register makes one (gs_decode.h). */
+gs::Vertex VertexOf(const gs::Gs::NativeCall& call, const u32* w) {
+    gs::Vertex v;
+    v.x = (float(w[0] & 0xFFFF) - float(call.ofx)) / 16.0f;
+    v.y = (float(w[0] >> 16) - float(call.ofy)) / 16.0f;
+    v.z = w[1];
+    v.r = u8(w[2]), v.g = u8(w[2] >> 8), v.b = u8(w[2] >> 16), v.a = u8(w[2] >> 24);
+    std::memcpy(&v.s, w + 3, 4), std::memcpy(&v.t, w + 4, 4), std::memcpy(&v.q, w + 5, 4);
+    v.u = w[6] & 0x3FFF, v.v = (w[6] >> 16) & 0x3FFF;
+    return v;
+}
+
 /* A 2D packet's native draw (scene_2d.h): its primitives through OnDraw as the
    GS's would be, in the context the material makes. Its image not known: in the
    registers' own, which the game still writes. */
@@ -2862,20 +2874,43 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
     g_2d_material = own && textured ? &material : nullptr;
     for (u32 i = 0; i + each <= n; i += step) {
         gs::Vertex v[3];
-        for (u32 k = 0; k < each; ++k) {
-            // (as GifDecode's Register makes a vertex: gs_decode.h)
-            const u32* w = call.words + scene::k2DHead + (type == 5 && k == 0 ? 0 : i + k) * scene::kVertexWords;
-            v[k].x = (float(w[0] & 0xFFFF) - float(call.ofx)) / 16.0f;
-            v[k].y = (float(w[0] >> 16) - float(call.ofy)) / 16.0f;
-            v[k].z = w[1];
-            v[k].r = u8(w[2]), v[k].g = u8(w[2] >> 8), v[k].b = u8(w[2] >> 16), v[k].a = u8(w[2] >> 24);
-            std::memcpy(&v[k].s, w + 3, 4), std::memcpy(&v[k].t, w + 4, 4), std::memcpy(&v[k].q, w + 5, 4);
-            v[k].u = w[6] & 0x3FFF, v[k].v = (w[6] >> 16) & 0x3FFF;
-        }
+        for (u32 k = 0; k < each; ++k)
+            v[k] = VertexOf(call, call.words + scene::k2DHead + (type == 5 && k == 0 ? 0 : i + k) * scene::kVertexWords);
         OnDraw(gs::Gs::DrawCall{call.prim, own ? &context : call.context, call.texa, v, each, call.fogcol, call.pabe,
                                 ~0ull - (u64(1) << 62) - generation});
     }
     g_2d_material = nullptr;
+    return true;
+}
+
+/* A pass (scene_2d.h): its draws in turn, each in the registers' context with
+   what the packet says in place. */
+bool DrawPass(const gs::Gs::NativeCall& call) {
+    u32 at = scene::kPassHead;
+    static u64 generation = 0;
+    static gs::Context context;
+    for (u32 d = 0; d < call.words[5]; ++d) {
+        scene::PassDraw draw;
+        if (at + scene::kPassDrawWords > call.count) return false;
+        std::memcpy(&draw, call.words + at, sizeof draw);
+        at += scene::kPassDrawWords;
+        if (at + draw.vertices * scene::kVertexWords > call.count) return false;
+        context = *call.context;
+        u64* const fields[scene::kPassRegisters] = {&context.tex0, &context.clamp, &context.tex1, &context.miptbp1,
+                                                    &context.miptbp2, &context.scissor, &context.alpha, &context.test,
+                                                    &context.fba, &context.frame, &context.zbuf};
+        for (u32 i = 0; i < scene::kPassRegisters; ++i)
+            if (draw.set >> i & 1) *fields[i] = draw.value[i];
+        ++generation;
+        const u32 type = draw.prim & 7, each = type == 6 || type == 1 ? 2 : 3;
+        for (u32 i = 0; i + each <= draw.vertices; i += each) {
+            gs::Vertex v[3];
+            for (u32 k = 0; k < each; ++k) v[k] = VertexOf(call, call.words + at + (i + k) * scene::kVertexWords);
+            OnDraw(gs::Gs::DrawCall{draw.prim, &context, call.texa, v, each, call.fogcol, call.pabe,
+                                    ~0ull - (u64(1) << 61) - generation});
+        }
+        at += draw.vertices * scene::kVertexWords;
+    }
     return true;
 }
 
@@ -2887,6 +2922,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     Bridge& s = *g_bridge;
     if (!s.primary || given.count < 7) return false;
     if (given.words[0] & scene::kPayload2D) return Draw2D(s, given);
+    if (given.words[0] & scene::kPayloadPass) return DrawPass(given);
     // The game's own material (scene_draw.h), its words the payload's last.
     gs::Gs::NativeCall call = given;
     scene::Material material;

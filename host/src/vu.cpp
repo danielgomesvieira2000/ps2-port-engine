@@ -2012,6 +2012,7 @@ int Vu::Speculate(const std::string& path, const std::string& spec) {
 }
 
 Vu::u64 Vu::Run(u32 pc, u64 limit) {
+    run_pc = pc;
     ProgramTimes* profile = data_mask_ == 0x3FF ? VuProfile() : nullptr;
     if (profile && FrameNumber() < VuProfileFrom()) profile = nullptr;
     if (!profile) return RunTimed(pc, limit);

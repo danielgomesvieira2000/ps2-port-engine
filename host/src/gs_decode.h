@@ -44,6 +44,7 @@ struct GifDecode {
     static void Words(GifState& s, Sink& k, int path, const u32* words, u32 count, u32 from) {
         if (count) k.Record(path, words, count);
         GifState::Path& p = s.paths[path];
+        s.tag_source = from;
         for (u32 i = 0; i < count;) {
             if (p.pending_count == 0 && p.loops && p.format >= 2 && count - i >= 4) {     // IMAGE
                 const u32 qwords = p.loops < (count - i) / 4 ? p.loops : (count - i) / 4;
@@ -112,6 +113,7 @@ struct GifDecode {
         if (!p.loops) {
             // A tag.
             p.tag_low = low;
+            s.tag = low, s.tag_path = u32(path);
             p.tag_high = high;
             p.loops = Bits(low, 0, 15);
             p.format = Bits(low, 58, 2);

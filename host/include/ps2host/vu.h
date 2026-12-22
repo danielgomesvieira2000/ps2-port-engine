@@ -82,6 +82,7 @@ public:
     /* Runs from instruction address `pc` (bytes) to the end of the program;
        returns the instruction pairs executed. Stops after `limit` regardless. */
     u64 Run(u32 pc, u64 limit = u64(1) << 24);
+    u32 run_pc = 0;                 // where the last Run began
     u64 RunTimed(u32 pc, u64 limit);   // (Run's work; Run adds PS2HOST_VU_PROFILE's timing)
     /* The microcode's run alone (RunTimed takes a native program first: vu_native.h). */
     u64 RunEmulated(u32 pc, u64 limit);

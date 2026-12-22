@@ -25,12 +25,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
+#include <tuple>
 
 #include "ps2host/gs.h"
 #include "ps2host/profile.h"
+#include "ps2host/run.h"
 
 namespace ps2host {
 namespace gs {
@@ -293,6 +297,62 @@ u32 Gs::FramePixel(u32 fbp, u32 fbw, u32 psm, u32 x, u32 y) const {
 
 void Gs::Finish() const { const_cast<Gs*>(this)->FinishJobs(); }
 
+/* PS2HOST_GS_CENSUS=1: what the GS still draws from packets, by path, by the
+   thing that sent it (path 1: the microprogram's address and its header's
+   size; path 2: the number a port put into the tag's unread bits, or the page
+   the packet came from), by its primitive and its state - primitives, packets
+   and pixels (the box, within the scissor). Said every 600 pictures from
+   PS2HOST_GS_CENSUS_FROM on. */
+static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex* v, u32 n) {
+    struct Row {
+        u64 prims = 0, packets = 0, last = ~0ull, first_frame = 0, last_frame = 0;
+        double pixels = 0;
+        std::set<u32> textures;
+    };
+    using Key = std::tuple<u32, u32, u32, u64, u64, u64, u64, u32>;
+    static std::map<Key, Row> rows;
+    static u64 from = [] { const char* e = std::getenv("PS2HOST_GS_CENSUS_FROM"); return e ? u64(std::atoll(e)) : 0ull; }();
+    static u64 said = 0;
+    const u64 now = FrameNumber();
+    if (now < from) return;
+    const u32 magic = u32(gif.tag >> 32) & 0x3FFF;
+    const u32 who = gif.tag_path == 1 ? gif.tag_source
+                    : magic == 0x1555 ? 0xF0000000u | (u32(gif.tag >> 16) & 0xFFFF) : gif.tag_source & ~0xFFFFu;
+    const u32 tex = (prim >> 4) & 1 ? Bits(c.tex0, 0, 14) : 0;
+    Row& r = rows[Key{gif.tag_path, who, u32(prim & 0x7FF), c.frame, (prim >> 6) & 1 ? c.alpha : 0, c.test,
+                      Bits(c.zbuf, 32, 1), (prim >> 4) & 1 ? Bits(c.tex0, 20, 6) : 99u}];
+    if (!r.prims) r.first_frame = now;
+    r.last_frame = now;
+    ++r.prims;
+    static u64 tags = 0, tag = 0;
+    if (gif.tags[1] + gif.tags[2] + gif.tags[3] != tag) tag = gif.tags[1] + gif.tags[2] + gif.tags[3], ++tags;
+    if (r.last != tags) r.last = tags, ++r.packets;
+    if (r.textures.size() < 64) r.textures.insert(tex);
+    float x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+    for (u32 i = 1; i < n; ++i) {
+        x0 = std::min(x0, v[i].x), x1 = std::max(x1, v[i].x);
+        y0 = std::min(y0, v[i].y), y1 = std::max(y1, v[i].y);
+    }
+    x0 = std::max(x0, float(Bits(c.scissor, 0, 11))), x1 = std::min(x1, float(Bits(c.scissor, 16, 11)) + 1);
+    y0 = std::max(y0, float(Bits(c.scissor, 32, 11))), y1 = std::min(y1, float(Bits(c.scissor, 48, 11)) + 1);
+    const u32 type = u32(prim & 7);
+    if (x1 > x0 && y1 > y0) r.pixels += double(x1 - x0) * (y1 - y0) * (type >= 3 && type <= 5 ? 0.5 : 1.0);
+    if (!said) said = now;
+    if (now < said + 600) return;
+    said = now;
+    std::fprintf(stderr, "[census] === picture %llu\n", (unsigned long long)now);
+    for (const auto& [k, row] : rows) {
+        const auto& [path, by, p, frame, alpha, test, zmsk, psm] = k;
+        std::fprintf(stderr, "[census] path %u who %08X prim %03X frame %llX alpha %llX test %llX zmsk %u psm %u: %llu packets, %llu "
+                     "prims, %.0f px, pictures %llu-%llu, textures", unsigned(path), unsigned(by), unsigned(p), (unsigned long long)frame,
+                     (unsigned long long)alpha, (unsigned long long)test, unsigned(zmsk), unsigned(psm), (unsigned long long)row.packets,
+                     (unsigned long long)row.prims, row.pixels, (unsigned long long)row.first_frame, (unsigned long long)row.last_frame);
+        int shown = 0;
+        for (u32 t : row.textures) if (++shown <= 6) std::fprintf(stderr, " %X", unsigned(t));
+        std::fprintf(stderr, " (%zu)\n", row.textures.size());
+    }
+}
+
 void Gs::Draw() {
     // Timed only when it rasterises: under --gpu the bridge times itself, and
     // a timer per primitive is a measurable share of a race.
@@ -302,6 +362,8 @@ void Gs::Draw() {
         if (on_held) on_held(DrawCall{Prim(), &Ctx(), texa_, queue_, queued_, fogcol_, (pabe_ & 1) != 0, register_writes_});
         return;
     }
+    static const bool census = std::getenv("PS2HOST_GS_CENSUS") != nullptr;
+    if (census) Census(Prim(), Ctx(), gif, queue_, queued_);
     if (rasterize) timed.emplace(Section::GsDraw);
     // The software rasteriser's state; without it (--gpu), made only if the
     // texture is decoded from it - a few thousand of 73 million primitives.

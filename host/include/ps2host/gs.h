@@ -128,6 +128,8 @@ struct GifState {
     u32 dma_source = 0;                         // where the word being taken came from (--gs-trace)
     u32 rgba_source = 0;                        // where the last RGBAQ came from (trace)
     u32 xyz_source = 0;                         // ...and the last vertex (trace)
+    u64 tag = 0;                                // the last GIF tag's low half, its path and its words' address
+    u32 tag_path = 0, tag_source = 0;           //   (PS2HOST_GS_CENSUS: GsCensus)
     u64 tags[4] = {}, image_qwords = 0;
     std::array<u64, 256> register_writes{};
 };

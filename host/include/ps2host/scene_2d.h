@@ -42,6 +42,28 @@ constexpr std::uint64_t TagWith(std::uint64_t low, std::uint32_t number) {
     return (low & ~kTagBits) | (number ? kTagMagic << 32 | std::uint64_t(number & 0xFFFF) << 16 : 0);
 }
 
+/* A pass of the game's own (its shadows' buffer, a clear): a packet of register
+   writes alone (A+D) that says all its draws need - the target, the tests, the
+   blend, a target read as a texture. Marked in the tag's bits as a number is,
+   with this in kTagMagic's place; its draws handed to the renderer as one list,
+   each with the state the packet gives it, and the registers the packet writes
+   left as it would leave them. What it does not say before a draw - the wrap,
+   the scissor - is the registers'.
+   The payload: [0] the flags, [5] the draws' count, then each draw: a
+   PassDraw and its vertices (kVertexWords each). */
+constexpr std::uint64_t kPassMagic = 0x2A9E;
+constexpr std::uint32_t kPayloadPass = 0x8000, kPassHead = 6;
+enum PassRegister { kPassTex0, kPassClamp, kPassTex1, kPassMip1, kPassMip2, kPassScissor, kPassAlpha, kPassTest, kPassFba,
+                    kPassFrame, kPassZbuf, kPassRegisters };
+struct PassDraw {
+    std::uint64_t value[kPassRegisters] = {};
+    std::uint32_t set = 0;          // bit n: value[n] is the packet's
+    std::uint32_t prim = 0;         // a sprite's, a line's or a triangle's (a strip: its triangles)
+    std::uint32_t vertices = 0, unused = 0;
+};
+constexpr std::uint32_t kPassDrawWords = sizeof(PassDraw) / 4;
+constexpr std::uint64_t TagAsPass(std::uint64_t low) { return (low & ~kTagBits) | kPassMagic << 32; }
+
 /* A DIRECT's words on their way to the GS's path 2: the packets with a
    material sent as native draws in their places, the rest as they are. */
 void DirectWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from);
