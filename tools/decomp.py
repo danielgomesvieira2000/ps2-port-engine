@@ -862,6 +862,10 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
             start.r[28] = 0x00480000u + (u32(seed >> 16) & 0xFFF0u);
             for (int f = 0; f < 32; ++f) start.f[f] = generated::FloatMove(u32(Mix(seed + 100 + f)));
             start.hi = Mix(seed + 200); start.lo = Mix(seed + 201);
+            // VU0: VF0 is 0, 0, 0, 1; the others hold what earlier code left.
+            for (int r = 1; r < 32; ++r)
+                for (int lane = 0; lane < 4; ++lane) start.vf[r][lane] = u32(Mix(seed + 300 + 4 * r + lane));
+            start.vf[0][3] = 0x3F800000u;
             // Arguments as a caller passes them: an int, a pointer, a word -
             // sign-extended into its register, as every word operation leaves
             // one. Wider garbage there is nothing a caller of the game makes,

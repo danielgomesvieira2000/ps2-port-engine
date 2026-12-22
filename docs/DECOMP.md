@@ -188,6 +188,33 @@ not each time its file is checked again. Long emits are best run as processes
 of their own with their output in a file (two runs from a session's background
 shell ended without a word).
 
+## Code that ran on VU0
+
+A game's matrix library is often VU0 macro code (COP2). As source it is
+written with `ps2rt/vu_vec.h`: vectors with `+ - *`, `Dot`, `Cross`,
+`ReciprocalSqrt`, matrices of four rows, compiled to SSE or NEON, with VU0's
+results bit for bit. A function's arithmetic goes in a block with a `vu::Mode`
+in it, and what it computes is stored (or read with `number()`, `bits()`)
+before the block ends. Things that went wrong while it was written:
+
+* A sum's order is the original's: `m0 * x + m1 * y + m2 * z` is
+  MULA, MADDA, MADD; three colours added in another order differ.
+* `0 + v` is `Copied(v)` (-0 becomes 0) and `0 - v` is `Negated(v)`: MSVC
+  folds `_mm_add_ps` with a zero away.
+* clang may compute before the rounding mode is set when an operand is already
+  in a register; making a `Vec` from `Bits` holds it back (`Ordered`).
+* An angle that the original passes on with `mov.s` goes through
+  `generated::FloatMove`.
+* A register one function leaves and another stores (`LeaveW`) is not
+  something the check compares. Look for a lane read before it is written.
+
+The native check starts with VF0 as the hardware has it (0, 0, 0, 1) and the
+other VF registers random. It runs with the host's rounding, as the
+interpreter does; the port runs with VU0's. So such a library also wants a
+check compiled as the port is: File #2's is
+`games/re_outbreak2/tests/vu0_native/check.py` (real memory, real callees,
+VU0's special patterns, and calls captured in play).
+
 ## Its limits, said plainly
 
 * It is behavioural evidence on the inputs tried, as every check here is
