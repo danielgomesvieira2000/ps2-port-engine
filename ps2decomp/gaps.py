@@ -152,6 +152,18 @@ def recover(image: bytes, base: int, functions, xref_targets=(), accept=None) ->
     return sorted(recovered)
 
 
+def ended_before(words, base: int, address: int) -> bool:
+    """True when the code before `address` ends there: an unconditional jump, its
+    delay slot and any padding are all that stands before it (or nothing does)."""
+    at = address - 4
+    while at > base and words[(at - base) // 4] == 0:
+        at -= 4                                     # back over padding (and a nop delay slot)
+    if at <= base:
+        return True
+    return any(DISASM.decode(words[(a - base) // 4], a).mnemonic in ("j", "jr", "b")
+               for a in (at - 4, at) if a >= base)
+
+
 def entries_inside(image: bytes, base: int, functions, named, is_prologue) -> list:
     """[(outer start, entry)] for each address in `named` (pointed to, built in
     code, jumped to) that lies inside a known function ((start, end) pairs) and
