@@ -549,6 +549,12 @@ void Mixer::Mix(u64 first, std::size_t count, const MixTaken* inputs, float* out
 
 namespace {
 Path g_path = Path::Spu2;
+std::function<Path()> g_choose;
+}
+
+void ChooseWith(std::function<Path()> choose) { g_choose = std::move(choose); }
+void SettingsLoaded() {
+    if (g_choose) UsePath(g_choose());
 }
 
 Path AskedPath() {

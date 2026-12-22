@@ -33,6 +33,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2host/mixer.h"
 #include "ps2host/settings.h"
 #include "ps2host/timeline.h"
 
@@ -886,6 +887,7 @@ int Run(const Options& options) {
         const auto equals = setting.find('=');
         if (equals != std::string::npos) RunSetting(setting.substr(0, equals), setting.substr(equals + 1));
     }
+    mixer::SettingsLoaded();                                    // (which mixer plays is one of them)
     if (options.window) OpenWindow(L"PS2 port", 1280, 896);      // or the game's title (SetGameTitle)
     iop::SetTrace(options.iop_trace);
     gs::TheGs().trace = options.gs_trace;

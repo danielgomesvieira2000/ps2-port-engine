@@ -194,6 +194,12 @@ zoo_street 3.5 and 0.8, dt_licker 5.3 and 1.7, items_pick 3.9 and 0.8, the
 movie 2.1 and 0.2. The game's thread on sound: 0.45-0.94 s and 0.08-0.29 s.
 (One run each, three side by side on a shared computer.)
 
+The recorded runs' pictures (47 checks, both renderers) are as recorded with
+the mixer off and on. The recorded sound with it off is the same bytes as
+before the mixer was made (zoo_street, dt_licker, items_pick). A player's movie
+with its own sound track: the same with both. Not tried: a sound device, File
+#1, Linux and Android builds, play over the network.
+
 ### Possible improvements (not done: they change the sound)
 
 - A better interpolation (6-point or windowed sinc): brighter, less aliasing.

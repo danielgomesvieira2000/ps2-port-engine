@@ -22,6 +22,7 @@
  */
 #pragma once
 
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -206,6 +207,10 @@ private:
 enum class Path { Spu2, Native, Check };
 Path AskedPath();
 void UsePath(Path path);
+/* A sound driver's own choice, made once the settings are loaded: it is
+   registered before they are (the host calls SettingsLoaded). */
+void ChooseWith(std::function<Path()> choose);
+void SettingsLoaded();
 bool Native();                  // the mixer plays (Native, Check)
 bool Spu2();                    // the SPU2's model is driven (Spu2, Check)
 /* The mixer that is heard. */
