@@ -574,6 +574,10 @@ lifted::Context StartOf(const Input& in) {
     s.r[28] = 0x00480000u + (u32(in.seed >> 16) & 0xFFF0u);
     for (int f = 0; f < 32; ++f) s.f[f] = generated::FloatMove(u32(Mix(in.seed + 100 + f)));
     s.hi = Mix(in.seed + 200); s.lo = Mix(in.seed + 201);
+    // VU0: VF0 is 0, 0, 0, 1; the others hold what earlier code left.
+    for (int r = 1; r < 32; ++r)
+        for (int lane = 0; lane < 4; ++lane) s.vf[r][lane] = u32(Mix(in.seed + 300 + 4 * r + lane));
+    s.vf[0][3] = 0x3F800000u;
     for (const Override& o : in.over) {
         if (o.type == kRegister) s.r[o.at] = o.v;
         if (o.type == kFloatRegister) s.f[o.at] = generated::FloatMove(u32(o.v));
@@ -1535,7 +1539,7 @@ def check_file(game, path: str, args) -> dict:
 # Outcomes are kept under this and under what the examination uses of the other
 # tools (the harness's text, the facts about a function's callees), not under any
 # tool's bytes. Change it with every edit that can change an outcome.
-COVER_VERSION = "2 the memory at each call"
+COVER_VERSION = "3 the VU0 registers"
 
 
 def callee_facts(game, sources) -> dict:
