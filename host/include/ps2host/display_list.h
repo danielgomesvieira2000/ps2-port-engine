@@ -170,6 +170,15 @@ struct ListBlendOptions {
     // too, where C_a^-1 C_b was no turn and the step a cut. -1: the cameras'
     // move as they are (a zoom no world).
     int world_view = -1;
+    // The cameras themselves in the two steps, as `world_cameras` (a: the
+    // older step's), where the port knows them: read from the camera segment
+    // they are its thing's matrix times them, and a thing that moves there -
+    // the first of the zoo's street began to turn - is taken for the camera
+    // moving: everything shown a little beside its way, unevenly. Empty: read.
+    struct KnownCamera {
+        float a[16], b[16];
+    };
+    std::vector<KnownCamera> cameras_known;
     // With world_view: one more camera, the view's heading alone - a turn
     // about the world's y by the view's forward's bearing, no tilt, no move.
     // Outbreak's characters' bones (992-word headers, rows 24 on) are in a
