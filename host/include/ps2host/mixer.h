@@ -105,8 +105,9 @@ public:
     /* From sample number `from`, the console's other reverb runs beside this
        one: the driver gave both cores' the same end of sound memory, and core
        0's, off but running, writes zeros over the last 8 samples of core 1's -
-       some of the echo lost, a faint tick, once a turn of the memory. Part of
-       how the game sounds, so kept. */
+       some of the echo lost, a faint tick, once a turn of the memory. A fault
+       of the console's, not in the game's sound here: only for measuring this
+       reverb against the SPU2's (Mixer::ConsoleEcho). */
     void Beside(bool on, std::uint64_t from) { beside_ = on; beside_from_ = from; }
     /* `count` frames of its input, stereo, from sample number `first`; adds its output at the gains. */
     void Process(const float* in, float* out, std::size_t count, std::uint64_t first, float left, float right,
@@ -164,6 +165,10 @@ public:
     /* The bus's reverb: a preset, how loud it is heard, echo's and delay's own two numbers. */
     bool SetReverb(int bus, int preset, float left, float right, int delay, int feedback, bool clear);
 
+    /* A test's: the console's fault in the echo too (Reverb::Beside), to
+       compare with the SPU2's model. Off unless asked for; Reset keeps it. */
+    void ConsoleEcho(bool on);
+
     /* The next `count` frames (stereo, 1.0 full) onto out[0..2*count), from
        sample number `first` of the sound's clock; with the host's inputs
        taken for them (MusicTake(count, true)), if any. */
@@ -198,6 +203,8 @@ private:
     Bus buses_[kBuses];
     std::uint64_t next_ = 0;            // the sample number after the last mixed
     Solo* solo_ = nullptr;
+    bool console_echo_ = false;
+    bool bus0_off_ = true;              // bus 0's reverb off: where the console's fault came from
 };
 
 /* Which makes the game's sound, for native drivers: the SPU2's model (the

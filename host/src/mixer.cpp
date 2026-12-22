@@ -372,7 +372,13 @@ Mixer::Mixer() {
 
 void Mixer::Reset() {
     for (Bus& b : buses_) b = Bus();
-    buses_[1].reverb.Beside(true, next_);
+    bus0_off_ = true;
+    buses_[1].reverb.Beside(console_echo_, next_);
+}
+
+void Mixer::ConsoleEcho(bool on) {
+    console_echo_ = on;
+    buses_[1].reverb.Beside(on && bus0_off_, next_);
 }
 
 void Mixer::Start(int bus, int voice, const Note& note) {
@@ -423,7 +429,10 @@ bool Mixer::SetReverb(int bus, int preset, float left, float right, int delay, i
     if (!b.reverb.Set(preset, delay, feedback, clear)) return false;
     b.reverb_left = left;
     b.reverb_right = right;
-    if (bus == 0) buses_[1].reverb.Beside(preset == 0, next_);
+    if (bus == 0) {
+        bus0_off_ = preset == 0;
+        buses_[1].reverb.Beside(console_echo_ && bus0_off_, next_);
+    }
     return true;
 }
 
@@ -567,6 +576,7 @@ Path AskedPath() {
 void UsePath(Path path) {
     g_path = path;
     if (path != Path::Check) return;
+    Main().ConsoleEcho(true);                           // (measured against the SPU2's, fault and all)
     const char* asked = std::getenv("PS2HOST_SOUND_NATIVE");
     sound_check::Open(asked && std::strncmp(asked, "check=", 6) == 0 ? asked + 6 : "sound_check");
 }

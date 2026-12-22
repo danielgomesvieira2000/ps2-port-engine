@@ -2450,6 +2450,7 @@ void MixerPlaysAsTheSpu2() {
         const int preset = shared ? 4 : run;
         Spu2 spu;
         mixer::Mixer mix;
+        mix.ConsoleEcho(true);
         const std::uint32_t kAt = 0x10000;
         spu.Write(kAt, data.data(), Spu2::u32(data.size()));
         for (std::uint32_t core = 0; core < 2; ++core) {
@@ -2572,6 +2573,47 @@ void MixerPlaysAsTheSpu2() {
     }
 }
 
+// The console's gap in the echo (Reverb::Beside) is not in the game's sound:
+// the same as with bus 0's reverb in memory of its own, for as long as 5 turns
+// of the memory; asked for, as when measured, it is there.
+void EchoHasNoGap() {
+    using namespace ps2host;
+    std::vector<std::uint8_t> data;
+    std::uint32_t seed = 7;
+    for (int b = 0; b < 16; ++b) {
+        data.push_back(0x05);
+        data.push_back(std::uint8_t(b == 15 ? 3 : b == 0 ? 4 : 0));
+        for (int k = 0; k < 14; ++k) data.push_back(std::uint8_t((seed = seed * 1103515245 + 12345) >> 16));
+    }
+    const mixer::SamplePtr sample = mixer::DecodeAdpcm(data.data(), data.size());
+    constexpr std::size_t kCount = 480, kTurns = 300;
+    const auto play = [&](bool own_memory, bool console) {
+        mixer::Mixer mix;
+        mix.ConsoleEcho(console);
+        mix.Reset();                            // (which keeps what was asked)
+        mix.SetReverb(0, own_memory ? 1 : 0, 0, 0, 0, 0, true);
+        mix.SetReverb(1, 4, 0.4f, 0.4f, 0, 0, true);
+        mixer::Note note;
+        note.sample = sample;
+        note.left = note.right = 0.3f;
+        note.attack_decay = 0x000F, note.sustain_release = 0x1FC0;
+        note.wet_left = note.wet_right = true;
+        mix.Start(1, 0, note);
+        std::vector<float> all(2 * kCount * kTurns);
+        for (std::size_t t = 0; t < kTurns; ++t) mix.Mix(t * kCount, kCount, nullptr, &all[2 * t * kCount]);
+        return all;
+    };
+    const std::vector<float> own = play(true, false), shared = play(false, false), console = play(false, true);
+    double sound = 0, gap = 0;
+    for (std::size_t i = 0; i < own.size(); ++i) {
+        sound += double(own[i]) * own[i];
+        gap += double(console[i] - own[i]) * (console[i] - own[i]);
+    }
+    Check(sound > 1, "mixer: the echo's test sounds");
+    Check(shared == own, "mixer: no gap in the echo");
+    Check(gap > 0, "mixer: the console's gap, asked for");
+}
+
 // The host's inputs - streams at their gains, a movie's sound in the game's
 // place, the player's music - in the port's own mix as MusicApply adds them.
 void MixerTakesTheHostsInputs() {
@@ -2669,6 +2711,7 @@ int main(int argc, char** argv) {
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
     MixerPlaysAsTheSpu2();
+    EchoHasNoGap();
     MixerTakesTheHostsInputs();
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

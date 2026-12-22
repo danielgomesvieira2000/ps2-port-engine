@@ -118,11 +118,14 @@ What it is:
 It is made to sound the same, not better: the console's 4-point Gaussian
 interpolation (a gentle low-pass) is the only one there is, 24 voices a bus
 with the console's stealing, gains that change at the driver's 240 Hz ticks
-without smoothing. One oddity of the console is kept on purpose: the driver
-puts both cores' reverbs at the same place in sound memory, and core 0's,
-"off" but running, writes zeros over the last 8 samples of core 1's - some
-echo lost, a faint tick, once a turn of the memory (0.6 s for "studio C").
-Without it the reverb was measurably not the game's (about 26 dB under it).
+without smoothing. One fault of the console is left out, as the user decided
+(2026-12-22): the driver puts both cores' reverbs at the same place in sound
+memory, and core 0's, "off" but running, writes zeros over the last 8 samples
+of core 1's - some echo lost, a faint tick, once a turn of the memory (0.6 s
+for "studio C"). The mixer's echo has no such gap, and so differs from the
+console's by that much (about 26 dB under it). Measuring against the SPU2's
+model (`check=`, below, and the host tests) puts the fault back, so that
+everything else can be held to the model.
 
 What still goes through the SPU2's registers:
 
