@@ -1,0 +1,49 @@
+#pragma once
+/*
+ * A game's 2D drawn natively (a port's native renderer; Outbreak File #2's
+ * docs/native/RENDERER.md, section 15): the sprites, fills and glyphs a game
+ * sends as small GIF packets of their own.
+ *
+ * The port says, as the game makes such a packet, what it means: the image
+ * from the game's memory and how it is sampled, blended and tested (a
+ * scene_draw.h Material). It writes the material's number into the bits of
+ * the packet's GIF tag the GS does not read (16-45). VIF1's worker finds the
+ * number, reads the packet's vertices and hands the renderer a native draw in
+ * the packet's place; the GS never sees the packet. So the order against
+ * everything still sent as packets is the game's; a list sent again, copied
+ * or blended between two steps carries its materials with it; and where no
+ * native draw can be made (the software picture) the GS draws the packet as
+ * it always has: to it the bits are nothing.
+ */
+
+#include <cstdint>
+
+#include "ps2host/scene_draw.h"
+
+namespace ps2host::scene {
+
+/* The native draw's payload (gs::Gs::Native): [0] the flags, [3-4] PRIM, [5]
+   the material, [19] the vertices' count, then kVertexWords each: XYZ2's two
+   words, RGBA, S, T, Q, UV. */
+constexpr std::uint32_t kPayload2D = 0x800;
+/* The blend, the wrap, the tests and the depth write are the GS's registers'
+   (a packet sent later than it is made: the state is not known yet). */
+constexpr std::uint32_t kPayloadLate = 0x1000;
+constexpr std::uint32_t k2DHead = 5 + kMaterialWords + 1, kVertexWords = 7;
+
+/* The number of a material, the same material the same number; 0: no more to
+   be had (65,535 of them) - leave the packet as it is. Any thread. */
+std::uint32_t MaterialNumber(const Material& material, bool late);
+
+/* A GIF tag's low half with a material's number (0: with none). */
+constexpr std::uint64_t kTagMagic = 0x2A9D;             // bits 32-45
+constexpr std::uint64_t kTagBits = ((std::uint64_t(1) << 30) - 1) << 16;
+constexpr std::uint64_t TagWith(std::uint64_t low, std::uint32_t number) {
+    return (low & ~kTagBits) | (number ? kTagMagic << 32 | std::uint64_t(number & 0xFFFF) << 16 : 0);
+}
+
+/* A DIRECT's words on their way to the GS's path 2: the packets with a
+   material sent as native draws in their places, the rest as they are. */
+void DirectWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from);
+
+}  // namespace ps2host::scene

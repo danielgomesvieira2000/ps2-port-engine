@@ -77,6 +77,7 @@
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
 #include "ps2host/texture_pack.h"
+#include "ps2host/scene_2d.h"
 #include "ps2host/scene_draw.h"
 
 #if PS2HOST_VULKAN
@@ -1488,6 +1489,7 @@ struct NativeDraw {
 };
 NativeDraw* g_native = nullptr;
 const scene::Material* g_declined_material = nullptr;   // a native draw's, its triangles made on the CPU (OnNative)
+const scene::Material* g_2d_material = nullptr;     // a 2D packet's own (Draw2D), its primitives through OnDraw as they are
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
 bool g_enhanced_drawn = false;          // ...and their enhanced draws (DrawsEnhancedMeshes)
 std::unordered_set<u64> g_meshes;       // the meshes the renderer holds (UploadMesh), by key
@@ -2295,9 +2297,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         }
         if (!state.texture_target) {
             if (s.primary) {
-                const scene::Material* material = g_native ? g_native->material : g_declined_material;
-                state.texture = material
-                                    ? SceneTextureFor(s, material->image, auto_levels)
+                const scene::Material* own = g_native              ? g_native->material
+                                             : g_declined_material ? g_declined_material
+                                                                   : g_2d_material;
+                state.texture = own ? SceneTextureFor(s, own->image, auto_levels)
                                     : CachedTexture(s, c, call.texa, tw, th, auto_levels);
             } else {
                 // Decoded again when the texture's registers change, local memory
@@ -2809,6 +2812,73 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
     if (draws % 20000 == 0) say();
 }
 
+/* The GS's registers with a material's in place of what it says. The frame, the
+   scissor, the depth buffer's place stay. (TBP0 where no target is; the image's
+   key where OnDraw's fast path looks for a change.) `late`: the wrap, the
+   blend, the tests and the depth write the registers' too. */
+void OwnContext(const gs::Context& registers, const scene::Material& material, bool late, gs::Context* own) {
+    *own = registers;
+    own->tex0 = 0x3FFFull | 1ull << 14 | u64(material.log2_width) << 26 | u64(material.log2_height) << 30 | 1ull << 34;
+    own->tex1 = material.sampler;
+    if (!late) {
+        own->clamp = material.wrap;
+        own->alpha = material.blend;
+        own->test = material.test;
+        own->zbuf = (own->zbuf & ~(1ull << 32)) | (material.depth_write ? 0 : 1ull << 32);
+    }
+    own->miptbp1 = material.image;
+    own->miptbp2 = 0;
+}
+
+/* A 2D packet's native draw (scene_2d.h): its primitives through OnDraw as the
+   GS's would be, in the context the material makes. Its image not known: in the
+   registers' own, which the game still writes. */
+bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
+    if (call.count < scene::k2DHead) return false;
+    const u32 n = call.words[5 + scene::kMaterialWords], type = u32(call.prim & 7), each = type == 6 || type == 1 ? 2 : 3;
+    const u32 step = type == 4 || type == 5 ? 1 : each;     // (a strip, a fan: a triangle a vertex)
+    if (call.count < scene::k2DHead + n * scene::kVertexWords) return false;
+    static scene::Material material;
+    std::memcpy(&material, call.words + 5, sizeof material);
+    const bool textured = (call.prim >> 4) & 1, late = (call.words[0] & scene::kPayloadLate) != 0;
+    static const bool check = std::getenv("PS2HOST_SCENE_CHECK") != nullptr;
+    if (check) {
+        scene::Material checked = material;
+        if (late) {
+            const gs::Context& c = *call.context;
+            checked.wrap = c.clamp, checked.blend = c.alpha, checked.test = c.test;
+            checked.depth_write = Bits(c.zbuf, 32, 1) ? 0 : 1;
+        }
+        CheckMaterial(s, call, checked);
+    }
+    const bool own = !textured || s.scene_textures.count(material.image) || scene::FindImage(material.image);
+    static u64 without = 0;
+    if (!own && ++without % 1000 == 1)
+        std::fprintf(stderr, "[gpu] %llu 2D draws whose image is not known: the GS's texture drawn\n", (unsigned long long)without);
+    static gs::Context context;
+    if (own) OwnContext(*call.context, material, late, &context);
+    static u64 generation = 0;
+    ++generation;
+    g_2d_material = own && textured ? &material : nullptr;
+    for (u32 i = 0; i + each <= n; i += step) {
+        gs::Vertex v[3];
+        for (u32 k = 0; k < each; ++k) {
+            // (as GifDecode's Register makes a vertex: gs_decode.h)
+            const u32* w = call.words + scene::k2DHead + (type == 5 && k == 0 ? 0 : i + k) * scene::kVertexWords;
+            v[k].x = (float(w[0] & 0xFFFF) - float(call.ofx)) / 16.0f;
+            v[k].y = (float(w[0] >> 16) - float(call.ofy)) / 16.0f;
+            v[k].z = w[1];
+            v[k].r = u8(w[2]), v[k].g = u8(w[2] >> 8), v[k].b = u8(w[2] >> 16), v[k].a = u8(w[2] >> 24);
+            std::memcpy(&v[k].s, w + 3, 4), std::memcpy(&v[k].t, w + 4, 4), std::memcpy(&v[k].q, w + 5, 4);
+            v[k].u = w[6] & 0x3FFF, v[k].v = (w[6] >> 16) & 0x3FFF;
+        }
+        OnDraw(gs::Gs::DrawCall{call.prim, own ? &context : call.context, call.texa, v, each, call.fogcol, call.pabe,
+                                ~0ull - (u64(1) << 62) - generation});
+    }
+    g_2d_material = nullptr;
+    return true;
+}
+
 /* A native draw (gs::Gs::Native): its meshes uploaded or released, then drawn
    through OnDraw as a primitive covering the scissor would be - the state,
    target and depth buffer made, the pages it may reach brought up to date and
@@ -2816,6 +2886,7 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
 bool OnNative(const gs::Gs::NativeCall& given) {
     Bridge& s = *g_bridge;
     if (!s.primary || given.count < 7) return false;
+    if (given.words[0] & scene::kPayload2D) return Draw2D(s, given);
     // The game's own material (scene_draw.h), its words the payload's last.
     gs::Gs::NativeCall call = given;
     scene::Material material;
@@ -2931,18 +3002,8 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     static const bool force_fallback = std::getenv("PS2HOST_NATIVE_FALLBACK") != nullptr;
     {
         if (own_material) {
-            // The context as the material has it - the frame, the scissor, the depth buffer's place the GS's. (TBP0
-            // where no target is; the image's key where OnDraw's fast path looks for a change.)
             static gs::Context own;
-            own = *call.context;
-            own.tex0 = 0x3FFFull | 1ull << 14 | u64(material.log2_width) << 26 | u64(material.log2_height) << 30 | 1ull << 34;
-            own.tex1 = material.sampler;
-            own.clamp = material.wrap;
-            own.alpha = material.blend;
-            own.test = material.test;
-            own.zbuf = (own.zbuf & ~(1ull << 32)) | (material.depth_write ? 0 : 1ull << 32);
-            own.miptbp1 = material.image;
-            own.miptbp2 = 0;
+            OwnContext(*call.context, material, false, &own);
             drawn_fogcol = material.fog_colour;
             drawn_in = &own;
             draw.material = &material;

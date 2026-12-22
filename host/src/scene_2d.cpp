@@ -1,0 +1,211 @@
+// A game's 2D drawn natively (scene_2d.h): the materials' numbers, and the
+// numbered packets of a DIRECT turned into native draws on VIF1's worker.
+
+#include "ps2host/scene_2d.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "ps2host/run.h"
+
+namespace ps2host::scene {
+namespace {
+
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+struct Numbered {
+    Material material;
+    bool late = false;
+};
+// Written once each, before the number is given out; read with no lock.
+std::array<std::atomic<const Numbered*>, 65536> g_numbered{};
+std::atomic<u32> g_count{0};
+
+u64 Low(const u32* q) { return u64(q[0]) | u64(q[1]) << 32; }
+
+/* The packet's vertices, whole primitives only, into `out` (count vertices);
+   false: something in it this does not draw - another register, a primitive
+   of another kind, fog, vertices left over. PRIM is given back. */
+bool Vertices(const u32* packet, u64 low, u64 regs, u32 nloop, u32 nreg, u32 flg, u64* prim, u32* out, u32 most, u32* made) {
+    u32 rgba = 0, s = 0, t = 0, uv = 0, n = 0;
+    float one = 1.0f;
+    u32 q;
+    std::memcpy(&q, &one, 4);
+    bool has_prim = false;
+    if (flg == 0 && ((low >> 46) & 1)) *prim = (low >> 47) & 0x7FF, has_prim = true;
+    auto vertex = [&](u32 xy, u32 z) {
+        if (n == most || !has_prim) return false;
+        const u32 v[kVertexWords] = {xy, z, rgba, s, t, q, uv};
+        std::memcpy(out + n++ * kVertexWords, v, sizeof v);
+        return true;
+    };
+    const u32* at = packet + 4;
+    u32 st_q = q;
+    for (u32 i = 0; i < nloop * nreg; ++i) {
+        const u32 reg = u32(regs >> (4 * (i % nreg))) & 15;
+        if (flg == 1) {                                         // REGLIST: a register's 64 bits each
+            const u32 a = at[2 * i], b = at[2 * i + 1];
+            switch (reg) {
+                case 0x0:
+                    if (n) return false;                        // (one PRIM, before its vertices)
+                    *prim = a & 0x7FF, has_prim = true;
+                    break;
+                case 0x1: rgba = a, q = b; break;
+                case 0x2: s = a, t = b; break;
+                case 0x3: uv = a; break;
+                case 0x5: if (!vertex(a, b)) return false; break;
+                case 0xE: case 0xF: break;                      // (nothing, in a REGLIST)
+                default: return false;
+            }
+        } else {                                                // PACKED
+            const u32* p = at + 4 * i;
+            switch (reg) {
+                case 0x0:
+                    if (n) return false;
+                    *prim = p[0] & 0x7FF, has_prim = true;
+                    break;
+                case 0x1:
+                    rgba = (p[0] & 0xFF) | (p[1] & 0xFF) << 8 | (p[2] & 0xFF) << 16 | (p[3] & 0xFF) << 24;
+                    q = st_q;
+                    break;
+                case 0x2: s = p[0], t = p[1], st_q = p[2]; break;
+                case 0x3: uv = (p[0] & 0x3FFF) | (p[1] & 0x3FFF) << 16; break;
+                case 0x5:
+                    if ((p[3] >> 15) & 1) return false;         // (ADC: not drawn)
+                    if (!vertex((p[0] & 0xFFFF) | (p[1] & 0xFFFF) << 16, p[2])) return false;
+                    break;
+                case 0xF: break;
+                default: return false;
+            }
+        }
+    }
+    const u32 type = u32(*prim & 7);
+    const bool whole = type == 6 || type == 1 ? n % 2 == 0 : type == 3 ? n % 3 == 0 : (type == 4 || type == 5) && n >= 3;
+    if (!has_prim || !n || !whole || ((*prim >> 5) & 1)) return false;
+    *made = n;
+    return true;
+}
+
+enum Kind { kNative, kLate, kLeft, kPlain };
+
+/* PS2HOST_2D_LOG=1: the packets of path 2 that draw, every 20,000 - native
+   with a material all the game's, native with the registers' state (late),
+   left to the GS though numbered, and never numbered, those by their shape. */
+bool Logged() {
+    static const bool on = std::getenv("PS2HOST_2D_LOG") != nullptr;
+    return on;
+}
+
+/* Whether a packet has vertices: an XYZ among its descriptors, or by A+D. */
+bool Draws(const u32* packet, u64 regs, u32 nloop, u32 nreg, u32 flg) {
+    if (flg > 1) return false;
+    for (u32 i = 0; i < nloop * nreg; ++i) {
+        const u32 reg = u32(regs >> (4 * (i % nreg))) & 15;
+        const u32 r = flg == 0 && reg == 0xE ? packet[4 + 4 * i + 2] & 0xFF : reg;
+        if (r == 4 || r == 5) return true;
+    }
+    return false;
+}
+
+void Count(Kind kind, const u32* packet = nullptr, u32 size = 0) {
+    static u64 counts[4] = {}, said = 0;
+    static std::unordered_map<u64, u64> shapes;                 // (the registers' list, NLOOP and the first word's PRIM or register)
+    ++counts[kind];
+    if (kind == kPlain && packet && shapes.size() < 256) {
+        const u64 shape = (u64(packet[2]) | u64(packet[0] & 0x7FFF) << 32) * 31 + (packet[2] == 0xE ? packet[6] : packet[4]);
+        if (++shapes[shape] == 1) {
+            std::fprintf(stderr, "[2d] shape %llX, a packet with no material:", (unsigned long long)shape);
+            for (u32 i = 0; i < size && i < 32; ++i) std::fprintf(stderr, i % 4 ? " %08X" : " | %08X", unsigned(packet[i]));
+            std::fprintf(stderr, "\n");
+        }
+    }
+    if (++said % 20000) return;
+    std::fprintf(stderr, "[2d] path 2's drawing packets: %llu native, %llu native but late, %llu numbered but left, %llu with no material:",
+                 (unsigned long long)counts[kNative], (unsigned long long)counts[kLate], (unsigned long long)counts[kLeft],
+                 (unsigned long long)counts[kPlain]);
+    for (const auto& [shape, n] : shapes)
+        if (n * 50 > counts[kPlain]) std::fprintf(stderr, " %llX x%llu", (unsigned long long)shape, (unsigned long long)n);
+    std::fprintf(stderr, "\n");
+}
+
+}  // namespace
+
+u32 MaterialNumber(const Material& material, bool late) {
+    static std::mutex lock;
+    static std::unordered_map<std::string, u32> known;
+    std::string key(reinterpret_cast<const char*>(&material), sizeof material);
+    key += late ? '1' : '0';
+    std::lock_guard<std::mutex> hold(lock);
+    auto [it, fresh] = known.try_emplace(std::move(key), 0);
+    if (!fresh) return it->second;
+    const u32 number = g_count.load(std::memory_order_relaxed) + 1;
+    if (number > 65535) return 0;
+    auto made = std::make_unique<Numbered>();
+    made->material = material;
+    made->late = late;
+    g_numbered[number].store(made.release(), std::memory_order_release);
+    g_count.store(number, std::memory_order_release);
+    return it->second = number;
+}
+
+void DirectWords(const u32* words, u32 count, u32 from) {
+    const bool on = g_count.load(std::memory_order_acquire) != 0 && GsNativeDraws();
+    // (a packet going on from the DIRECT before - an upload's pixels: words, not tags)
+    static thread_local u32 open = 0;
+    if (!on && !Logged()) {
+        open = 0;
+        return GsWords(2, words, count, from);
+    }
+    constexpr u32 kMost = 512;
+    static thread_local u32 payload[k2DHead + kMost * kVertexWords];
+    u32 sent = 0, at = std::min(open, count);
+    open -= at;
+    while (at + 4 <= count) {
+        const u32* packet = words + at;
+        const u64 low = Low(packet), regs = Low(packet + 2);
+        const u32 nloop = u32(low & 0x7FFF), flg = u32(low >> 58) & 3;
+        u32 nreg = u32(low >> 60);
+        if (!nreg) nreg = 16;
+        const u32 quads = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        const u32 size = 4 * (1 + quads);
+        if (size > count - at) {                                // (goes on in the next DMA tag's words: as it is)
+            open = size - (count - at);
+            break;
+        }
+        const u32 number = u32(low >> 16) & 0xFFFF;
+        const Numbered* numbered = on && number && ((low >> 32) & 0x3FFF) == kTagMagic
+                                       ? g_numbered[number].load(std::memory_order_acquire) : nullptr;
+        if (numbered && flg <= 1) {
+            u64 prim = 0;
+            u32 n = 0;
+            if (Vertices(packet, low, regs, nloop, nreg, flg, &prim, payload + k2DHead, kMost, &n)) {
+                if (at > sent) GsWords(2, words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
+                payload[0] = kPayload2D | kPayloadMaterial | 4 | (numbered->late ? kPayloadLate : 0);
+                payload[1] = payload[2] = 0;
+                payload[3] = u32(prim), payload[4] = 0;
+                std::memcpy(payload + 5, &numbered->material, sizeof(Material));
+                payload[5 + kMaterialWords] = n;
+                GsNative(payload, k2DHead + n * kVertexWords);
+                sent = at + size;
+                if (Logged()) Count(numbered->late ? kLate : kNative);
+            } else if (Logged()) {
+                Count(kLeft);
+            }
+        } else if (Logged() && Draws(packet, regs, nloop, nreg, flg)) {
+            Count(kPlain, packet, size);
+        }
+        at += size;
+    }
+    if (sent < count) GsWords(2, words + sent, count - sent, from == ~0u ? from : from + 4 * sent);
+}
+
+}  // namespace ps2host::scene

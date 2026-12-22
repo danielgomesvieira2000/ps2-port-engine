@@ -26,6 +26,7 @@
 #include "ps2host/libnet.h"
 #include "ps2host/settings.h"
 #include "ps2host/run.h"
+#include "ps2host/scene_2d.h"
 #include "ps2host/ipu.h"
 #include "iop_vm_internal.h"
 #include "spu2.h"
@@ -2183,7 +2184,58 @@ void SettingsReadPastAByteOrderMark() {
     std::filesystem::remove(path, e);
 }
 
+// A 2D packet with a material's number in its tag becomes a native draw in its
+// place, its neighbours still the GS's; with no native draws, or a number no
+// one gave, the GS has it whole (scene_2d.h).
+void NumberedPacketsDrawNatively() {
+    using namespace ps2host;
+    scene::Material m;
+    m.image = 0x1234, m.blend = 0x44, m.log2_width = 5, m.log2_height = 4;
+    const u32 number = scene::MaterialNumber(m, true);
+    Check(number != 0 && scene::MaterialNumber(m, true) == number, "2D: the same material, the same number");
+    Check(scene::MaterialNumber(m, false) != number, "2D: a late one is another");
+    const u64 low = 0x8001ull | 1ull << 58 | 6ull << 60;           // REGLIST: PRIM, RGBAQ, UV, XYZ2, UV, XYZ2
+    auto packet = [&](u64 tag, u32 x) {
+        std::vector<u32> w = {u32(tag), u32(tag >> 32), 0x00535310, 0,
+                              0x156, 0, 0x80402010, 0x3F800000, 0x00080008, 0, 0x80008000u + x, 7, 0x01000100, 0, 0x80808080, 7};
+        return w;
+    };
+    std::vector<u32> words;
+    for (const std::vector<u32>& p : {packet(low, 1), packet(scene::TagWith(low, number), 2), packet(low, 3)})
+        words.insert(words.end(), p.begin(), p.end());
+    gs::Gs& gs = gs::TheGs();
+    const auto draw_before = gs.on_draw;
+    const auto native_before = gs.on_native;
+    const bool rasterize_before = gs.rasterize, on_before = GsNativeDraws();
+    gs.rasterize = false;
+    std::vector<int> drawn;                                         // the GS's by x, a native one 100 + x
+    bool right = true;
+    gs.on_draw = [&](const gs::Gs::DrawCall& d) { drawn.push_back(int(d.vertices[0].x * 16.0f) & 15); };
+    gs.on_native = [&](const gs::Gs::NativeCall& d) {
+        const u32* v = d.words + scene::k2DHead;
+        right = d.count == scene::k2DHead + 2 * scene::kVertexWords && d.prim == 0x156 &&
+                d.words[0] == (scene::kPayload2D | scene::kPayloadMaterial | scene::kPayloadLate | 4) &&
+                std::memcmp(d.words + 5, &m, sizeof m) == 0 && v[1] == 7 && v[2] == 0x80402010 && v[6] == 0x00080008 &&
+                v[scene::kVertexWords] == 0x80808080 && v[scene::kVertexWords + 6] == 0x01000100;
+        drawn.push_back(100 + int(v[0] & 15));
+        return true;
+    };
+    SetGsNativeDraws(true);
+    scene::DirectWords(words.data(), u32(words.size()), ~0u);
+    Check(drawn == std::vector<int>{1, 102, 3}, "2D: drawn natively in its place");
+    Check(right, "2D: its material and vertices");
+    drawn.clear();
+    SetGsNativeDraws(false);
+    scene::DirectWords(words.data(), u32(words.size()), ~0u);
+    Check(drawn == std::vector<int>{1, 2, 3}, "2D: the GS's with no native draws");
+    SetGsNativeDraws(on_before);
+    gs.on_draw = draw_before;
+    gs.on_native = native_before;
+    gs.rasterize = rasterize_before;
+}
+
 int main() {
+    NumberedPacketsDrawNatively();
     SettingsReadPastAByteOrderMark();
     BlanksLockToTheScreen();
     BindingsKeepAndSwap();

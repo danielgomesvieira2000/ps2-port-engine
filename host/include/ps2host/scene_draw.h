@@ -47,7 +47,7 @@ constexpr std::uint32_t kPayloadMaterial = 0x400;
 /* With the characters' flag (0x100): the mesh is uploaded with triangles of
    its own - the upload is {quadwords, indices, the quadwords, the indices} -
    and a draw with no indices draws those. */
-constexpr std::uint32_t kPayloadMeshIndices = 0x800;
+constexpr std::uint32_t kPayloadMeshIndices = 0x2000;
 constexpr std::uint32_t kMaterialWords = sizeof(Material) / 4;
 static_assert(sizeof(Material) == 56);
 

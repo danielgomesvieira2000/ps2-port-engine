@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "ps2host/scene_2d.h"
 #include "ps2host/platform.h"
 #include "ps2host/dma.h"
 #include "ps2host/timeline.h"
@@ -848,11 +849,11 @@ void InstallDevices() {
     };
     Vif1().on_direct = [](u32 word) { GsWord(2, word); };
     Vif1().on_direct_block = [](const u32* words, u32 count, u32 from) {
-        if (!g_path2_filter || from == gs::Gs::kNoSource) return GsWords(2, words, count, from);
+        if (!g_path2_filter || from == gs::Gs::kNoSource) return scene::DirectWords(words, count, from);
         static std::vector<u32> copy;
         copy.assign(words, words + count);
         g_path2_filter(copy.data(), count, from);
-        GsWords(2, copy.data(), count, from);
+        scene::DirectWords(copy.data(), count, from);
     };
     Vif1().on_trace = [](const char* what) {
         if (gs::TheGs().trace) std::fprintf(gs::TheGs().trace_out, "[vif1] %s, %zu PATH3 words held\n", what, g_path3_held.size());
