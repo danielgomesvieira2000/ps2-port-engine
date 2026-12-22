@@ -331,6 +331,81 @@ def load_images(machine, game) -> None:
         machine.code_end = max(machine.code_end, address + len(data))
 
 
+# ---- inputs of the game's own making (decomp/check_inputs.py) ----
+#
+# Some functions no random input fits: one that walks a list to its -1 or a table
+# to its 0xFF never ends on words nobody made, and the search for inputs that
+# finish takes half an hour; one reads a byte that is 0, 1 or 2 in the game and,
+# past those, goes on with what earlier calls left on the stack. For these a
+# game (an overlay) says in decomp/check_inputs.py what they are given:
+#
+#     def faces(rng, base):                # base: the scratch region
+#         return (arguments, [(address, bytes), ...])
+#     INPUTS = {0x00595910: faces}
+#
+# The arguments (integers, then up to eight floats as bits from index 8) and the
+# bytes laid over the case's random memory are all it decides. The original and
+# the decompiled form run on them, with the real callees, and are compared as in
+# every other case; the native check knows nothing of it. The verdict says so.
+OWN_INPUTS_CASES = 30
+OWN_INPUTS_MIN = 20              # of them the original must finish
+
+
+def own_inputs_path(game) -> str:
+    return game.path(os.path.join("decomp", "check_inputs.py"))
+
+
+def own_inputs(game) -> dict:
+    """{function: what gives its inputs}."""
+    path = own_inputs_path(game)
+    if not os.path.exists(path):
+        return {}
+    scope = {"__name__": "check_inputs", "__file__": path}
+    with open(path, encoding="utf-8") as handle:
+        exec(compile(handle.read(), path, "exec"), scope)
+    return dict(scope["INPUTS"])
+
+
+def against_original_on(give, func, machine, library, returns: int) -> str:
+    """The original's check on inputs `give` makes."""
+    testmem, memory = liftverify.testmem, machine.memory
+    base = liftverify.layout.CURRENT.scratch
+    size = liftverify.layout.CURRENT.scratch_size
+    tested, plain, profiles = 0, testmem.build, testmem.PROFILES
+    for number in range(OWN_INPUTS_CASES):
+        rng = random.Random(func["addr"] * 1000 + number)
+        given, laid = give(rng, base)
+        args = tuple(testmem.arguments(rng))
+        args = tuple(given[i] & 0xFFFFFFFF if i < len(given) and given[i] is not None else args[i]
+                     for i in range(len(args)))
+        inside = [(a, b) for a, b in laid if base <= a and a + len(b) <= base + size]
+        outside = [(a, memory.read(a, len(b)), b) for a, b in laid if (a, b) not in inside]
+
+        def build(profile, seed):
+            data = bytearray(plain(profile, seed))
+            for address, piece in inside:
+                data[address - base:address - base + len(piece)] = piece
+            return bytes(data)
+
+        testmem.build = build
+        for address, _old, piece in outside:
+            memory.write(address, piece)
+        try:
+            profile = profiles[number % 4]
+            testmem.PROFILES = (profile,)            # the inputs are the point, not another memory
+            ran, failure = _case(func, machine, library, returns, args, profile, number, tested)
+        finally:
+            testmem.build, testmem.PROFILES = plain, profiles
+            for address, old, _piece in reversed(outside):
+                memory.write(address, old)
+        if failure is not None:
+            return failure + " [inputs of its own]"
+        tested += ran
+    if tested < OWN_INPUTS_MIN:
+        return "untestable: only %d of %d cases ran [inputs of its own]" % (tested, OWN_INPUTS_CASES)
+    return "verified (%d cases) [inputs of its own]" % tested
+
+
 def bounded_cases(func, machine, pool, want: int) -> list:
     """Up to `want` (arguments, profile, seed) the original completes on, from
     arguments drawn per position as a scratch pointer, a small count or a
@@ -1431,7 +1506,7 @@ def code_only(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
 
 
-def file_key(common: bytes, text: str, forms: dict, addresses) -> str:
+def file_key(common: bytes, text: str, forms: dict, addresses, inputs=(), inputs_text=b"") -> str:
     digest = hashlib.sha256(common)
     digest.update(code_only(text).encode("utf-8"))
     for address in sorted(addresses):
@@ -1439,6 +1514,8 @@ def file_key(common: bytes, text: str, forms: dict, addresses) -> str:
         digest.update(forms.get(address, "(lifted afresh)").encode("utf-8"))
     if any("vf[" in forms.get(address, "") for address in addresses):
         digest.update(VF_VERSION.encode("utf-8"))
+    for address in sorted(set(addresses) & set(inputs)):
+        digest.update(b"inputs %08X" % address + inputs_text)
     own = [os.path.join(ENGINE, "runtime", "include", *h.split("/")) for h in OWN_KEY_HEADERS if '"%s"' % h in text]
     if own:
         _hash_files(digest, own)
@@ -1513,9 +1590,13 @@ def emit_parallel(game, args, sources) -> int:
     arity = callee_facts(game, database, image, section.addr, functions)
     facts = {"0x%08X" % f["addr"]: facts_key(f, arity, image, section.addr) for f in functions}
     report, todo, reused = {}, [], 0
+    inputs, inputs_text = own_inputs(game), b""
+    if inputs:
+        with open(own_inputs_path(game), "rb") as handle:
+            inputs_text = handle.read()
     for path, text, entries in sources:
         name = os.path.basename(path)
-        key = file_key(common, text, forms, [a for a, _l, _r in entries])
+        key = file_key(common, text, forms, [a for a, _l, _r in entries], inputs, inputs_text)
         stored = os.path.join(cache, name + ".json")
         outcome = None
         if os.path.exists(stored):
@@ -1703,9 +1784,15 @@ def main(argv=None) -> int:
     original = {}
     untestable = UntestableVerdicts(game, image, section.addr, args.recheck)
     cached = set()
+    inputs = own_inputs(game)
     for func in functions:
         if args.native_only:
             original[func["addr"]] = "not run (--native-only)"
+            cached.add(func["addr"])
+            continue
+        if func["addr"] in inputs:
+            original[func["addr"]] = against_original_on(inputs[func["addr"]], func, machine, library,
+                                                         returns[func["addr"]])
             cached.add(func["addr"])
             continue
         known = untestable.get(func)
@@ -1739,7 +1826,8 @@ def main(argv=None) -> int:
             if not retry.startswith("untestable"):
                 original[func["addr"]] = retry + " [memory prepared for it alone]"
     for func in functions:
-        untestable.put(func, original[func["addr"]])
+        if func["addr"] not in inputs:
+            untestable.put(func, original[func["addr"]])
 
     native = {}
     testable = {a: returns[a] for a in returns if a in plain}
