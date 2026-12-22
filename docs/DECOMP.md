@@ -70,6 +70,25 @@ function that passed when it should not have:
   integer arguments - what it says of one that calls through a pointer or
   makes a syscall - is compared on the arguments the call passes, and the
   interpreter's check, with the real callee, tests the claim.
+* **What a call leaves behind** (`ps2decomp/callfacts.py`). The convention says
+  a call destroys the temporaries; the compiler kept values in them across
+  calls to functions it had seen not to touch them, and a check that took the
+  convention at its word passed source that was wrong. Three facts per
+  function, found from the machine code (kept in
+  `build/decomp_call_facts.json`), decide what a stand-in does:
+  * *kept*: the registers it never writes stay as they were - `$v1` set to 1
+    before a call and compared after it. And an argument register read after
+    such a call is an argument: File #2's icon routine reads x, y and the
+    brightness only after its first call, so a caller that did not pass them
+    was "right", and the inventory had no icons.
+  * *relied*: the kept registers some caller reads after it are compared at
+    the function's end too.
+  * *wide*: a result of 64 bits (a double from the float library) comes back
+    as 64 bits, so an `Invoke` where `Invoke64` is needed differs: the virus
+    percentage was printed from half a double.
+
+  These found 50 installed functions wrong or unproved of 3,028 (2026-12-22; all corrected since), most of them
+  creatures and partners asking for a route without saying from where.
 * **Results as functions give them**: a word, sign-extended - an `int` tested
   whole (`bgtz $v0`) reads as its low word.
 * **The function's jump tables as the image has them.** Hashed memory sent
@@ -134,6 +153,10 @@ Twelve seeds per input, as these runs are cheap. Verdicts say
 movie player this took 35 of 35 functions from 17 (the rest untestable after
 minutes each), and a call given the wrong file name (`PS2title2` for
 `PS2title1`) was caught by this check, not only the native one.
+
+`--native-only` runs just the second check: with `--cases 3000` it goes over a
+whole game in some fifteen minutes, to see what an edit to the check finds. It
+verifies nothing.
 
 **What is kept between runs.** `--emit` checks each file in a process of its
 own (`--jobs` at a time) and keeps its outcome under a key of the file's code

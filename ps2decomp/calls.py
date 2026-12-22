@@ -374,7 +374,14 @@ def _may_write(ins):
     return None
 
 
-def preserved_registers(database, image, base) -> dict:
+def preserved_floats(database, image, base) -> dict:
+    """{function: the $f0-$f19 it leaves as the caller had them}, found as
+    preserved_registers finds the general ones."""
+    return preserved_registers(database, image, base, frozenset(range(20)),
+                               lambda ins: _float_operands(ins)[1])
+
+
+def preserved_registers(database, image, base, every=frozenset(PRESERVABLE), writes=None) -> dict:
     """{function: the PRESERVABLE registers it leaves as the caller had them}.
 
     CodeWarrior keeps a value in a caller-saved register across a call to a
@@ -387,7 +394,10 @@ def preserved_registers(database, image, base) -> dict:
     nothing is: a fixed point over the call graph, from the conservative side.
     """
     functions = {f["addr"]: f for f in database["functions"] if f["size"]}
-    every = frozenset(PRESERVABLE)
+    if writes is None:
+        def writes(ins):
+            register = _may_write(ins)
+            return () if register is None else (register,)
     kept, needs = {}, {}
     for address, func in functions.items():
         ranges = [(func["addr"], func["end"])] + [tuple(c) for c in func.get("chunks") or ()]
@@ -405,9 +415,7 @@ def preserved_registers(database, image, base) -> dict:
                 if ins.mnemonic in ("syscall", "jalr") or (ins.mnemonic == "jr" and not ins.is_return):
                     unknown = True
                     break
-                register = _may_write(ins)
-                if register is not None:
-                    written.add(register)
+                written.update(writes(ins))
                 if (ins.is_call or ins.is_jump or ins.is_branch) and not ins.is_return:
                     if ins.target is None or ins.target < 0:
                         unknown = True
@@ -550,14 +558,20 @@ def _effects(ins) -> tuple:
     return uses, defs
 
 
-def _graph(func, image, base, functions) -> list:
+def _graph(func, image, base, functions, effects=None, kept=None) -> list:
     """The function as nodes (uses, defs, successors, call target) in address order.
 
     A call is its own node after its delay slot: it uses whatever the callee reads
     and defines every argument register, all of which are caller-saved. A call
     target of None means "reads everything" - a call through a register, a jump
     table, a jump to somewhere that is not a known function.
+
+    `effects` stands in for _effects (another view of an instruction's registers).
+    With `kept` ({function: mask of argument-vector indices it leaves alone}) a
+    call defines only what its callee may write: an argument register read after
+    a call that does not touch it is still the caller's argument.
     """
+    _effects = effects or globals()["_effects"]
     start, end = func["addr"], func["end"]
     nodes = {}
     slots = set()
@@ -591,7 +605,8 @@ def _graph(func, image, base, functions) -> list:
             callee = target if ins.mnemonic == "jal" and target in functions else None
             nodes[address] = (uses, defs, [slot], False)
             nodes[slot] = (slot_uses, slot_defs, [("call", address)], False)
-            nodes[("call", address)] = (callee, ALL_ARGUMENTS, [after], True)
+            left = kept.get(callee, 0) if kept and callee is not None else 0
+            nodes[("call", address)] = (callee, ALL_ARGUMENTS & ~left, [after], True)
         elif ins.is_return:
             nodes[address] = (uses, defs, [slot], False)
             nodes[slot] = (slot_uses, slot_defs, [], False)
@@ -650,14 +665,14 @@ def live_map(nodes, parameters) -> dict:
     return live
 
 
-def live_parameters(database, image, base, rounds: int = 40) -> dict:
+def live_parameters(database, image, base, rounds: int = 40, kept=None) -> dict:
     """{function: argument-vector indices live on entry}, for every known function.
 
     Solved to a fixed point over the call graph: what a function reads includes
     what it passes on to callees that read it.
     """
     functions = {f["addr"]: f for f in database["functions"] if f["size"]}
-    graphs = {address: _graph(func, image, base, functions)
+    graphs = {address: _graph(func, image, base, functions, kept=kept)
               for address, func in functions.items()}
     parameters = {address: () for address in functions}
     for _round in range(rounds):

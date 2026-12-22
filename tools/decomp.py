@@ -61,7 +61,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
 
 import lift as lift_tool  # noqa: E402  (engine/tools/lift.py)
-from ps2decomp import calls, cppcheck, equivalence, liftcheck, liftverify, testplan  # noqa: E402
+from ps2decomp import callfacts, calls, cppcheck, equivalence, liftcheck, liftverify, testplan  # noqa: E402
 from ps2decomp import game as game_config  # noqa: E402
 from ps2decomp import lift  # noqa: E402
 from ps2decomp.emu import Machine  # noqa: E402
@@ -399,6 +399,8 @@ class CalleeStandIn:
 
     def __init__(self, func, arity: dict, pool, words=()) -> None:
         self.span = (func["addr"], func["addr"] + size_of(func))
+        self.kept = getattr(arity, "kept", {})
+        self.wide = getattr(arity, "wide", frozenset())
         self.arity = arity
         self.pool = tuple(pool) or (0,)
         self.words = tuple(words)
@@ -460,8 +462,10 @@ class CalleeStandIn:
         h = int.from_bytes(hashlib.blake2b(repr((self.seed, key)).encode(), digest_size=8).digest(),
                            "little")
         mix = self._mix
+        kept = self.kept.get(target, 0)
         for r in (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25):
-            machine.set32(r, mix(h + r))
+            if not kept >> r & 1:
+                machine.set32(r, mix(h + r))
         pick = h % 5
         if pick == 0:
             result = mix(h + 2)
@@ -474,14 +478,18 @@ class CalleeStandIn:
             result = layout.scratch + (mix(h + 2) % (layout.scratch_size // 2)) // 16 * 16
         else:
             result = (0, 1, -1)[mix(h + 2) % 3]
-        machine.set32(2, result)
+        if target in self.wide:
+            machine.set(2, mix(h + 2))
+        elif not kept >> 2 & 1:
+            machine.set32(2, result)
         machine.hi, machine.lo = mix(h + 40), mix(h + 41)
         for f in range(20):
             bits = mix(h + 60 + f) & 0xFFFFFFFF
             if (bits >> 23) & 0xFF == 0xFF:      # a float the EE holds (no 255 exponent)
                 bits ^= 1 << 23
-            machine.fpr[f] = bits
-        if (h >> 8) % 2:
+            if not kept >> (callfacts.FLOAT + f) & 1:
+                machine.fpr[f] = bits
+        if (h >> 8) % 2 and not kept >> callfacts.FLOAT & 1:
             machine.fpr[0] = self.FLOATS[mix(h + 59) % len(self.FLOATS)]
         machine.fp_cond = bool(h >> 16 & 1)
 
@@ -630,20 +638,25 @@ u64 Mix(u64 x) { x ^= x >> 31; x *= 0x94D049BB133111EBull; x ^= x >> 29; return 
 
 // The argument-vector indices each callee reads (bits 0-7 $a0-$t3, 8-15
 // $f12-$f19; calls.live_parameters); a target not listed reads them all.
-struct Arity { u32 address; u32 mask; };
+// And what it leaves (ps2decomp/callfacts.py): the registers it keeps as they
+// were (bit n: $n, bit 32 + n: $f<n>), and whether its result is wider than a
+// word.
+struct Arity { u32 address; u32 mask; u64 kept; bool wide; };
 static const Arity kArity[] = {
 %(arity)s
 };
 constexpr u32 kUnknownArity = 0xFFFFFFFFu;
-u32 MaskOf(u32 target) {
-    static std::unordered_map<u32, u32> map = [] {
-        std::unordered_map<u32, u32> m;
-        for (const Arity& a : kArity) m[a.address] = a.mask;
+const Arity& ArityOf(u32 target) {
+    static const Arity unknown{0, kUnknownArity, 0, false};
+    static std::unordered_map<u32, Arity> map = [] {
+        std::unordered_map<u32, Arity> m;
+        for (const Arity& a : kArity) m[a.address] = a;
         return m;
     }();
     auto f = map.find(target);
-    return f == map.end() ? kUnknownArity : f->second;
+    return f == map.end() ? unknown : f->second;
 }
+u32 MaskOf(u32 target) { return ArityOf(target).mask; }
 }
 
 namespace generated {
@@ -717,17 +730,20 @@ void Call(Context& c, u32 target) {
         if (mask >> i & 1) { g_calls.push_back(c.r[4 + i]); h = Mix(h ^ c.r[4 + i]); }
     for (int i = 0; i < 8; ++i)
         if (mask >> (8 + i) & 1) { g_calls.push_back(c.f[12 + i]); h = Mix(h ^ c.f[12 + i]); }
+    // The registers the callee never touches stay: the machine code reads them
+    // after the call, and source that reads anything else there is wrong.
+    const Arity& callee = ArityOf(target);
     for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25})
-        c.r[r] = Mix(h + r);
+        if (!(callee.kept >> r & 1)) c.r[r] = r == 2 || r == 3 ? lifted::Sx32(Mix(h + r)) : Mix(h + r);
     // A result as the game's functions return one: a word, sign-extended (an
     // int compared whole, `bgtz $v0`, reads the same as its low word).
-    c.r[2] = lifted::Sx32(c.r[2]); c.r[3] = lifted::Sx32(c.r[3]);
-    if (g_pool) c.r[2] = Pooled(h);
+    if (callee.wide) c.r[2] = Mix(h + 2);
+    else if (g_pool && !(callee.kept >> 2 & 1)) c.r[2] = Pooled(h);
     c.hi = Mix(h + 40); c.lo = Mix(h + 41);
     // Floats the EE can hold (FloatMove: no exponent of 255, as mov.s and a
     // real callee leave them) - else source keeping a result where the
     // machine code moved it differs on a value no callee returns.
-    for (int f = 0; f < 20; ++f) c.f[f] = generated::FloatMove(u32(Mix(h + 60 + f)));
+    for (int f = 0; f < 20; ++f) if (!(callee.kept >> (32 + f) & 1)) c.f[f] = generated::FloatMove(u32(Mix(h + 60 + f)));
     c.fcc = u32(h & 1);
 }
 void TailCall(Context& c, u32 target, u32, u32) { Call(c, target); }
@@ -741,7 +757,7 @@ void Vcallms(Context& c, u32 address) {
 }
 
 using Fn = void (*)(lifted::Context&);
-struct Pair { u32 address; Fn plain, decompiled; int returns; const s64* pool; int pool_n; };
+struct Pair { u32 address; Fn plain, decompiled; int returns; const s64* pool; int pool_n; u64 relied; };
 %(declarations)s
 static const Pair kPairs[] = {
 %(pairs)s
@@ -782,7 +798,8 @@ std::unordered_map<u32, u8> Visible(const std::unordered_map<u32, u8>& written, 
 // 0 when a caller could not tell them apart; else 1 the decompiled one did not
 // finish, 2 memory, 3 the calls, 4 the result, 5 a call passed fewer arguments
 // than its callee reads, 100 + n kept register n, 200 + n float register n.
-int Differ(const Outcome& a, const Outcome& b, int returns, u32 sp, bool short_call) {
+// `relied`: the temporaries the original keeps and some caller reads after it.
+int Differ(const Outcome& a, const Outcome& b, int returns, u32 sp, bool short_call, u64 relied) {
     if (b.status) return 1;
     if (short_call) return 5;
     if (Visible(a.written, sp) != Visible(b.written, sp)) return 2;
@@ -796,6 +813,8 @@ int Differ(const Outcome& a, const Outcome& b, int returns, u32 sp, bool short_c
     static const int kept[] = {16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 31};
     for (int r : kept) if (a.c.r[r] != b.c.r[r] || a.c.rh[r] != b.c.rh[r]) return 100 + r;
     for (int f = 20; f < 32; ++f) if (a.c.f[f] != b.c.f[f]) return 200 + f;
+    for (int r = 1; r < 32; ++r) if (relied >> r & 1 && a.c.r[r] != b.c.r[r]) return 100 + r;
+    for (int f = 0; f < 20; ++f) if (relied >> (32 + f) & 1 && a.c.f[f] != b.c.f[f]) return 200 + f;
     return 0;
 }
 }
@@ -860,7 +879,8 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
             // loader and stream update, right in every other way, changed a
             // run's sound. Counted, and reported.
             if (a.c.budget != b.c.budget) ticks[i] += 1;
-            if (const int what = Differ(a, b, kPairs[i].returns, u32(start.r[29]), short_call)) {
+            if (const int what = Differ(a, b, kPairs[i].returns, u32(start.r[29]), short_call,
+                                        kPairs[i].relied)) {
                 if (what == 5)
                     std::fprintf(stderr, "    0x%%08X calls 0x%%08X passing %%X; it reads %%X\n",
                                  kPairs[i].address, g_short_target, g_short_passed, g_short_live);
@@ -881,10 +901,15 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
                                          kPairs[i].address, address, value);
                 }
                 if (what == 3) {                 // the two sequences, for the report
+                    std::size_t at = 0;
+                    while (at < a.calls.size() && at < b.calls.size() && a.calls[at] == b.calls[at]) ++at;
+                    const std::size_t from = at > 12 ? at - 12 : 0;
                     for (const Outcome* o : {&a, &b}) {
                         std::fprintf(stderr, "    0x%%08X %%s calls:", kPairs[i].address,
                                      o == &a ? "lifted    " : "decompiled");
-                        for (u64 v : o->calls) std::fprintf(stderr, " %%llX", (unsigned long long)v);
+                        if (from) std::fprintf(stderr, " ...");
+                        for (std::size_t n = from; n < o->calls.size() && n < at + 12; ++n)
+                            std::fprintf(stderr, n == at ? " [%%llX]" : " %%llX", (unsigned long long)o->calls[n]);
                         std::fprintf(stderr, "\n");
                     }
                 }
@@ -945,7 +970,7 @@ def jump_table_words(image: bytes, base: int, functions, regions) -> dict:
     return found
 
 
-def exact_parameters(database, image: bytes, base: int):
+def exact_parameters(database, image: bytes, base: int, kept=None):
     """({function: argument-vector indices it reads}, the functions for which
     that is not known exactly).
 
@@ -960,12 +985,17 @@ def exact_parameters(database, image: bytes, base: int):
     # are analysed with its own (as calls.parameters does).
     if database.get("external_functions"):
         database = dict(database, functions=database["functions"] + database["external_functions"])
-    sure = calls.live_parameters(database, image, base)
+    # An argument register read after a call that leaves it alone is still the
+    # caller's argument (callfacts).
+    if kept is None:
+        kept = callfacts.kept_registers(database, image, base)
+    left = {a: (m >> 4 & 0xFF) | (m >> (callfacts.FLOAT + 12) & 0xFF) << 8 for a, m in kept.items()}
+    sure = calls.live_parameters(database, image, base, kept=left)
     functions = {f["addr"]: f for f in database["functions"] if f["size"]}
     nothing = -1
     graphs = {}
     for address, func in functions.items():
-        nodes = calls._graph(func, image, base, functions)
+        nodes = calls._graph(func, image, base, functions, kept=left)
         for key, (first, defs, successors, is_call) in list(nodes.items()):
             if is_call and first is None:
                 nodes[key] = (nothing, defs, successors, True)
@@ -1005,6 +1035,67 @@ def exact_parameters(database, image: bytes, base: int):
     return sure, unknown
 
 
+class Arity(dict):
+    """{callee: the argument-vector indices it reads, or 0xFFFFFFFF}, with what
+    calls leave (callfacts): kept, relied, wide."""
+
+
+FACTS_VERSION = "1"
+
+
+def call_facts(game, database, image: bytes, base: int) -> dict:
+    """exact_parameters' and callfacts' answers for a program, kept in its build
+    directory under the image, its analysis and the code that finds them: a
+    check of one file does not solve the whole call graph again."""
+    digest = hashlib.sha256(FACTS_VERSION.encode())
+    _hash_files(digest, [os.path.abspath(__file__), game.elf_path, game.database_path] +
+                [os.path.join(ENGINE, "ps2decomp", n) for n in ("callfacts.py", "calls.py", "structs.py", "r5900.py")])
+    key = digest.hexdigest()
+    path = game.path(os.path.join(game.build, "decomp_call_facts.json"))
+    kept_facts = None
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                kept_facts = json.load(handle)
+        except (OSError, ValueError):
+            kept_facts = None
+    if kept_facts is None or kept_facts.get("key") != key:
+        whole = callfacts.with_externals(database)
+        kept = callfacts.kept_registers(whole, image, base)
+        parameters, unknown = exact_parameters(database, image, base, kept)
+        relied = callfacts.relied_registers(whole, image, base, kept, parameters)
+        kept_facts = {"key": key, "kept": {str(a): m for a, m in kept.items()},
+                      "parameters": {str(a): list(p) for a, p in parameters.items()},
+                      "unknown": sorted(unknown), "relied": {str(a): m for a, m in relied.items()},
+                      "wide": sorted(callfacts.wide_results(whole, image, base))}
+        temporary = path + ".%d" % os.getpid()
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(kept_facts, handle)
+        try:
+            os.replace(temporary, path)
+        except OSError:                          # another check is reading it
+            os.remove(temporary)
+    numbered = lambda d: {int(a): v for a, v in d.items()}
+    return {"kept": numbered(kept_facts["kept"]), "parameters": numbered(kept_facts["parameters"]),
+            "relied": numbered(kept_facts["relied"]), "unknown": frozenset(kept_facts["unknown"]),
+            "wide": frozenset(kept_facts["wide"])}
+
+
+def overlay_reliance(game) -> dict:
+    """{function: registers} the overlays' code relies on this program keeping
+    (their call facts, as last found): an overlay calls the executable."""
+    found = {}
+    directory = game.path("overlays")
+    if game.base is None and os.path.isdir(directory):
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name, "build", "decomp_call_facts.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    for address, mask in json.load(handle)["relied"].items():
+                        found[int(address)] = found.get(int(address), 0) | mask
+    return found
+
+
 def constant_pool(image: bytes, base: int, func) -> tuple:
     """The values a function compares with or loads as immediates (slti, sltiu,
     andi, li), each with its neighbours, and 0, 1, 2, -1: what the native
@@ -1032,10 +1123,12 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
     pools = "\n".join("static const s64 kPool_%08X[] = {%s};"
                       % (a, ", ".join("%dll" % v for v in (pools or {}).get(a, (0, 1, -1))))
                       for a in addresses)
-    pairs = "\n".join("    {0x%08Xu, P_%08X, F_%08X, %d, kPool_%08X, int(sizeof kPool_%08X / 8)},"
-                      % (a, a, a, returns[a], a, a) for a in addresses)
-    table = "\n".join("    {0x%08Xu, 0x%Xu}," % (t, m) for t, m in sorted(arity.items())) or \
-        "    {0u, 0xFFFFu},"
+    kept, wide = getattr(arity, "kept", {}), getattr(arity, "wide", ())
+    relied = getattr(arity, "relied", {})
+    pairs = "\n".join("    {0x%08Xu, P_%08X, F_%08X, %d, kPool_%08X, int(sizeof kPool_%08X / 8), 0x%Xull},"
+                      % (a, a, a, returns[a], a, a, relied.get(a, 0)) for a in addresses)
+    table = "\n".join("    {0x%08Xu, 0x%Xu, 0x%Xull, %s}," % (t, m, kept.get(t, 0), "true" if t in wide else "false")
+                      for t, m in sorted(arity.items())) or "    {0u, 0xFFFFu, 0ull, false},"
     words = "\n".join("    {0x%08Xu, 0x%08Xu}," % (a, w) for a, w in sorted((constants or {}).items()))
     driver = HARNESS % {"declarations": declarations + "\n" + pools, "pairs": pairs, "arity": table,
                         "constants": words or "    {0u, 0u},"}
@@ -1186,7 +1279,7 @@ def _tree(directory, suffixes) -> list:
 # where it re-checked every function, hours of them. Change it whenever an edit
 # can change an outcome - what is run, compared, or counted - or run with
 # --recheck.
-CHECK_VERSION = "2026-12-20.1 long loops given a longer budget"
+CHECK_VERSION = "2026-12-22.1 callees leave what the real ones leave"
 
 # The original check's own version, which keys the untestable verdicts: change
 # it only with an edit that can change what the interpreter run of an original
@@ -1376,6 +1469,9 @@ def main(argv=None) -> int:
     parser.add_argument("--whole", action="store_true",
                         help="--emit: check every function in one run, as before "
                              "(no parallel files, no reuse)")
+    parser.add_argument("--native-only", action="store_true",
+                        help="just the native check against the lifted form, minutes for a "
+                             "whole game: finds what an edit to it finds, verifies nothing")
     parser.add_argument("--recheck", action="store_true",
                         help="check everything again: no outcome or untestable verdict kept "
                              "from an earlier run is reused")
@@ -1401,6 +1497,8 @@ def main(argv=None) -> int:
     file_of = {a: os.path.basename(path) for path, _t, entries in sources for a, _l, _r in entries}
     if args.only:
         declared = {a: v for a, v in declared.items() if a in set(args.only)}
+        # Only their files: all of them are more than a command line holds.
+        sources = [s for s in sources if any(a in declared for a, _l, _r in s[2])]
     if args.emit and not (args.only or args.file or args.sources or args.whole):
         return emit_parallel(game, args, sources)
     if not declared:
@@ -1453,12 +1551,16 @@ def main(argv=None) -> int:
     library = liftcheck.LiftedFunctions(dll, machine, testplan.VERIFY_BUDGET)
     returns = {a: RETURNS[r] for a, (_l, r) in declared.items()}
 
-    parameters, unknown = exact_parameters(database, image, section.addr)
+    facts = call_facts(game, database, image, section.addr)
+    parameters, unknown = facts["parameters"], facts["unknown"]
     targets = set()
     for func in functions:
         targets.update(func.get("calls", ()))
-    arity = {t: 0xFFFFFFFF if t in unknown or t not in parameters
-             else sum(1 << i for i in parameters[t]) for t in targets}
+    arity = Arity({t: 0xFFFFFFFF if t in unknown or t not in parameters
+                   else sum(1 << i for i in parameters[t]) for t in targets})
+    arity.kept, arity.wide, arity.relied = facts["kept"], facts["wide"], dict(facts["relied"])
+    for address, mask in overlay_reliance(game).items():
+        arity.relied[address] = arity.relied.get(address, 0) | mask & facts["kept"].get(address, 0)
 
     seeds = interpreter_seeds(game)
     code = sorted((f["addr"], f["addr"] + size_of(f)) for f in database["functions"])
@@ -1466,6 +1568,10 @@ def main(argv=None) -> int:
     untestable = UntestableVerdicts(game, image, section.addr, args.recheck)
     cached = set()
     for func in functions:
+        if args.native_only:
+            original[func["addr"]] = "not run (--native-only)"
+            cached.add(func["addr"])
+            continue
         known = untestable.get(func)
         if known is not None:
             original[func["addr"]] = known
