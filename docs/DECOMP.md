@@ -89,6 +89,18 @@ function that passed when it should not have:
 
   These found 50 installed functions wrong or unproved of 3,028 (2026-12-22; all corrected since), most of them
   creatures and partners asking for a route without saying from where.
+* **Results nobody declared.** For a `void` function the checks compare no
+  result, so one that really returns something passes, and its callers in the
+  port read whatever its last call left in `$v0`. Its callers' checks cannot
+  see it either: their stand-in callees always return something proper.
+  `python engine/tools/decomp_results.py --game games/<name>` asks the callers
+  instead: it lists every `void` entry whose `$v0` or `$f0` some caller reads,
+  by direct calls, results passed down through returns and tail calls, and
+  calls through tables, over the executable and all overlays (`--sources` for
+  drafts). It exits with 1 when it finds any. Run it before installing a
+  batch. It found two item menu steps, reached only through a table, whose
+  "finished" was lost. Pointers from objects or parameters are not resolved
+  (`--verbose` counts them), so an empty list is not a proof.
 * **Results as functions give them**: a word, sign-extended - an `int` tested
   whole (`bgtz $v0`) reads as its low word.
 * **The function's jump tables as the image has them.** Hashed memory sent
