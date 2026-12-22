@@ -50,8 +50,9 @@ READS = sw(V0_REGISTER, 4, 0)
 DROPS = addiu(V0_REGISTER, 0, 0)
 
 
-def program(functions, name="", base=BASE, data=(), **where):
-    """A Program of functions given as {address: words}, and data {address: words}."""
+def program(functions, name="", base=BASE, data=(), pieces_of=(), **where):
+    """A Program of functions given as {address: words}, and data {address: words};
+    pieces_of is {function: [its pieces out of line, in the data]}."""
     pieces = dict(functions)
     pieces.update(data)
     end = max(a + 4 * len(w) for a, w in pieces.items())
@@ -60,13 +61,15 @@ def program(functions, name="", base=BASE, data=(), **where):
         struct.pack_into("<%dI" % len(words), image, address - BASE, *words)
     listed = [{"addr": a, "end": a + 4 * len(w), "size": 4 * len(w), "calls": []}
               for a, w in sorted(functions.items())]
+    for f in listed:
+        f["chunks"] = [[a, a + 4 * len(pieces[a])] for a in dict(pieces_of).get(f["addr"], ())]
     external = where.pop("external", ())
     return Program(name, {"functions": listed, "external_functions": list(external)},
                    bytes(image), BASE, **where)
 
 
-def read(functions, data=()):
-    results = decomp_results.wanted([program(functions, data=data)])["results"]
+def read(functions, data=(), pieces_of=()):
+    results = decomp_results.wanted([program(functions, data=data, pieces_of=pieces_of)])["results"]
     return {a: v[0] for (_p, a), v in results.items() if v[0]}, \
            {a: v[1] for (_p, a), v in results.items() if v[1]}
 
@@ -128,6 +131,87 @@ class Tables(unittest.TestCase):
         functions = {BASE: ANSWER, BASE + 0x100: ENTER + [lw(V1, 0, A0), jalr(V1), NOP, READS] + LEAVE}
         found = decomp_results.wanted([program(functions)])
         self.assertEqual((found["results"], found["unresolved"]), ({}, {"": 1}))
+
+
+class Pieces(unittest.TestCase):
+    """A function's cases lie after the jump that chooses them, outside its bounds."""
+    SWITCH, CASE, OTHER, TABLE = BASE + 0x100, BASE + 0x140, BASE + 0x180, BASE + 0x300
+
+    def case_of_a_jump_table(self, *after, table=True):
+        """switch (a) { case 0: f(); after...; case 1: }"""
+        where = [lui(AT, self.TABLE >> 16), addiu(AT, AT, self.TABLE), sll(V1, A0, 2),
+                 addu(V1, AT, V1)] if table else [addu(V1, A0, 0)]
+        switch = ENTER + where + [lw(V1, 0, V1), V1 << 21 | 8, NOP]
+        case = [jal(BASE), NOP] + list(after)
+        case += [beq(0, 0, (self.OTHER - self.CASE) // 4 - len(case) - 1), NOP]
+        data = {self.CASE: case, self.OTHER: LEAVE, self.TABLE: [self.CASE, self.OTHER]}
+        return {BASE: ANSWER, self.SWITCH: switch}, data, {self.SWITCH: [self.CASE, self.OTHER]}
+
+    def test_a_result_read_in_a_case(self):
+        self.assertEqual(read(*self.case_of_a_jump_table(READS))[0], {BASE: V0})
+        self.assertEqual(read(*self.case_of_a_jump_table(DROPS, READS))[0], {})
+
+    def test_whose_table_is_not_found(self):
+        self.assertEqual(read(*self.case_of_a_jump_table(READS, table=False))[0], {BASE: V0})
+
+    def test_passed_down_from_a_case(self):
+        functions, data, pieces = self.case_of_a_jump_table()
+        functions[BASE + 0x200] = calling(self.SWITCH, READS)
+        self.assertEqual(read(functions, data, pieces)[0], {BASE: V0, self.SWITCH: V0})
+
+    def test_a_read_past_the_jump_table(self):
+        """v = f(); switch (a) { case 0: use v }"""
+        functions, data, pieces = self.case_of_a_jump_table()
+        functions[self.SWITCH] = ENTER + [jal(BASE), NOP] + functions[self.SWITCH][2:]
+        data[self.CASE] = [READS] + LEAVE
+        self.assertEqual(read(functions, data, pieces)[0], {BASE: V0})
+
+    def test_a_result_set_in_a_cold_block(self):
+        """The callee's body never writes $v0; its piece does."""
+        far = BASE + 0x40
+        body = [beq(A0, 0, (far - BASE) // 4 - 1), NOP, JR_RA, NOP]
+        functions = {BASE: body, BASE + 0x100: calling(BASE, READS)}
+        self.assertEqual(read(functions, {far: ANSWER}, {BASE: [far]}), ({BASE: V0}, {}))
+
+
+    def test_a_table_read_past_its_end(self):
+        """The words after a switch's table are another's: with cases of its own
+        among them, no other counts."""
+        functions, data, pieces = self.case_of_a_jump_table()
+        other = BASE + 0x200
+        functions[other] = ENTER + [jal(BASE + 0x40), NOP] + LEAVE
+        functions[BASE + 0x40] = ANSWER
+        functions[BASE + 0x280] = calling(self.SWITCH, READS)
+        data[self.TABLE] = data[self.TABLE] + [other + 4 * len(ENTER)]
+        self.assertNotIn(BASE + 0x40, read(functions, data, pieces)[0])
+
+    def test_a_piece_that_ends_at_a_call(self):
+        """The call's delay slot, and the reader, are in the next piece."""
+        at = BASE + 0x100
+        functions = {BASE: ANSWER, at: ENTER + [jal(BASE)]}
+        after = at + 4 * len(functions[at])
+        self.assertEqual(read(functions, {after: [NOP, READS] + LEAVE}, {at: [after]})[0],
+                         {BASE: V0})
+
+    def test_a_reader_in_no_piece(self):
+        """A jump out of what is known of the function, to a reader there."""
+        at, far = BASE + 0x100, BASE + 0x200
+        body = ENTER + [jal(BASE), NOP]
+        body += [beq(0, 0, (far - at) // 4 - len(body) - 1), NOP]
+        self.assertEqual(read({BASE: ANSWER, at: body}, {far: [READS] + LEAVE})[0], {BASE: V0})
+
+    def test_a_caller_that_is_no_function(self):
+        """Code between two functions, which the analysis did not find."""
+        functions = {BASE: ANSWER, BASE + 0x200: LEAVE}
+        self.assertEqual(read(functions, {BASE + 0x100: calling(BASE, READS)})[0], {BASE: V0})
+
+    def test_a_result_kept_through_another_call(self):
+        """v = f(); g(); use v - g leaves the register alone."""
+        keeper, at = BASE + 0x40, BASE + 0x100
+        body = calling(BASE, jal(keeper), NOP, READS)
+        self.assertEqual(read({BASE: ANSWER, keeper: [JR_RA, NOP], at: body}),
+                         ({BASE: V0}, {keeper: V0}))
+        self.assertEqual(read({BASE: ANSWER, keeper: ANSWER, at: body})[0], {keeper: V0})
 
 
 class Overlays(unittest.TestCase):

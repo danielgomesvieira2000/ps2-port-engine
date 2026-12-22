@@ -15,7 +15,11 @@ names it.
 So the callers are asked, in the machine code: after which calls is $v0 or $f0
 read before anything writes it? Over the executable and every overlay together:
 
-* a direct call, along every path after it (not only straight on);
+* a direct call, along every path after it (not only straight on), wherever in
+  the function it is: the cases of a jump table and the cold blocks are pieces of
+  their own in the database, outside the function's bounds. Code the database
+  has in no function is asked as well;
+* through a call in between that leaves the register alone (v = f(); g(); use v);
 * passed down: a caller that hands the result on as its own (returned, or by a
   tail call) wants it if its own callers do;
 * a call through a pointer loaded from a table the code names: every function
@@ -36,7 +40,7 @@ With --game an executable's directory, its decomp/ and its overlays' are looked
 at; with an overlay's, that overlay's alone (its callers everywhere). --sources
 takes other directories in their place. What the machine code says is kept in
 the game's build directory (decomp_results.json) until an image, an analysis or
-this tool changes: the first run takes some ten seconds, the others under one.
+this tool changes: the first run takes up to a minute, the others about a second.
 """
 
 from __future__ import annotations
@@ -95,8 +99,10 @@ class Site:
     through: bool                # a pointer, not a direct call
 
 
-def sites_of(program: Program) -> dict:
-    """{function: its Sites}, for the program's own functions."""
+def sites_of(program: Program, keeps=()) -> dict:
+    """{function: its Sites}, for the program's own functions and, under the
+    address it starts at, each stretch of code between them that is in none.
+    `keeps` says which results a function leaves as they were (kept_by)."""
     image, base = program.image, program.base
     whole = callfacts.with_externals(program.database)
     functions = {f["addr"]: f for f in whole["functions"] if f["size"]}
@@ -113,20 +119,20 @@ def sites_of(program: Program) -> dict:
         uses, defs = uses & RESULT, defs & RESULT
         return uses | uses << LANE, defs | defs << LANE
 
-    found = {}
-    for func in program.database["functions"]:
-        if not func["size"]:
-            continue
-        nodes = calls._graph(func, image, base, functions, effects)
-        order = [k for k in nodes if not isinstance(k, int)]
-        if not order:
-            continue
+    found, seen = {}, set()
+    own = [f for f in program.database["functions"] if f["size"]]
+
+    def look(func):
+        nodes = _graph(program, func, functions, effects, dict(keeps))
+        seen.update(k if isinstance(k, int) else k[1] for k in nodes)
+        made = [k for k in nodes if nodes[k][3]]
+        if not made:
+            return
         sites = found[func["addr"]] = []
-        order += sorted((k for k in nodes if isinstance(k, int)), reverse=True)
+        order = made + sorted((k for k in nodes if not nodes[k][3]), reverse=True,
+                              key=lambda k: k if isinstance(k, int) else k[1])
         after = _live_after(nodes, order)
-        for key in order:
-            if isinstance(key, int):
-                break
+        for key in made:
             live = after(key)
             read, passed = live & RESULT, live >> LANE & RESULT
             if not read | passed:
@@ -138,17 +144,144 @@ def sites_of(program: Program) -> dict:
                 if ins.mnemonic in ("jal", "j"):       # to what is not in its analysis
                     targets = (ins.target,)
                 elif ins.mnemonic in ("jalr", "jr"):
-                    targets, through = pointers(program, func["addr"], key[1], ins.rs), True
+                    targets = pointers(program, _piece_start(ranges_of(func), key[1]),
+                                       key[1], ins.rs)
+                    through = True
                 else:
                     continue
             sites.append(Site(key[1], tuple(targets), read, passed & ~read, through))
+
+    for func in own:
+        look(func)
+    for low, high in _between(program, own, seen):
+        look({"addr": low, "end": high})
     return found
+
+
+def _between(program, functions, seen) -> list:
+    """The stretches between the functions that hold a call and are in none."""
+    stretches, start = [], None
+    low = max(min((f["addr"] for f in functions), default=0), program.base)
+    high = min(max((f["end"] for f in functions), default=0),
+               program.base + len(program.image) - 3)
+    for address in range(low, high, 4):
+        if address in seen:
+            start = None
+        elif start is None:
+            start = address
+            stretches.append([address, address + 4])
+        else:
+            stretches[-1][1] = address + 4
+    word = lambda a: struct.unpack_from("<I", program.image, a - program.base)[0]
+    return [(a, b) for a, b in stretches if any(word(at) >> 26 == 3 for at in range(a, b, 4))]
+
+
+def ranges_of(func) -> list:
+    """The function's pieces: its body, and the ones out of line - the cases of a
+    jump table, the cold blocks (analysis.py `chunks`)."""
+    return [(func["addr"], func["end"])] + sorted(
+        (low, high) for low, high in func.get("chunks") or () if high > low)
+
+
+def _piece_start(ranges, address) -> int:
+    """Where the code running up to an address begins: its piece's start, or that
+    of the pieces before it with no more than an alignment word or two between."""
+    start = next((low for low, high in ranges if low <= address < high), None)
+    if start is None:
+        return address - 0x40                     # code in no piece: not far back
+    while True:
+        before = [low for low, high in ranges if low < start and 0 <= start - high <= 8]
+        if not before:
+            return start
+        start = min(before)
+
+
+def _graph(program, func, functions, effects, keeps) -> dict:
+    """The function as nodes {key: (uses or callee, defs, successors, is_call)}:
+    calls._graph's, but over every piece of the function and through its jump
+    tables. (That one stops at the body's end, which is all a question about
+    arguments needs: a jump out of it reads everything. Here the calls made in
+    the cases count.) A jump through a register whose table is not found may go
+    to any piece; code that is in no piece and no function is followed where a
+    path leads there. A key is an address, ("slot", address) for a delay slot run
+    with its jump, ("call", address) or ("tail", address). A call's defs are what
+    it may write of the results: all but its `keeps`."""
+    image, base = program.image, program.base
+    held_in = lambda a: base <= a and a + 4 <= base + len(image)
+    ranges = [(low, high) for low, high in ranges_of(func) if held_in(low) and held_in(high - 4)]
+    nodes = {}
+
+    def add(address):
+        """The node of the instruction there; where the code goes on after it."""
+        ins = _decode(image, base, address)
+        uses, defs = effects(ins)
+        leaves = ("tail", address)
+
+        def to(target):
+            if target != func["addr"] and target in functions or not held_in(target):
+                nodes[leaves] = (target if target in functions else None, 0, [], True)
+                return leaves
+            return target
+
+        if not ins.has_delay_slot or not held_in(address + 4):
+            nodes[address] = (uses, defs, [to(address + 4)] if not ins.is_jump else [], False)
+            return
+        slot, after = ("slot", address + 4), address + 8
+        if ins.is_call:
+            callee = ins.target if ins.mnemonic == "jal" and ins.target in functions else None
+            left = keeps.get(callee, 0)
+            nodes["call", address] = (callee, RESULT & ~left | (RESULT & ~left) << LANE,
+                                      [to(after)], True)
+            taken = [("call", address)]
+        elif ins.is_return:
+            taken = []
+        elif ins.is_branch:
+            taken = [to(ins.target)]
+            if ins.mnemonic != "b" and not ins.is_likely:
+                taken.append(to(after) if taken[0] != leaves else after)
+        elif ins.mnemonic == "jr":
+            held = pointers(program, _piece_start(ranges, address), address, ins.rs)
+            # (what is read past the table's end is another's: with a case of its
+            # own among them, only its own count)
+            taken = [a for a in held if any(low <= a < high for low, high in ranges)]
+            if not taken:
+                taken = [] if held else [low for low, _high in ranges[1:]]
+                nodes[leaves] = (None, 0, [], True)
+                taken.append(leaves)
+        else:
+            taken = [to(ins.target)]
+        nodes[address] = (uses, defs, [slot] + ([after] if ins.is_likely else []), False)
+        nodes[slot] = (*effects(_decode(image, base, address + 4)), taken, False)
+
+    for low, high in ranges:
+        address = low
+        while address < high:                    # a slot is run by itself only if jumped to
+            add(address)
+            address += 8 if ("slot", address + 4) in nodes else 4
+    ahead = [a for node in list(nodes.values()) for a in node[2]]
+    beyond = 0
+    while ahead:
+        address = ahead.pop()
+        if address in nodes or not isinstance(address, int):
+            continue
+        if beyond == _BEYOND or not held_in(address):
+            nodes[address] = (0, 0, [], False)
+            continue
+        beyond += 1
+        known = set(nodes)
+        add(address)
+        ahead += [a for key in set(nodes) - known for a in nodes[key][2]]
+    return nodes
+
+
+# As much code outside a function's known pieces is followed (what is not code
+# would lead anywhere).
+_BEYOND = 2048
 
 
 def _live_after(nodes, order):
     """A function giving what is read after a node: in the low lane as it is, in
-    the high one had the function's own result a reader. (A call clobbers both
-    registers here; what a callee leaves alone, `lost` below puts through.)"""
+    the high one had the function's own result a reader."""
     live = dict.fromkeys(nodes, 0)
 
     def after(key):
@@ -164,7 +297,7 @@ def _live_after(nodes, order):
         for key in order:
             uses, defs, _successors, is_call = nodes[key]
             if is_call:
-                uses, defs = 0, RESULT | RESULT << LANE
+                uses = 0
             value = uses | after(key) & ~defs
             if value != live[key]:
                 live[key] = value
@@ -344,13 +477,21 @@ def wanted(programs, jobs: int = 1) -> dict:
 
 def _part(program: Program) -> tuple:
     """(sites_of, {own function: which of $v0 and $f0 it keeps})."""
-    whole = callfacts.with_externals(program.database)
+    keeps = kept_by(program)
     own = {f["addr"] for f in program.database["functions"]}
-    keeps = {a: V0 for a in calls.v0_preserving(whole, program.image, program.base) if a in own}
+    return sites_of(program, keeps), {a: m for a, m in keeps.items() if a in own}
+
+
+def kept_by(program: Program) -> dict:
+    """{function: which of $v0 and $f0 it leaves as they were}. (Not
+    calls.v0_preserving: that reads the body alone, not the pieces out of line.)"""
+    whole = callfacts.with_externals(program.database)
+    keeps = {a: V0 for a in calls.preserved_registers(whole, program.image, program.base,
+                                                      frozenset((2,)))}
     for a, registers in calls.preserved_floats(whole, program.image, program.base).items():
-        if 0 in registers and a in own:
+        if 0 in registers:
             keeps[a] = keeps.get(a, 0) | F0
-    return sites_of(program), keeps
+    return keeps
 
 
 # ---- a game's files ------------------------------------------------------------
