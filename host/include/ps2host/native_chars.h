@@ -90,6 +90,15 @@ inline bool Blended(const float* h) {
     return (first >> 16) & 1;
 }
 
+// A vertex of a mesh with both kinds: this bit in its first matrix's address says it is a blended one, whatever the
+// header says (a whole mesh drawn at once; a batch's own vertices have the header's bit).
+constexpr std::uint32_t kVertexBlended = 0x80000000u;
+inline bool Blended(const float* h, const float* q) {
+    std::uint32_t first;
+    std::memcpy(&first, q + 12, 4);
+    return Blended(h) || (first & kVertexBlended) != 0;
+}
+
 // The place and its guard band alone (the triangles' test), or everything (`full`), from the place's matrix rows
 // `m` (four, each four lanes) and the normal's `nm` (three); `normalise`: the normal made unit length (RSQRT).
 inline void MakeWith(const float* h, const float* pos, const float* nrm, const float* tx, const float (*m)[4],
@@ -237,7 +246,7 @@ inline __m128 PlaceOf(const float* h, const float* q) {
     std::memcpy(idx, q + 12, 16);
     auto row = [&](std::uint32_t address, int r) { return _mm_loadu_ps(h + (kRows + (address - first) + r) * 4); };
     __m128 m[4];
-    if (Blended(h)) {
+    if (Blended(h, q)) {
         const __m128 wx = _mm_set1_ps(q[16]), wy = _mm_set1_ps(q[17]), wz = _mm_set1_ps(q[18]), ww = _mm_set1_ps(q[19]);
         for (int r = 0; r < 4; ++r) {
             const __m128 a = _mm_mul_ps(row(idx[0] & 0xFFFF, r), wx);
@@ -295,7 +304,7 @@ inline bool FacesAway(const float* a, const float* b, const float* c, float sign
 inline void MakeVertex(const float* h, const float* q, bool full, Vertex* out) {
     std::uint32_t idx[4];
     std::memcpy(idx, q + 12, 16);
-    if (Blended(h)) MakeBlended(h, q, q + 4, q + 8, idx, q + 16, full, out);
+    if (Blended(h, q)) MakeBlended(h, q, q + 4, q + 8, idx, q + 16, full, out);
     else Make(h, q, q + 4, q + 8, idx[0] & 0xFFFF, idx[1] & 0xFFFF, full, out);
 }
 

@@ -30,8 +30,8 @@ struct Image {
 void PutImage(std::shared_ptr<const Image> image);
 std::shared_ptr<const Image> FindImage(std::uint64_t key);
 
-/* A draw's material: the last words of a room mesh's payload with flag
-   kPayloadMaterial. The fields that select a fixed function of the GS's are
+/* A draw's material: the last words of a room's or a character's mesh's
+   payload with flag kPayloadMaterial. The fields that select a fixed function of the GS's are
    in its registers' form, as the renderer's pipelines are made from them. */
 struct Material {
     std::uint64_t image = 0;        // Image::key
@@ -44,6 +44,10 @@ struct Material {
     std::uint32_t log2_width = 0, log2_height = 0;
 };
 constexpr std::uint32_t kPayloadMaterial = 0x400;
+/* With the characters' flag (0x100): the mesh is uploaded with triangles of
+   its own - the upload is {quadwords, indices, the quadwords, the indices} -
+   and a draw with no indices draws those. */
+constexpr std::uint32_t kPayloadMeshIndices = 0x800;
 constexpr std::uint32_t kMaterialWords = sizeof(Material) / 4;
 static_assert(sizeof(Material) == 56);
 

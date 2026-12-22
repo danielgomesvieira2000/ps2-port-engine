@@ -39,12 +39,13 @@ u64 WorkKey(const std::vector<Code>& codes, u32 first, u32 end) {
     u32 last = end;
     for (u32 j = first; j < end; ++j) {
         const u32 cmd = (codes[j].code >> 24) & 0x7F;
-        if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17) last = j + 1;
+        if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17 || cmd == 0x07) last = j + 1;
     }
     u64 key = 1469598103934665603ull;
     for (u32 j = first; j < last; ++j) {
         const u32 code = codes[j].code, cmd = (code >> 24) & 0x7F;
-        if (Unpack(code) || cmd == 0x01 || cmd == 0x14 || cmd == 0x15 || cmd == 0x17) key = (key ^ code) * 1099511628211ull;
+        if (Unpack(code) || cmd == 0x01 || cmd == 0x14 || cmd == 0x15 || cmd == 0x17 || cmd == 0x07)
+            key = (key ^ code) * 1099511628211ull;
     }
     return key;
 }
@@ -105,7 +106,8 @@ void Split(const std::vector<Code>& codes, int address, std::vector<Segment>& se
             first = j;
             key = 1469598103934665603ull;
         }
-        key = (key ^ code) * 1099511628211ull;
+        // (a NOP's low bits: a port's data for the MARK after it, another each step - VifStream::on_mark)
+        key = (key ^ (((code >> 24) & 0x7F) == 0 ? code & 0xFF000000u : code)) * 1099511628211ull;
     }
     if (first < codes.size()) segments.push_back({key, first, u32(codes.size()), WorkKey(codes, first, u32(codes.size()))});
 }

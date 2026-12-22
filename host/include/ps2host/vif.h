@@ -39,6 +39,13 @@ public:
     std::function<void(const std::uint32_t* words, std::uint32_t count, std::uint32_t from)> on_direct_block;
     /* Commands worth seeing in a trace (FLUSHA), when set. */
     std::function<void(const char* what)> on_trace;
+    /* A port's own work in its place in the stream: called at each MARK (which
+       nothing else here heeds) with the code's low 24 bits, and those of a NOP
+       just before it (0: none). A port puts a MARK where a thing's packets
+       were, to draw the thing itself; the MARK's bits say which thing (they
+       count in a display list's keys, display_list.cpp), the NOP's are its own
+       (they do not). */
+    std::function<void(std::uint32_t mark, std::uint32_t data)> on_mark;
 
     /* The next 32-bit word of the stream, from the FIFO or a DMA transfer. */
     void Word(std::uint32_t word);
@@ -63,6 +70,7 @@ private:
     std::uint32_t data_index_ = 0;  /* words of the current command's data so far */
     std::uint32_t mpg_address_ = 0;
     std::uint32_t end_pc_ = 0;      /* where MSCNT continues */
+    std::uint32_t nop_ = 0;         /* the last code's low 24 bits, if it was a NOP (on_mark) */
     struct Unpack {
         std::uint32_t address = 0, format = 0, num = 0, written = 0;
         bool masked = false, unsigned_ = false;

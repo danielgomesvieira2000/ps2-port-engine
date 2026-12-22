@@ -1487,6 +1487,7 @@ struct NativeDraw {
     const scene::Material* material = nullptr;      // the game's own (scene_draw.h), not the registers'
 };
 NativeDraw* g_native = nullptr;
+const scene::Material* g_declined_material = nullptr;   // a native draw's, its triangles made on the CPU (OnNative)
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
 bool g_enhanced_drawn = false;          // ...and their enhanced draws (DrawsEnhancedMeshes)
 std::unordered_set<u64> g_meshes;       // the meshes the renderer holds (UploadMesh), by key
@@ -1534,8 +1535,10 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
     mc.program = rw ? ps2gpu::GsRenderer::kMeshRenderWare : ps2gpu::GsRenderer::kMeshCharacters;
     mc.header = header.data();
     mc.header_floats = header.size();
-    mc.indices = n.words + 7 + quads * 4;
-    mc.index_count = indices;
+    if (indices || !(n.words[0] & scene::kPayloadMeshIndices)) {       // (else the mesh's own)
+        mc.indices = n.words + 7 + quads * 4;
+        mc.index_count = indices;
+    }
     ++g_draws;
     s.renderer->DrawMeshWith(state, key, mc);
     return true;
@@ -2292,8 +2295,9 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         }
         if (!state.texture_target) {
             if (s.primary) {
-                state.texture = g_native && g_native->material
-                                    ? SceneTextureFor(s, g_native->material->image, auto_levels)
+                const scene::Material* material = g_native ? g_native->material : g_declined_material;
+                state.texture = material
+                                    ? SceneTextureFor(s, material->image, auto_levels)
                                     : CachedTexture(s, c, call.texa, tw, th, auto_levels);
             } else {
                 // Decoded again when the texture's registers change, local memory
@@ -2546,6 +2550,7 @@ struct NativeVerify {
     std::vector<gs::Vertex> made, held;     // three a triangle
     std::unordered_map<u64, std::vector<u32>> meshes;   // the payloads' quadwords and indices, by key (kept always:
                                                         // a draw declined with no packet after it is drawn from them)
+    std::unordered_map<u64, std::vector<u32>> indices;  // a character's mesh's own triangles (kPayloadMeshIndices)
     u64 batches = 0, differ = 0, triangles = 0;
     bool open = false;
 };
@@ -2815,7 +2820,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     gs::Gs::NativeCall call = given;
     scene::Material material;
     bool own_material = false;
-    if ((call.words[0] & scene::kPayloadMaterial) && !(call.words[0] & 0x100) &&
+    if ((call.words[0] & scene::kPayloadMaterial) && !(call.words[0] & 0x200) &&
         call.count >= kNativeHead + scene::kMaterialWords) {
         call.count -= scene::kMaterialWords;
         std::memcpy(&material, call.words + call.count, sizeof material);
@@ -2846,7 +2851,15 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         // The characters': their vertices uploaded (no indices of their own: each draw's).
         const u32 quads = call.words[5], indices = call.words[6];
         const u32 at = 7 + quads * 4 + indices;
-        if ((flags & 1) && call.count >= at + 1 && !g_meshes.count(key)) {
+        if ((flags & 1) && (flags & scene::kPayloadMeshIndices)) {
+            if (call.count >= at + 2 && !g_meshes.count(key)) {
+                const u32 vertices = call.words[at], own = call.words[at + 1];
+                if (call.count >= at + 2 + vertices * 4 + own) {
+                    s.renderer->UploadMesh(key, call.words + at + 2, vertices, call.words + at + 2 + vertices * 4, own);
+                    g_meshes.insert(key);
+                }
+            }
+        } else if ((flags & 1) && call.count >= at + 1 && !g_meshes.count(key)) {
             const u32 vertices = call.words[at];
             if (call.count >= at + 1 + vertices * 4) {
                 s.renderer->UploadMesh(key, call.words + at + 1, vertices, nullptr, 0);
@@ -2881,10 +2894,17 @@ bool OnNative(const gs::Gs::NativeCall& given) {
             const bool chars = (flags & 0x100) != 0;
             for (auto it = nv.meshes.begin(); it != nv.meshes.end();)
                 it = (((it->first >> 63) != 0) == chars) ? nv.meshes.erase(it) : std::next(it);
+            if (chars) nv.indices.clear();
         }
         if ((flags & 1) && (flags & 0x100)) {
             const u32 quads = call.words[5], indices = call.words[6], at = 7 + quads * 4 + indices;
-            if (call.count >= at + 1 && call.count >= at + 1 + call.words[at] * 4)
+            if (flags & scene::kPayloadMeshIndices) {
+                if (call.count >= at + 2 && call.count >= at + 2 + call.words[at] * 4 + call.words[at + 1]) {
+                    const u32* own = call.words + at + 2 + call.words[at] * 4;
+                    nv.meshes[key].assign(call.words + at + 2, own);
+                    nv.indices[key].assign(own, own + call.words[at + 1]);
+                }
+            } else if (call.count >= at + 1 && call.count >= at + 1 + call.words[at] * 4)
                 nv.meshes[key].assign(call.words + at + 1, call.words + at + 1 + call.words[at] * 4);
         }
         if ((flags & 1) && !(flags & 0x100) && call.count >= kNativeHead + 2) {
@@ -2901,12 +2921,15 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         _MM_SET_ROUNDING_MODE(mode);
     }
     NativeDraw draw{call.words, call.count, call.ofx, call.ofy, false};
+    // The state its triangles are drawn in where the CPU makes them: the material's own, as the mesh's draw has it.
+    const gs::Context* drawn_in = call.context;
+    u64 drawn_fogcol = call.fogcol;
+    struct Declined {
+        ~Declined() { g_declined_material = nullptr; }
+    } declined;
     // PS2HOST_NATIVE_FALLBACK=1 (a test): every native draw with no packet after it drawn from the CPU's copy alone.
     static const bool force_fallback = std::getenv("PS2HOST_NATIVE_FALLBACK") != nullptr;
-    if (!(force_fallback && no_packet)) {
-        g_native = &draw;
-        const gs::Context* context = call.context;
-        u64 fogcol = call.fogcol;
+    {
         if (own_material) {
             // The context as the material has it - the frame, the scissor, the depth buffer's place the GS's. (TBP0
             // where no target is; the image's key where OnDraw's fast path looks for a change.)
@@ -2920,13 +2943,17 @@ bool OnNative(const gs::Gs::NativeCall& given) {
             own.zbuf = (own.zbuf & ~(1ull << 32)) | (material.depth_write ? 0 : 1ull << 32);
             own.miptbp1 = material.image;
             own.miptbp2 = 0;
-            fogcol = material.fog_colour;
-            context = &own;
+            drawn_fogcol = material.fog_colour;
+            drawn_in = &own;
             draw.material = &material;
         }
-        OnDraw(gs::Gs::DrawCall{call.prim, context, call.texa, v, 3, fogcol, call.pabe, ~0ull - ++generation});
-        g_native = nullptr;
+        if (!(force_fallback && no_packet)) {
+            g_native = &draw;
+            OnDraw(gs::Gs::DrawCall{call.prim, drawn_in, call.texa, v, 3, drawn_fogcol, call.pabe, ~0ull - ++generation});
+            g_native = nullptr;
+        }
     }
+    g_declined_material = draw.material;
     if (no_packet && (flags & 0x200) && !draw.drawn) {
         // RenderWare's declined: its triangles made on the CPU (rw_native.h, the shader's twin).
         static std::vector<gs::Vertex> tris;
@@ -2972,6 +2999,11 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         if (found != TheVerify().meshes.end()) {
             const float* h = reinterpret_cast<const float*>(call.words + 7);
             const u32* index = call.words + 7 + quads * 4;
+            u32 triangles = indices;
+            if (!indices && (flags & scene::kPayloadMeshIndices)) {
+                const std::vector<u32>& own = TheVerify().indices[key];
+                index = own.data(), triangles = u32(own.size());
+            }
             const std::vector<u32>& m = found->second;
             const unsigned mode = _MM_GET_ROUNDING_MODE();
             _MM_SET_ROUNDING_MODE(_MM_ROUND_TOWARD_ZERO);
@@ -3001,12 +3033,12 @@ bool OnNative(const gs::Gs::NativeCall& given) {
                 v.fog = u8((xyzf[3] >> 4) & 0xFF);
                 return v;
             };
-            for (u32 i = 0; i + 2 < indices; i += 3)
+            for (u32 i = 0; i + 2 < triangles; i += 3)
                 for (int j = 0; j < 3; ++j) tris.push_back(vertex(index[i + j]));
             _MM_SET_ROUNDING_MODE(mode);
         }
         for (size_t i = 0; i + 2 < tris.size(); i += 3)
-            OnDraw(gs::Gs::DrawCall{call.prim, call.context, call.texa, &tris[i], 3, call.fogcol, call.pabe,
+            OnDraw(gs::Gs::DrawCall{call.prim, drawn_in, call.texa, &tris[i], 3, drawn_fogcol, call.pabe,
                                     ~0ull - ++generation});
         draw.drawn = true;
     } else if (!draw.drawn && no_packet) {
@@ -3018,7 +3050,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         MeshTriangles(call.words, call.count, call.ofx, call.ofy, &tris, &open);
         _MM_SET_ROUNDING_MODE(mode);
         for (size_t i = 0; i + 2 < tris.size(); i += 3)
-            OnDraw(gs::Gs::DrawCall{call.prim, call.context, call.texa, &tris[i], 3, call.fogcol, call.pabe,
+            OnDraw(gs::Gs::DrawCall{call.prim, drawn_in, call.texa, &tris[i], 3, drawn_fogcol, call.pabe,
                                     ~0ull - ++generation});
         draw.drawn = true;
         static u64 fallbacks = 0;

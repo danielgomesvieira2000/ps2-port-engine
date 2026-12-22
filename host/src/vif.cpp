@@ -360,6 +360,8 @@ void VifStream::Word(std::uint32_t word) {
     ++by_command_[command];
     const std::uint32_t num = (word >> 16) & 0xFF;
     const std::uint32_t immediate = word & 0xFFFF;
+    const std::uint32_t nop = nop_;
+    nop_ = command == 0 ? word & 0xFFFFFF : 0;
     if (command >= 0x60) {
         Unpack& u = unpack_;
         u.format = command & 0xF;
@@ -393,6 +395,9 @@ void VifStream::Word(std::uint32_t word) {
         case 0x06:                                          // MSKPATH3
             if (on_mask_path3) on_mask_path3((immediate & 0x8000) != 0);
             break;
+        case 0x07:                                          // MARK: a port's own work, here in the stream
+            if (on_mark) on_mark(word & 0xFFFFFF, nop);
+            break;
         case 0x14: case 0x15: Start(immediate * 8); break;  // MSCAL, MSCALF
         case 0x17: Start(end_pc_); break;                   // MSCNT
         case 0x20: pending_ = 1; data_ = Data::Mask; break; // STMASK
@@ -410,7 +415,7 @@ void VifStream::Word(std::uint32_t word) {
         case 0x13:                                          // FLUSHA: nothing waits here either
             if (on_trace) on_trace("FLUSHA");
             break;
-        default: break;                                     // NOP, MARK, FLUSH*: nothing waits
+        default: break;                                     // NOP, FLUSH*: nothing waits
     }
 }
 

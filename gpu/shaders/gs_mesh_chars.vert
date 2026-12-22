@@ -104,7 +104,8 @@ void main() {
     const vec4 nrm = mesh.quad[at + 1u];
     const vec4 tx = mesh.quad[at + 2u];
     const uvec4 matrices = floatBitsToUint(mesh.quad[at + 3u]);
-    const bool blended = ((floatBitsToUint(header.misc.z) >> 16) & 1u) != 0u;
+    // (the batch's, or - a whole mesh of both kinds - the vertex's own: native_chars.h's kVertexBlended)
+    const bool blended = ((floatBitsToUint(header.misc.z) >> 16) & 1u) != 0u || (matrices.x >> 31) != 0u;
 #ifdef GENERATED
     if (!blended) {
         uint o[11];
