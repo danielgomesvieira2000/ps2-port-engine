@@ -232,7 +232,8 @@ void ScrewAt(const ListBlendPlan& plan, float t, float* out) {
 bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, const std::vector<u32>& b,
                   const std::vector<Code>& cb, const Segment& s, const ListBlendOptions& o, ListBlendPlan& plan) {
     plan.cameras.clear();
-    const bool known = !o.cameras_known.empty() && o.cameras_known.size() == o.world_cameras.size();
+    const bool known = !o.cameras_known.empty() && o.cameras_known.size() >= o.world_cameras.size();
+    plan.known_only = known ? u32(o.cameras_known.size() - o.world_cameras.size()) : 0;
     for (size_t c = 0; known && c < o.cameras_known.size(); ++c) {
         ListBlendPlan::Camera cam;
         std::memcpy(cam.a, o.cameras_known[c].a, sizeof cam.a);
@@ -473,6 +474,7 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
         int camera = -1;
         float best_a[4], best_b[4];
         for (size_t c = 0; c < from.cameras.size(); ++c) {
+            if (c != heading && c + from.known_only + (from.heading ? 1 : 0) >= from.cameras.size()) continue;
             float wa[4], wb[4];
             MatVec(from.cameras[c].inverse_a, ma, wa);
             MatVec(from.cameras[c].inverse_b, mb, wb);
@@ -598,18 +600,21 @@ bool WorldPlaced(const std::vector<u32>& a, const Code* x, const std::vector<u32
     const size_t start = plan.world.size();
     rows.assign(y.words / 4, 0);
     bool held = false;
+    const size_t cameras = t_world->cameras.size() - (t_world->heading ? 1 : 0);
     for (const ListBlendOptions::PlacedRows& p : o.placed_rows) {
-        if (p.words != y.words || p.camera >= t_world->cameras.size() || (p.first_row + 4) * 4 > y.words) continue;
+        if (p.words != y.words || p.camera >= cameras || (p.first_row + p.rows) * 4 > y.words) continue;
         const ListBlendPlan::Camera& camera = t_world->cameras[p.camera];
         ListBlendPlan::WorldRow w[4];
-        bool ok = true;
-        for (u32 r = 0; r < 4 && ok; ++r) {
+        bool ok = true, any = false;
+        const u32 count = std::min(p.rows, 4u);
+        for (u32 r = 0; r < count && ok; ++r) {
             float ma[4], mb[4];
             for (u32 k = 0; k < 4; ++k) {
                 mb[k] = Float(b[y.at + 1 + 4 * (p.first_row + r) + k]);
                 ma[k] = x ? Float(a[x->at + 1 + 4 * (p.first_row + r) + k]) : 0.0f;
                 // (not Plausible's: a lane of an axis passing through 0 as the camera turns is as small as it comes)
                 ok &= std::fabs(ma[k]) < 1e9f && std::fabs(mb[k]) < 1e9f;
+                any |= mb[k] != 0.0f;
             }
             w[r].at = y.at + 1 + 4 * (p.first_row + r);
             w[r].camera = p.camera;
@@ -620,17 +625,18 @@ bool WorldPlaced(const std::vector<u32>& a, const Code* x, const std::vector<u32
             const float want = r == 3 ? 1.0f : 0.0f;
             for (const float* v : {w[r].a, w[r].b}) ok &= std::fabs(v[3] - want) < 2e-2f;
         }
+        if (p.some && (!ok || !any)) continue;
         if (!ok) {
             plan.world.resize(start);
             rows.assign(y.words / 4, 0);
             return false;
         }
-        if (x) {
+        if (x && count == 4) {
             float d = 0.0f;
             for (int k = 0; k < 3; ++k) d += (w[3].b[k] - w[3].a[k]) * (w[3].b[k] - w[3].a[k]);
             if (d > o.placed_most * o.placed_most) held = true;
         }
-        for (u32 r = 0; r < 4; ++r) {
+        for (u32 r = 0; r < count; ++r) {
             plan.world.push_back(w[r]);
             rows[p.first_row + r] = 1;
         }
@@ -1154,6 +1160,7 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
         plan.heading = o.world_from->heading;
         plan.placed = o.world_from->placed;
         plan.straight = o.world_from->straight;
+        plan.known_only = o.world_from->known_only;
         std::memcpy(plan.eye_a, o.world_from->eye_a, sizeof plan.eye_a);
         std::memcpy(plan.eye_b, o.world_from->eye_b, sizeof plan.eye_b);
         plan.heading_a = o.world_from->heading_a;

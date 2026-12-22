@@ -175,6 +175,8 @@ struct ListBlendOptions {
     // they are its thing's matrix times them, and a thing that moves there -
     // the first of the zoo's street began to turn - is taken for the camera
     // moving: everything shown a little beside its way, unevenly. Empty: read.
+    // More of them than `world_cameras`: cameras of placed_rows' alone (the
+    // view, for matrices without a projection), no row guessed to be theirs.
     struct KnownCamera {
         float a[16], b[16];
     };
@@ -206,8 +208,12 @@ struct ListBlendOptions {
     // alone, and a named thing the older step had not (or had more than
     // `placed_most` away: put elsewhere, not moved) is held where the newer
     // step has it in the world, the camera's move between the steps its own.
+    // `rows` 3: axes alone (a matrix's turn). `some`: one of many (a
+    // character's bones), left as any row where there is no matrix in it.
     struct PlacedRows {
         u32 words, first_row, camera;
+        u32 rows = 4;
+        bool some = false;
     };
     std::vector<PlacedRows> placed_rows;
     float placed_most = 200.0f;
@@ -288,6 +294,7 @@ struct ListBlendPlan {
     // player as it aims turned about an axis far away, its place swung on a
     // wide arc through the player's body between steps.
     bool straight = false;
+    u32 known_only = 0;     // of `cameras`, those after the ones read (ListBlendOptions::cameras_known)
     std::vector<Camera> cameras;
     float axis[3] = {0, 0, 1}, point[3] = {0, 0, 0}, angle = 0.0f, slide = 0.0f, move[3] = {0, 0, 0};
     struct WorldRow {
