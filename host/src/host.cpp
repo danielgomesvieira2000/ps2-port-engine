@@ -542,6 +542,20 @@ void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function,
     for (CachedCall& line : g_call_cache) line = CachedCall{};
 }
 
+GuestFunction FunctionInOverlay(const char* overlay, u32 address) {
+    const auto mine = g_overlay_overrides.find({overlay, address});
+    if (mine != g_overlay_overrides.end()) return mine->second.function;
+    for (std::size_t i = 0; i < g_overlay_count; ++i) {
+        const OverlayEntry& o = g_overlays[i];
+        if (std::strcmp(o.name, overlay) != 0) continue;
+        const FunctionEntry* end = o.table + o.count;
+        const FunctionEntry* at = std::lower_bound(
+            o.table, end, address, [](const FunctionEntry& e, u32 a) { return e.address < a; });
+        if (at != end && at->address == address) return at->function;
+    }
+    return nullptr;
+}
+
 const char* FunctionName(u32 address) {
     const FunctionEntry* entry = Find(address);
     return entry ? entry->name : nullptr;

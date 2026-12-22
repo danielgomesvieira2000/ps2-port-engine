@@ -12,7 +12,10 @@
  * list's segments is matched with one of the older list's of the same VIF
  * codes - the one in its place, or, where the game drew its things in another
  * order (two billboards that traded places), the one whose first values are
- * nearest. In a matched pair the UNPACK data (not those to the double buffer,
+ * nearest. A segment with a MARK in it is the thing the MARK names (a port's
+ * own number for it, VifStream::on_mark's word) and is matched with that one
+ * alone, wherever it is in the older list: two things alike - the same model
+ * drawn twice - are never taken for each other. In a matched pair the UNPACK data (not those to the double buffer,
  * FLG: a batch's own, read as more than coordinates) that are plausible
  * floats (0, or 1e-6 to 1e9 either way - a projection's translations reach
  * 2e7: a GIF tag, a count, a colour read as a far smaller or odd float) and
@@ -167,6 +170,17 @@ struct ListBlendOptions {
     // too, where C_a^-1 C_b was no turn and the step a cut. -1: the cameras'
     // move as they are (a zoom no world).
     int world_view = -1;
+    // The cameras themselves in the two steps, as `world_cameras` (a: the
+    // older step's), where the port knows them: read from the camera segment
+    // they are its thing's matrix times them, and a thing that moves there -
+    // the first of the zoo's street began to turn - is taken for the camera
+    // moving: everything shown a little beside its way, unevenly. Empty: read.
+    // More of them than `world_cameras`: cameras of placed_rows' alone (the
+    // view, for matrices without a projection), no row guessed to be theirs.
+    struct KnownCamera {
+        float a[16], b[16];
+    };
+    std::vector<KnownCamera> cameras_known;
     // With world_view: one more camera, the view's heading alone - a turn
     // about the world's y by the view's forward's bearing, no tilt, no move.
     // Outbreak's characters' bones (992-word headers, rows 24 on) are in a
@@ -185,6 +199,24 @@ struct ListBlendOptions {
     // wrong camera's threw a thing across the picture - and in a line its
     // small move is right. A slow mouse turn is ~0.24, a fast one past 1.
     float world_least = 0.02f;
+    // Where a thing named by a port (a MARK in it: its own identity, the same
+    // each step and no other thing's) has its matrix in its first UNPACK of
+    // floats, by that one's words: 4 rows from `first_row`, seen through the
+    // camera `camera` (of world_cameras). Known so, they are blended in the
+    // world whatever the rows did (a turn's jump, a light's row beside them
+    // that fits no camera), what else of the thing jumps steps by its row
+    // alone, and a named thing the older step had not (or had more than
+    // `placed_most` away: put elsewhere, not moved) is held where the newer
+    // step has it in the world, the camera's move between the steps its own.
+    // `rows` 3: axes alone (a matrix's turn). `some`: one of many (a
+    // character's bones), left as any row where there is no matrix in it.
+    struct PlacedRows {
+        u32 words, first_row, camera;
+        u32 rows = 4;
+        bool some = false;
+    };
+    std::vector<PlacedRows> placed_rows;
+    float placed_most = 200.0f;
 };
 
 struct ListBlend {
@@ -262,6 +294,7 @@ struct ListBlendPlan {
     // player as it aims turned about an axis far away, its place swung on a
     // wide arc through the player's body between steps.
     bool straight = false;
+    u32 known_only = 0;     // of `cameras`, those after the ones read (ListBlendOptions::cameras_known)
     std::vector<Camera> cameras;
     float axis[3] = {0, 0, 1}, point[3] = {0, 0, 0}, angle = 0.0f, slide = 0.0f, move[3] = {0, 0, 0};
     struct WorldRow {
