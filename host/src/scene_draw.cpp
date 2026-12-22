@@ -1,0 +1,61 @@
+// A game's own images for its native draws (scene_draw.h): the table between
+// the port, which makes them on the EE's thread, and the bridge, which uploads
+// them on the GS's as they are first drawn.
+
+#include "ps2host/scene_draw.h"
+
+#include <mutex>
+#include <unordered_map>
+
+#include "ps2host/texture_pack.h"
+
+namespace ps2host::scene {
+namespace {
+
+std::mutex g_lock;
+struct Held {
+    std::shared_ptr<const Image> image;
+    std::uint64_t used = 0;
+};
+std::unordered_map<std::uint64_t, Held> g_images;
+std::uint64_t g_uses = 0, g_bytes = 0;
+constexpr std::uint64_t kIdleBytes = std::uint64_t(128) << 20;
+
+/* The images nothing but this table holds, the least recently used first,
+   until the table is back under its share. */
+void Trim() {
+    while (g_bytes > kIdleBytes) {
+        auto oldest = g_images.end();
+        for (auto it = g_images.begin(); it != g_images.end(); ++it)
+            if (it->second.image.use_count() == 1 && (oldest == g_images.end() || it->second.used < oldest->second.used))
+                oldest = it;
+        if (oldest == g_images.end()) return;
+        g_bytes -= oldest->second.image->rgba.size() * 4;
+        g_images.erase(oldest);
+    }
+}
+
+}  // namespace
+
+void PutImage(std::shared_ptr<const Image> image) {
+    if (!image || !image->key) return;
+    std::lock_guard<std::mutex> hold(g_lock);
+    Held& h = g_images[image->key];
+    h.used = ++g_uses;
+    if (h.image) return;                    // (the same key: the same pixels)
+    g_bytes += image->rgba.size() * 4;
+    h.image = std::move(image);
+    Trim();
+}
+
+std::shared_ptr<const Image> FindImage(std::uint64_t key) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    auto found = g_images.find(key);
+    if (found == g_images.end()) return nullptr;
+    found->second.used = ++g_uses;
+    return found->second.image;
+}
+
+bool ImagesReplaced() { return texture_pack::Active(); }
+
+}  // namespace ps2host::scene

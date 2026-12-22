@@ -1,0 +1,54 @@
+#pragma once
+/*
+ * A game's own images and materials for its native draws (a port's native
+ * renderer; Outbreak File #2's docs/native/RENDERER.md, section 14): a mesh
+ * drawn natively (gs::Gs::Native, GsNative) can carry the material the game's
+ * state means - the image from the game's memory, how it is sampled, blended,
+ * tested - instead of taking the GS's registers at that point of the stream.
+ * What stays the GS's while packets draw beside it: the target, the scissor,
+ * the depth buffer's place.
+ */
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace ps2host::scene {
+
+/* An image as it is sampled: RGBA (alpha as the GS has it: 0x80 is 1.0), its
+   levels one below another at the left edge (level n below level n-1: the
+   renderer's layout, gs.frag's Texel). Named by its contents: the same key,
+   the same pixels, for good. */
+struct Image {
+    std::uint64_t key = 0;          // not 0
+    std::uint32_t width = 0, height = 0, levels = 1;
+    std::vector<std::uint32_t> rgba;        // width x (the levels' heights in all)
+};
+/* The image known to the renderer from now on. Any thread. Kept while anything
+   else holds it, and after that until images nothing else holds take more
+   than 128 MB. */
+void PutImage(std::shared_ptr<const Image> image);
+std::shared_ptr<const Image> FindImage(std::uint64_t key);
+
+/* A draw's material: the last words of a room mesh's payload with flag
+   kPayloadMaterial. The fields that select a fixed function of the GS's are
+   in its registers' form, as the renderer's pipelines are made from them. */
+struct Material {
+    std::uint64_t image = 0;        // Image::key
+    std::uint64_t sampler = 0;      // TEX1: the filters, the levels, L and K
+    std::uint64_t wrap = 0;         // CLAMP: repeat, clamp or a region, each way
+    std::uint64_t blend = 0;        // ALPHA: (A - B) * C + D, FIX
+    std::uint64_t test = 0;         // TEST: the alpha test, the depth test
+    std::uint32_t fog_colour = 0;   // R, G, B in bytes 0-2
+    std::uint32_t depth_write = 0;
+    std::uint32_t log2_width = 0, log2_height = 0;
+};
+constexpr std::uint32_t kPayloadMaterial = 0x400;
+constexpr std::uint32_t kMaterialWords = sizeof(Material) / 4;
+static_assert(sizeof(Material) == 56);
+
+/* Whether a texture pack (or a port's replacements) could replace an image:
+   then the GS's textures, by their names, are the ones to draw. */
+bool ImagesReplaced();
+
+}  // namespace ps2host::scene

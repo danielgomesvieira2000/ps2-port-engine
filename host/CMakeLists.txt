@@ -113,7 +113,7 @@ foreach(entry
     endif()
 endforeach()
 target_include_directories(ps2host PRIVATE ${third_party_dir})
-target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/texture_pack.cpp)
+target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/texture_pack.cpp ${CMAKE_CURRENT_LIST_DIR}/src/scene_draw.cpp)
 include(${CMAKE_CURRENT_LIST_DIR}/av1_opus.cmake)
 
 # The window through SDL3 and Vulkan (engine/gpu), with GDI as the fallback.

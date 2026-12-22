@@ -77,6 +77,7 @@
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
 #include "ps2host/texture_pack.h"
+#include "ps2host/scene_draw.h"
 
 #if PS2HOST_VULKAN
 #include "ps2gpu/display.h"
@@ -339,6 +340,15 @@ struct Bridge {
         }
     }
     u64 next_texture = 1;
+    // The images of the game's own that native draws name (scene_draw.h), as
+    // the renderer has them: by the image's key and the levels made for it.
+    struct SceneTexture {
+        u64 renderer_key = 0, bytes = 0;
+        std::list<u64>::iterator lru;
+    };
+    std::unordered_map<u64, SceneTexture> scene_textures;
+    std::list<u64> scene_lru;       // most recent first
+    u64 scene_bytes = 0, scene_uploads = 0;
     u64 serial = 0;                 // counts GPU draws, so a texture knows if one went over it
     // Bumped when an image starts holding drawing memory lacks, or reaches
     // further: until then, an image Use has checked against the others needs
@@ -1239,6 +1249,74 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     return renderer_key;
 }
 
+/* The renderer's texture for an image of the game's own (a scene::Material's),
+   uploaded the first time it is drawn - with `auto_levels` levels made from it
+   where it has none (mipgen.comp's: the four texels above averaged, the colour
+   weighted by alpha). 0: the image not known. */
+u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
+    const u64 key = image_key ^ (auto_levels > 1 ? u64(auto_levels) * 0xD6E8FEB86659FD93ull : 0);
+    auto found = b.scene_textures.find(key);
+    if (found != b.scene_textures.end()) {
+        b.scene_lru.splice(b.scene_lru.begin(), b.scene_lru, found->second.lru);
+        return found->second.renderer_key;
+    }
+    const std::shared_ptr<const scene::Image> image = scene::FindImage(image_key);
+    if (!image || !image->width || image->rgba.size() % image->width) return 0;
+    std::vector<u32> made;
+    const std::vector<u32>* pixels = &image->rgba;
+    if (auto_levels > 1 && image->levels == 1) {
+        made = image->rgba;
+        u32 w = image->width, h = image->height;
+        std::size_t from = 0;                   // (the level above's first row)
+        for (u32 n = 1; n < auto_levels; ++n) {
+            const u32 lw = std::max(1u, w >> 1), lh = std::max(1u, h >> 1);
+            const std::size_t to = made.size() / image->width;
+            made.resize(made.size() + std::size_t(lh) * image->width, 0);
+            for (u32 y = 0; y < lh; ++y)
+                for (u32 x = 0; x < lw; ++x) {
+                    u32 weighted[3] = {}, plain[3] = {}, alpha = 0;
+                    for (u32 k = 0; k < 4; ++k) {
+                        const u32 sx = std::min(x * 2 + (k & 1), w - 1), sy = std::min(y * 2 + (k >> 1), h - 1);
+                        const u32 c = made[(from + sy) * image->width + sx], a = c >> 24;
+                        for (int l = 0; l < 3; ++l) {
+                            const u32 v = (c >> (8 * l)) & 0xFF;
+                            weighted[l] += v * a, plain[l] += v;
+                        }
+                        alpha += a;
+                    }
+                    u32 out = ((alpha + 2) / 4) << 24;
+                    for (int l = 0; l < 3; ++l)
+                        out |= (alpha ? (weighted[l] + alpha / 2) / alpha : (plain[l] + 2) / 4) << (8 * l);
+                    made[(to + y) * image->width + x] = out;
+                }
+            from = to;
+            w = lw, h = lh;
+        }
+        pixels = &made;
+    }
+    // Past its share of the renderer's budget: the least recently drawn go.
+    const u64 bytes = u64(pixels->size()) * 4;
+    const u64 share = std::max<u64>(b.renderer->TextureBudget() / 4, u64(16) << 20);
+    while (!b.scene_lru.empty() && b.scene_bytes + bytes > share) {
+        auto old = b.scene_textures.find(b.scene_lru.back());
+        b.renderer->ReleaseTexture(old->second.renderer_key);
+        b.scene_bytes -= old->second.bytes;
+        b.scene_textures.erase(old);
+        b.scene_lru.pop_back();
+        ++g_mutations;
+    }
+    Bridge::SceneTexture t;
+    t.renderer_key = b.next_texture++;
+    t.bytes = bytes;
+    b.renderer->UploadTexture(t.renderer_key, pixels->data(), image->width, u32(pixels->size() / image->width));
+    b.scene_bytes += bytes;
+    ++b.scene_uploads;
+    b.scene_lru.push_front(key);
+    t.lru = b.scene_lru.begin();
+    b.scene_textures[key] = t;
+    return t.renderer_key;
+}
+
 // ------------------------------------------------------------------ both
 
 ps2gpu::GsVertex Convert(const gs::Vertex& v, bool fst, u32 tw, u32 th) {
@@ -1406,6 +1484,7 @@ struct NativeDraw {
     bool drawn;
     bool texture_moved = false;     // its texture a target found inside another (OnDraw's t_offset: the mesh's own
                                     // coordinates know nothing of it)
+    const scene::Material* material = nullptr;      // the game's own (scene_draw.h), not the registers'
 };
 NativeDraw* g_native = nullptr;
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
@@ -2213,7 +2292,9 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         }
         if (!state.texture_target) {
             if (s.primary) {
-                state.texture = CachedTexture(s, c, call.texa, tw, th, auto_levels);
+                state.texture = g_native && g_native->material
+                                    ? SceneTextureFor(s, g_native->material->image, auto_levels)
+                                    : CachedTexture(s, c, call.texa, tw, th, auto_levels);
             } else {
                 // Decoded again when the texture's registers change, local memory
                 // is uploaded into, or a draw since went into the texture's blocks.
@@ -2660,13 +2741,93 @@ void VerifyEnd() {
                      (unsigned long long)nv.batches, (unsigned long long)nv.triangles, (unsigned long long)nv.differ);
 }
 
+/* PS2HOST_SCENE_CHECK=1: a material of the game's own set against the GS's
+   registers at its draw - what the packets beside it say - field by field,
+   and its image's texels, first and now and then, against the texture decoded
+   from local memory; counted, said every 20,000 draws and at the end. */
+void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Material& m) {
+    static const char* const kNames[] = {"image size", "sampler", "wrap", "blend", "test", "depth write", "fog colour",
+                                         "texture function"};
+    static u64 draws = 0, differ[8] = {}, images = 0, images_differ = 0, unread = 0;
+    static std::set<std::pair<u64, u64>> seen;
+    static auto say = [] {
+        std::fprintf(stderr, "[scene check] %llu draws; differing:", (unsigned long long)draws);
+        for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %s %llu,", kNames[i], (unsigned long long)differ[i]);
+        std::fprintf(stderr, " images %llu of %llu (%llu not read)\n", (unsigned long long)images_differ,
+                     (unsigned long long)images, (unsigned long long)unread);
+    };
+    static const int at_end = std::atexit([] { say(); });
+    (void)at_end;
+    const gs::Context& c = *call.context;
+    const bool textured = (call.prim >> 4) & 1, blended = (call.prim >> 6) & 1, fogged = (call.prim >> 5) & 1;
+    auto note = [&](int i, u64 mine, u64 theirs) {
+        if (mine == theirs) return;
+        if (++differ[i] <= 6)
+            std::fprintf(stderr, "[scene check] %s: the game's %llX, the GS's %llX\n", kNames[i],
+                         (unsigned long long)mine, (unsigned long long)theirs);
+    };
+    ++draws;
+    if (textured) {
+        note(0, m.log2_width | m.log2_height << 4, Bits(c.tex0, 26, 8));
+        note(1, m.sampler, c.tex1);
+        note(2, m.wrap, c.clamp);
+        note(7, 4, Bits(c.tex0, 34, 3) << 2);                // (TCC 1, TFX 0: modulate)
+    }
+    if (blended) note(3, m.blend, c.alpha);
+    note(4, m.test, c.test);
+    note(5, m.depth_write, Bits(c.zbuf, 32, 1) ? 0 : 1);
+    if (fogged) note(6, m.fog_colour, call.fogcol & 0xFFFFFF);
+    // (and again every 61st draw: local memory changes under a texture - other images, the pictures themselves)
+    if (textured && (seen.insert({m.image, c.tex0}).second || draws % 61 == 0)) {
+        const std::shared_ptr<const scene::Image> image = scene::FindImage(m.image);
+        const u32 tw = 1u << std::min(Bits(c.tex0, 26, 4), 10u), th = 1u << std::min(Bits(c.tex0, 30, 4), 10u);
+        const u64 texture = CachedTexture(s, c, call.texa, tw, th, 1);
+        std::vector<u32> pixels;
+        u32 w = 0, h = 0;
+        if (!image || !s.renderer->ReadTexture(texture, &pixels, &w, &h)) {
+            ++unread;
+        } else {
+            ++images;
+            std::size_t apart = 0, compared = std::min(pixels.size(), image->rgba.size());
+            if (w == image->width)
+                for (std::size_t i = 0; i < compared; ++i) apart += pixels[i] != image->rgba[i];
+            if (w != image->width || apart || !compared) {
+                static std::unordered_map<u64, u32> told;
+                ++images_differ;
+                if (++told[m.image] <= 3)
+                    std::fprintf(stderr, "[scene check] image %016llX (%ux%u, %u levels): %zu of %zu texels not local memory's "
+                                 "(%ux%u, tex0 %llX)\n", (unsigned long long)m.image, image->width, image->height,
+                                 image->levels, apart, compared, w, h, (unsigned long long)c.tex0);
+            }
+        }
+    }
+    if (draws % 20000 == 0) say();
+}
+
 /* A native draw (gs::Gs::Native): its meshes uploaded or released, then drawn
    through OnDraw as a primitive covering the scissor would be - the state,
    target and depth buffer made, the pages it may reach brought up to date and
    marked drawn - its renderer call the mesh's. False: not drawn (the packet's). */
-bool OnNative(const gs::Gs::NativeCall& call) {
+bool OnNative(const gs::Gs::NativeCall& given) {
     Bridge& s = *g_bridge;
-    if (!s.primary || call.count < 7) return false;
+    if (!s.primary || given.count < 7) return false;
+    // The game's own material (scene_draw.h), its words the payload's last.
+    gs::Gs::NativeCall call = given;
+    scene::Material material;
+    bool own_material = false;
+    if ((call.words[0] & scene::kPayloadMaterial) && !(call.words[0] & 0x100) &&
+        call.count >= kNativeHead + scene::kMaterialWords) {
+        call.count -= scene::kMaterialWords;
+        std::memcpy(&material, call.words + call.count, sizeof material);
+        static const bool check = std::getenv("PS2HOST_SCENE_CHECK") != nullptr;
+        if (check) CheckMaterial(s, call, material);
+        // (an image not known: drawn with the registers, as any native draw)
+        own_material = !((call.prim >> 4) & 1) || s.scene_textures.count(material.image) || scene::FindImage(material.image);
+        static u64 without = 0;
+        if (!own_material && ++without % 10000 == 1)
+            std::fprintf(stderr, "[gpu] %llu native draws whose image is not known: the GS's texture drawn\n",
+                         (unsigned long long)without);
+    }
     const u32 flags = call.words[0];
     const u64 key = u64(call.words[1]) | u64(call.words[2]) << 32;
     if (flags & 2) {
@@ -2744,7 +2905,26 @@ bool OnNative(const gs::Gs::NativeCall& call) {
     static const bool force_fallback = std::getenv("PS2HOST_NATIVE_FALLBACK") != nullptr;
     if (!(force_fallback && no_packet)) {
         g_native = &draw;
-        OnDraw(gs::Gs::DrawCall{call.prim, call.context, call.texa, v, 3, call.fogcol, call.pabe, ~0ull - ++generation});
+        const gs::Context* context = call.context;
+        u64 fogcol = call.fogcol;
+        if (own_material) {
+            // The context as the material has it - the frame, the scissor, the depth buffer's place the GS's. (TBP0
+            // where no target is; the image's key where OnDraw's fast path looks for a change.)
+            static gs::Context own;
+            own = *call.context;
+            own.tex0 = 0x3FFFull | 1ull << 14 | u64(material.log2_width) << 26 | u64(material.log2_height) << 30 | 1ull << 34;
+            own.tex1 = material.sampler;
+            own.clamp = material.wrap;
+            own.alpha = material.blend;
+            own.test = material.test;
+            own.zbuf = (own.zbuf & ~(1ull << 32)) | (material.depth_write ? 0 : 1ull << 32);
+            own.miptbp1 = material.image;
+            own.miptbp2 = 0;
+            fogcol = material.fog_colour;
+            context = &own;
+            draw.material = &material;
+        }
+        OnDraw(gs::Gs::DrawCall{call.prim, context, call.texa, v, 3, fogcol, call.pabe, ~0ull - ++generation});
         g_native = nullptr;
     }
     if (no_packet && (flags & 0x200) && !draw.drawn) {

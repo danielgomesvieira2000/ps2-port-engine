@@ -138,3 +138,16 @@ underneath.
 5. **Level C for Outbreak**: the camera at the screen's rate (mouse look
    without latency).
 6. **Movies and sound** as in the table.
+
+## A game's own images and materials
+
+A room mesh's payload can end with a material of the game's own
+(`ps2host/scene_draw.h`: flag `kPayloadMaterial`, 0x400): the image, sampler,
+wrap, blend, tests, fog colour. It is then drawn with these in place of the
+GS's registers; the target, scissor and depth buffer's place stay the GS's.
+Images are given with `scene::PutImage`, named by their contents, and uploaded
+once. An image not known: the GS's texture is drawn, as before.
+
+`PS2HOST_SCENE_CHECK=1` sets each material against the registers at its draw,
+and its image against the texture in local memory. First used by RE Outbreak
+File #2 (its docs/native/RENDERER.md, section 14).
