@@ -210,6 +210,15 @@ not each time its file is checked again. Long emits are best run as processes
 of their own with their output in a file (two runs from a session's background
 shell ended without a word).
 
+**Inputs of the game's own making.** Some functions no random input fits: one
+that walks a list to its -1 never ends on words nobody made. A game (an
+overlay) can say in `decomp/check_inputs.py` what such a function is given:
+the arguments and the bytes laid over the case's random memory, nothing else.
+The original and the decompiled form run on them, with the real callees, and
+are compared as in every other case; the verdict then says
+`[inputs of its own]`. It is the weaker check of the two: it covers only the
+shapes of input someone thought of, so it is for functions that have no other.
+
 ## Code that ran on VU0
 
 A game's matrix library is often VU0 macro code (COP2). As source it is
