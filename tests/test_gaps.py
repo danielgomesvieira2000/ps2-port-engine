@@ -77,6 +77,17 @@ class TestRecover(unittest.TestCase):
         self.assertIn((0x1008, 0x1014, "pointer"),
                       gaps.recover(image + code(0x1008), 0x1000, [(0x1000, 0x1008)]))
 
+    def test_whether_the_code_before_an_address_has_ended(self):
+        # What another overlay's address looks like in this one: code runs into it.
+        import struct as st
+        words = lambda *w: st.unpack("<%dI" % len(w), code(*w))
+        addiu = 0x24040041
+        self.assertTrue(gaps.ended_before(words(addiu, JR_RA, addiu, NOP, NOP, addiu), 0x1000, 0x1014))
+        self.assertTrue(gaps.ended_before(words(addiu, JR_RA, NOP, addiu), 0x1000, 0x100C))
+        self.assertTrue(gaps.ended_before(words(addiu, addiu), 0x1000, 0x1000))
+        self.assertFalse(gaps.ended_before(words(JR_RA, NOP, addiu, addiu, addiu), 0x1000, 0x1010))
+        self.assertFalse(gaps.ended_before(words(addiu, addiu, NOP, addiu), 0x1000, 0x100C))
+
     def test_nothing_is_recovered_inside_a_known_function(self):
         image = code(NOP, NOP, JR_RA, NOP, 0x1004)
         self.assertEqual(gaps.recover(image, 0x1000, [(0x1000, 0x1010)]), [])
