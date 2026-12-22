@@ -592,8 +592,8 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
 /* A named thing's matrices (ListBlendOptions::placed_rows) held in the world:
    their world columns in the two steps, from the older step's `x` and the
    newer's `y` - or from the newer's alone (no `x`: a thing the older step had
-   not; or one put elsewhere: then both, false in `moved_there`). `rows`: set
-   for each. False, nothing added: its rows not known, or no matrix there (its
+   not; or one put elsewhere, `there` set then). `rows`: set for each.
+   False, nothing added: its rows not known, or no matrix there (its
    axes' w not 0, its place's not 1, through the camera's inverse). */
 bool WorldPlaced(const std::vector<u32>& a, const Code* x, const std::vector<u32>& b, const Code& y,
                  ListBlendPlan& plan, std::vector<u8>& rows, u32 segment, const ListBlendOptions& o, bool* there) {
