@@ -72,6 +72,9 @@ void Override(u32 address, GuestFunction function, const char* name);
    different code there, and while another one is in, its own translation
    runs. The original stays callable as overlay_<name>::F_<ADDRESS>(c). */
 void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function, const char* name);
+/* What runs for it as registered so far - an override's (a decompiled form),
+   else its translation; null: no such function. For a port that wraps it. */
+GuestFunction FunctionInOverlay(const char* overlay, u32 address);
 /* A loop the game waits in until an interrupt ends it (a port's, from what
    it found the time going to): under --virtual-time, when its slice runs out
    the clock goes straight to the next event - vertical blank, timer, alarm -
