@@ -1395,10 +1395,20 @@ CHECK_VERSION = "2026-12-22.1 callees leave what the real ones leave"
 ORIGINAL_CHECK_VERSION = "2026-12-19.1 callees stood in for"
 
 
+# Headers only some sources include: they key those files' outcomes, not every
+# file's (a change to one leaves the rest as they are).
+OWN_KEY_HEADERS = ("ps2rt/vu_vec.h",)
+
+# The VU0 registers a native case starts with; keys the outcomes of functions
+# whose lifted form has VU0 code (for the others nothing reads them).
+VF_VERSION = "2026-12-22.1 VF0 as the hardware's, the others random"
+
+
 def common_key(game, cases: int) -> bytes:
     """What every file's outcome depends on."""
     digest = hashlib.sha256(b"decomp-emit-2 %d %s" % (cases, CHECK_VERSION.encode()))
-    paths = _tree(os.path.join(ENGINE, "runtime", "include"), (".h", ".hpp", ".inc"))
+    paths = [p for p in _tree(os.path.join(ENGINE, "runtime", "include"), (".h", ".hpp", ".inc"))
+             if not p.replace(os.sep, "/").endswith(OWN_KEY_HEADERS)]
     for g in (game, game.base):
         if g is None:
             continue
@@ -1427,6 +1437,11 @@ def file_key(common: bytes, text: str, forms: dict, addresses) -> str:
     for address in sorted(addresses):
         digest.update(b"%08X" % address)
         digest.update(forms.get(address, "(lifted afresh)").encode("utf-8"))
+    if any("vf[" in forms.get(address, "") for address in addresses):
+        digest.update(VF_VERSION.encode("utf-8"))
+    own = [os.path.join(ENGINE, "runtime", "include", *h.split("/")) for h in OWN_KEY_HEADERS if '"%s"' % h in text]
+    if own:
+        _hash_files(digest, own)
     return digest.hexdigest()
 
 
@@ -1519,6 +1534,8 @@ def emit_parallel(game, args, sources) -> int:
                 todo.append((name, key, stored, stale, outcome["functions"]))
         else:
             todo.append((name, key, stored, (), {}))
+    aside = [item[0] for item in todo if item[0] in set(args.leave_out or ())]
+    todo = [item for item in todo if item[0] not in aside]
     print("  %d files: %d unchanged (outcomes reused), %d to check, %d at a time"
           % (len(sources), reused, len(todo), args.jobs))
     started = time.time()
@@ -1565,12 +1582,14 @@ def emit_parallel(game, args, sources) -> int:
     with open(os.path.join(game.path(game.build), "decomp_outcomes.json"), "w",
               encoding="utf-8") as handle:
         json.dump(report, handle, indent=1)
+    if aside:
+        print("left out, their functions not installed: %s" % ", ".join(aside))
     if broken:
         # A file that could not be checked (it does not compile, say) keeps
         # nothing of it installed, and the list is still written for the rest.
         print("could not check: %s" % ", ".join(broken))
     print("wrote %s" % write_verified(game, verified))
-    return 0 if len(verified) == len(report) and not broken else 1
+    return 0 if len(verified) == len(report) and not broken and not aside else 1
 
 
 def main(argv=None) -> int:
@@ -1587,6 +1606,9 @@ def main(argv=None) -> int:
                         help="native cases per function (default %(default)s)")
     parser.add_argument("--jobs", type=int, default=6,
                         help="--emit: files checked at a time (default %(default)s)")
+    parser.add_argument("--leave-out", action="append", metavar="FILE",
+                        help="--emit: do not check this file now if it needs it (a slow one that "
+                             "would hold a build up): its functions stay the lifted ones")
     parser.add_argument("--report", default=None,
                         help="write each function's outcome to this JSON file")
     parser.add_argument("--whole", action="store_true",
