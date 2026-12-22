@@ -47,7 +47,13 @@ constexpr std::uint32_t kPayloadMaterial = 0x400;
 /* With the characters' flag (0x100): the mesh is uploaded with triangles of
    its own - the upload is {quadwords, indices, the quadwords, the indices} -
    and a draw with no indices draws those. */
-constexpr std::uint32_t kPayloadMeshIndices = 0x2000;
+constexpr std::uint32_t kPayloadMeshIndices = 0x2000;      // (0x800, 0x1000: the 2D packets')
+/* Triangles made by the port itself (a clipper's), with a material, in their
+   place among the meshes: [0] the flags, [3-4] PRIM, [5] the vertices' count
+   (three a triangle), then each vertex as a packet has it, 12 words - STQ,
+   RGBAQ, XYZF2 - and the material last. */
+constexpr std::uint32_t kPayloadTriangles = 0x4000;
+constexpr std::uint32_t kTrianglesHead = 6;
 constexpr std::uint32_t kMaterialWords = sizeof(Material) / 4;
 static_assert(sizeof(Material) == 56);
 

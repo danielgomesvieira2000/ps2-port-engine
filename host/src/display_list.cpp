@@ -31,20 +31,29 @@ struct Segment {
     // step to step though the thing is the same (File #1's floor items,
     // lamp glows, shadows: unmatched, stepped while the room blended).
     u64 work;
+    // A MARK in it (a port's own, VifStream::on_mark): it names the thing.
+    // The work is then the name and the first code alone, and its match is
+    // looked for in the whole list, however far it moved.
+    bool named;
 };
 
 bool Unpack(u32 code);
 
-u64 WorkKey(const std::vector<Code>& codes, u32 first, u32 end) {
+u64 WorkKey(const std::vector<Code>& codes, u32 first, u32 end, bool* named) {
     u32 last = end;
+    *named = false;
     for (u32 j = first; j < end; ++j) {
         const u32 cmd = (codes[j].code >> 24) & 0x7F;
-        if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17 || cmd == 0x07) last = j + 1;
+        if (cmd == 0x07) {
+            *named = true;
+            return ((1469598103934665603ull ^ codes[first].code) * 1099511628211ull ^ codes[j].code) * 1099511628211ull;
+        }
+        if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17) last = j + 1;
     }
     u64 key = 1469598103934665603ull;
     for (u32 j = first; j < last; ++j) {
         const u32 code = codes[j].code, cmd = (code >> 24) & 0x7F;
-        if (Unpack(code) || cmd == 0x01 || cmd == 0x14 || cmd == 0x15 || cmd == 0x17 || cmd == 0x07)
+        if (Unpack(code) || cmd == 0x01 || cmd == 0x14 || cmd == 0x15 || cmd == 0x17)
             key = (key ^ code) * 1099511628211ull;
     }
     return key;
@@ -102,14 +111,20 @@ void Split(const std::vector<Code>& codes, int address, std::vector<Segment>& se
         // (an UNPACK's address with FLG set is the double buffer's: a batch of
         // vertices within a thing, not a thing's start)
         if (j > first && address >= 0 && Unpack(code) && !(code & 0x8000) && int(code & 0x3FF) == address) {
-            segments.push_back({key, first, j, WorkKey(codes, first, j)});
+            bool named;
+            const u64 work = WorkKey(codes, first, j, &named);
+            segments.push_back({key, first, j, work, named});
             first = j;
             key = 1469598103934665603ull;
         }
         // (a NOP's low bits: a port's data for the MARK after it, another each step - VifStream::on_mark)
         key = (key ^ (((code >> 24) & 0x7F) == 0 ? code & 0xFF000000u : code)) * 1099511628211ull;
     }
-    if (first < codes.size()) segments.push_back({key, first, u32(codes.size()), WorkKey(codes, first, u32(codes.size()))});
+    if (first < codes.size()) {
+        bool named;
+        const u64 work = WorkKey(codes, first, u32(codes.size()), &named);
+        segments.push_back({key, first, u32(codes.size()), work, named});
+    }
 }
 
 bool Plausible(float v) { return v == 0.0f || (std::fabs(v) > 1e-6f && std::fabs(v) < 1e9f); }
@@ -1234,8 +1249,8 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
         const Segment& s = sb[jb];
         u32 best = ~0u, best_words = 0;
         float best_d = 0.0f;
-        const u32 from = near_at > o.skip_window ? near_at - o.skip_window : 0;
-        for (u32 i = from; i < sa.size() && i <= near_at + o.skip_window; ++i) {
+        const u32 from = near_at > o.skip_window && !s.named ? near_at - o.skip_window : 0;
+        for (u32 i = from; i < sa.size() && (s.named || i <= near_at + o.skip_window); ++i) {
             if (used[i] || sa[i].work != s.work || ca[sa[i].first].code != cb[s.first].code ||
                 ca[sa[i].first].words != cb[s.first].words || !cb[s.first].floats)
                 continue;
@@ -1243,7 +1258,7 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
             const float d = Distance(a.words, ca[sa[i].first], b.words, cb[s.first], &words);
             if (best == ~0u || d < best_d) best = i, best_d = d, best_words = words;
         }
-        if (best == ~0u || best_d > 0.1f * float(std::max(1u, best_words))) {
+        if (best == ~0u || (!s.named && best_d > 0.1f * float(std::max(1u, best_words)))) {
             still_new.push_back(jb);
             continue;
         }

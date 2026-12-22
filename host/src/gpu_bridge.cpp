@@ -2892,7 +2892,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     scene::Material material;
     bool own_material = false;
     if ((call.words[0] & scene::kPayloadMaterial) && !(call.words[0] & 0x200) &&
-        call.count >= kNativeHead + scene::kMaterialWords) {
+        call.count >= ((call.words[0] & scene::kPayloadTriangles) ? scene::kTrianglesHead : kNativeHead) + scene::kMaterialWords) {
         call.count -= scene::kMaterialWords;
         std::memcpy(&material, call.words + call.count, sizeof material);
         static const bool check = std::getenv("PS2HOST_SCENE_CHECK") != nullptr;
@@ -2906,6 +2906,8 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     }
     const u32 flags = call.words[0];
     const u64 key = u64(call.words[1]) | u64(call.words[2]) << 32;
+    const bool triangles_given = (flags & scene::kPayloadTriangles) != 0;
+    if (triangles_given && (call.count < scene::kTrianglesHead || call.count < scene::kTrianglesHead + u64(call.words[5]) * 12)) return false;
     if (flags & 2) {
         // (every mesh of the payload's kind: the room's, or the characters')
         const bool chars = (flags & 0x100) != 0;
@@ -2937,7 +2939,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
                 g_meshes.insert(key);
             }
         }
-    } else if (call.count < kNativeHead) {
+    } else if (call.count < kNativeHead && !triangles_given) {
         return false;
     }
     if ((flags & 1) && !(flags & 0x100) && call.count >= kNativeHead + 2) {
@@ -2984,7 +2986,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
                 nv.meshes[key].assign(call.words + kNativeHead, call.words + kNativeHead + 2 + quads * 4 + indices);
         }
     }
-    if (g_native_verify && !(flags & 0x100)) {
+    if (g_native_verify && !(flags & 0x100) && !triangles_given) {
         // (the VU's rounding: toward zero)
         const unsigned mode = _MM_GET_ROUNDING_MODE();
         _MM_SET_ROUNDING_MODE(_MM_ROUND_TOWARD_ZERO);
@@ -3008,13 +3010,30 @@ bool OnNative(const gs::Gs::NativeCall& given) {
             drawn_in = &own;
             draw.material = &material;
         }
-        if (!(force_fallback && no_packet)) {
+        if (!(force_fallback && no_packet) && !triangles_given) {
             g_native = &draw;
             OnDraw(gs::Gs::DrawCall{call.prim, drawn_in, call.texa, v, 3, drawn_fogcol, call.pabe, ~0ull - ++generation});
             g_native = nullptr;
         }
     }
     g_declined_material = draw.material;
+    if (triangles_given) {
+        // (each vertex as GifDecode's Register makes a packet's: gs_decode.h)
+        const u32* w = call.words + scene::kTrianglesHead;
+        for (u32 i = 0; i + 2 < call.words[5]; i += 3) {
+            gs::Vertex t[3];
+            for (int j = 0; j < 3; ++j, w += 12) {
+                t[j].x = (float(w[8] & 0xFFFF) - float(call.ofx)) / 16.0f;
+                t[j].y = (float(w[9] & 0xFFFF) - float(call.ofy)) / 16.0f;
+                t[j].z = (w[10] >> 4) & 0xFFFFFF;
+                t[j].r = u8(w[4]), t[j].g = u8(w[5]), t[j].b = u8(w[6]), t[j].a = u8(w[7]);
+                std::memcpy(&t[j].s, w, 4), std::memcpy(&t[j].t, w + 1, 4), std::memcpy(&t[j].q, w + 2, 4);
+                t[j].fog = u8((w[11] >> 4) & 0xFF);
+            }
+            OnDraw(gs::Gs::DrawCall{call.prim, drawn_in, call.texa, t, 3, drawn_fogcol, call.pabe, ~0ull - ++generation});
+        }
+        return true;
+    }
     if (no_packet && (flags & 0x200) && !draw.drawn) {
         // RenderWare's declined: its triangles made on the CPU (rw_native.h, the shader's twin).
         static std::vector<gs::Vertex> tris;
