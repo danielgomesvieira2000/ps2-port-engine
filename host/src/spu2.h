@@ -129,6 +129,14 @@ public:
     void SetOutput(Output output) { output_ = std::move(output); }
     bool HasOutput() const { return bool(output_); }
 
+    /* A test's (sound_check.h): each voice alone and each core's reverb alone,
+       as the next Mix sends them (stereo, 1.0 full; voice by voice, core by
+       core, `count` frames each). */
+    struct Solo {
+        std::vector<float> voices, reverbs;
+    };
+    void SetSolo(Solo* solo) { solo_ = solo; }
+
     /* Exposed for tests: one ADPCM block decoded, with the filter history. */
     static void DecodeBlock(const u8* block, s32 out[28], s32* older, s32* old);
 
@@ -217,6 +225,7 @@ private:
     u64 clock_ = 0;                  // samples since then, played (or passed over)
     u64 logged_second_ = ~0ull;      // PS2HOST_SPU_LOG: the last second logged
     Output output_;
+    Solo* solo_ = nullptr;
     std::vector<s16> mixed_;
 
     void InputHalfBegun(Core& c);

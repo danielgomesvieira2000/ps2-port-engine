@@ -76,11 +76,16 @@ struct MixTaken {
     bool loading = false;                       // a port's loading screen: the game's sound unheard
     bool mixing = false;                        // anything of the host's to add
     std::vector<std::vector<int>> streams;      // each stream's additions, frame by frame (L, R)
+    struct Input {                              // ...or, taken for the port's own mixer (mixer.h), as they are:
+        std::vector<short> frames;              //    its frames, and its gain a side
+        float left = 1.0f, right = 1.0f;
+    };
+    std::vector<Input> inputs;
     bool movie = false;                         // a movie's sound in the game's place
     std::vector<short> movie_frames;            // ...its frames (the rest silence)
     std::vector<int> music;                     // the music's additions, while it lasts
 };
-MixTaken MusicTake(unsigned count);
+MixTaken MusicTake(unsigned count, bool for_mixer = false);     // (for_mixer: `inputs`, not `streams`)
 void MusicApply(const MixTaken& taken, short* frames, unsigned count);
 bool MusicMixing();
 /* A vertical blank (devices.cpp's FrameDone): with no sound going out (no

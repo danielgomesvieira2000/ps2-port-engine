@@ -4,7 +4,8 @@
  * Evil Outbreak's (Capcom's, games/re_outbreak2/port/sound_driver.cpp) -
  * plays its MIDI messages through, from banks in Sony's HD/BD format, onto
  * the SPU2's voices through libsd (ps2host/libsd.h): the writes the module
- * made, the module no longer interpreted.
+ * made, the module no longer interpreted - or on the port's own mixer's
+ * (ps2host/mixer.h: mixer::Native()), told of notes, not registers.
  *
  * What is here is what such a driver uses: MIDI mode (not modhsyn's SE
  * sequences), note on/off with layered splits, sample sets and samples,
@@ -32,8 +33,12 @@ constexpr int kPorts = 16;
    24 voices free. */
 void Init();
 /* modhsyn#6: port `port`'s bank: its HD (copied), its BD at `spu_address` in
-   sound memory (already there). False if the HD is not Sony's. */
-bool Load(int port, u32 spu_address, const std::vector<u8>& hd);
+   sound memory (already there) and, for the port's own mixer (ps2host/mixer.h),
+   the BD itself. False if the HD is not Sony's. */
+bool Load(int port, u32 spu_address, const std::vector<u8>& hd, const std::vector<u8>& bd = {});
+/* A core's reverb (sceSdSetEffectAttr's numbers: mode | 0x100 clears its memory),
+   on whichever plays the voices. */
+void SetReverb(u32 core, u32 mode, std::int32_t depth, u32 delay, u32 feedback);
 /* modmsin#7: a channel message (status | d1 << 8 | d2 << 16) for `port`. */
 void ShortMessage(int port, u32 message);
 /* modmsin#9: a special message, F9 (5 bytes) or FD (7). */

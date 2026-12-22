@@ -15,7 +15,7 @@ movies are (MOVIES.md).
 | Half | On the console | Natively |
 |---|---|---|
 | Streams: music, voices, ambience (CRI ADXT 8.92) | ADX decoded on the EE, the PCM sent over SIF (DTX) to CRI_ADX_Driver on the IOP, which feeds the SPU2's core 1 sound-data input (AutoDMA, dry: no reverb) | **Done (2026-12-19).** ADXT's API answered (`games/re_outbreak2/port/streams.cpp`), ADX decoded by `ps2host/adx.h`, mixed by the host (`HostStream*` in `ps2host/music.h`) |
-| Sound effects: banks of PS-ADPCM, Capcom's driver | commands queued on the EE (a 12-byte ring at 0x00359640) sent once a frame by SIF RPC (server 0, procedure 0) to Capcom's driver - a sequencer: each sound a short script, run at 240 Hz into MIDI messages - and Sony's hardware synthesizer (modhsyn, modmsin), which plays them from Sony's HD/BD banks on SPU2 voices | **Step 1 done (2026-12-19):** the driver answered on the host (`games/re_outbreak2/port/sound_driver.cpp`), Sony's synthesizer natively (`ps2host/hsyn.h`), the SPU2 written through libsd for native code (`ps2host/libsd.h`) - no IOP code. Step 2: a native voice mixer in place of the SPU2's registers |
+| Sound effects: banks of PS-ADPCM, Capcom's driver | commands queued on the EE (a 12-byte ring at 0x00359640) sent once a frame by SIF RPC (server 0, procedure 0) to Capcom's driver - a sequencer: each sound a short script, run at 240 Hz into MIDI messages - and Sony's hardware synthesizer (modhsyn, modmsin), which plays them from Sony's HD/BD banks on SPU2 voices | **Step 1 done (2026-12-19):** the driver answered on the host (`games/re_outbreak2/port/sound_driver.cpp`), Sony's synthesizer natively (`ps2host/hsyn.h`), the SPU2 written through libsd for native code (`ps2host/libsd.h`) - no IOP code. **Step 2 built, off by default (2026-12-22):** the port's own mixer (`ps2host/mixer.h`) in the SPU2's place - "The port's own mixer" below |
 
 ## Effects, step 1: the drivers native, the SPU2 kept
 
@@ -89,6 +89,82 @@ thread again.
 
 `PS2HOST_SOUND_DRIVER=emulated` runs Capcom's and Sony's modules again;
 `PS2HOST_SOUND_LOG=1` logs each bank loaded and each sound started.
+
+## The port's own mixer (2026-12-22, off by default)
+
+With `native_sound=1` in the PC settings (or `PS2HOST_SOUND_NATIVE=1`) no
+part of the SPU2 is emulated: the driver and the synthesizer tell a mixer of
+the port's own (`mixer.cpp`) of banks, notes, volumes and reverbs.
+
+What it is:
+
+- Floating point, 48 kHz (the output's rate), on the sound worker's thread.
+- A **voice** has a sample, a place in it, a rate, a gain a side, an envelope
+  and where it is sent (dry, reverb, each side).
+- A **sample** is decoded once from the bank's ADPCM, when first played, and
+  kept while the bank is. A looped one's passes are laid out until two are
+  the same (the ADPCM's decoder carries on through the loop, so the first
+  times round can differ a little), then the last is repeated.
+- The **envelope** follows the bank's own numbers in the console's steps of
+  1/32768: the driver reads it back to know when a note has ended, so it is
+  exact.
+- The **reverb** is an effect with its own memory: libsd's ten presets (the
+  game uses "studio C" on bus 1, at a depth per area), at the console's 24 kHz.
+- **Two buses**, as the driver set the two cores up: bus 0's mix goes into bus
+  1's, dry and into its reverb. Sums are limited where the console's were.
+- The ADX **streams**, a movie's own sound and the player's music are inputs of
+  the same mix, as they are.
+
+It is made to sound the same, not better: the console's 4-point Gaussian
+interpolation (a gentle low-pass) is the only one there is, 24 voices a bus
+with the console's stealing, gains that change at the driver's 240 Hz ticks
+without smoothing. One oddity of the console is kept on purpose: the driver
+puts both cores' reverbs at the same place in sound memory, and core 0's,
+"off" but running, writes zeros over the last 8 samples of core 1's - some
+echo lost, a faint tick, once a turn of the memory (0.6 s for "studio C").
+Without it the reverb was measurably not the game's (about 26 dB under it).
+
+What still goes through the SPU2's registers:
+
+- With the setting off (the default): everything but the streams, as before.
+- With it on: nothing. `PS2HOST_SOUND_DRIVER`, `_STREAMS`, `_MOVIES` or
+  `_CRI_DRIVER=emulated` (an IOP module that drives the SPU2 itself) turns it
+  off, and says so.
+
+What differs, on purpose:
+
+- **Rounding.** The SPU2 rounds every product down, which adds a steady few
+  units of 32,768 a voice. The mixer does not.
+- **A mute command** (0x41) is played by neither: the SPU2's model never did.
+  The game sends it once, at the start, on and off at once.
+
+### The check
+
+`PS2HOST_SOUND_NATIVE=check=<prefix>` runs both side by side in one game run:
+the driver commands both, the mixer is heard, and every value the driver reads
+back (a voice's level, its sample's end) is compared as it is read. It writes
+the SPU2's sound, a line a note, the effects alone and the reverb alone
+(`sound_check.h`); `engine/tools/sound_check.py <prefix>` measures them against
+fixed limits, and `--wav off.wav on.wav` two recordings of separate runs.
+`ps2host_tests` has the same check on made-up samples: every filter, loops,
+random envelopes, rates and volumes, notes let go, cut and started over, all
+ten reverbs. `PS2HOST_SOUND_TIME=1` prints the processor time of the sound
+worker and the game's thread's share.
+
+Work in progress: a first version (without the reverb's oddity above) was
+measured on two recorded runs, `menus` and `zoo_street`. The voices agreed (a
+note's level at most 0.010 dB apart); the reverb was past the limits, which is
+how the oddity was found. With it the made-up samples agree (the difference
+-85 dBFS); the game's runs are still to be measured again.
+
+### Possible improvements (not done: they change the sound)
+
+- A better interpolation (6-point or windowed sinc): brighter, less aliasing.
+- More than 24 voices a bus: no note cut short for another.
+- Volume and pan smoothed between the driver's ticks: no zipper steps on fast fades.
+- No limit inside the buses: loud scenes mixed with headroom, limited once at the end.
+- The reverb without the console's faint ticks (`Reverb::Beside` left out).
+- The reverb at 48 kHz: its tail is cut at 12 kHz now.
 
 ## Streams, as done
 

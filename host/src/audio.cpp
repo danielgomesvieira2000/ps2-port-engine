@@ -64,10 +64,12 @@
 #include <thread>
 #include <vector>
 
+#include "ps2host/libsd.h"
 #include "ps2host/music.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
 #include "ps2host/timeline.h"
+#include "sound_check.h"
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
@@ -522,7 +524,11 @@ void RunSdl(Device& d) {
 
 }  // namespace
 
-void CloseAudio() { D().Close(); }
+void CloseAudio() {
+    libsd::Finish();                    // the sound worker's last, into the recording
+    sound_check::Close();
+    D().Close();
+}
 
 bool OpenAudio() {
     Device& d = D();
@@ -577,24 +583,45 @@ bool AudioActive() {
     return d.open || d.wav;
 }
 
-MixTaken AudioTake(unsigned count) {
+MixTaken AudioTake(unsigned count, bool for_mixer) {
     MixTaken taken;
     taken.loading = LoadingScreenShown();
-    if (!taken.loading && MusicMixing()) taken = MusicTake(count);
+    if (!taken.loading && MusicMixing()) taken = MusicTake(count, for_mixer);
     return taken;
 }
 
 void AudioFrames(const short* frames, unsigned count) { AudioFramesTaken(frames, count, AudioTake(count)); }
 
-void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken) {
-    Device& d = D();
-    // PS2HOST_MUSIC_TEST=file.mp3: that MP3 played over the game from its
-    // first sound (music.h's check).
+namespace {
+
+/* `count` frames, everything in them, to the recording and the device. */
+template <class Frame>
+void GiveOut(const Frame* frames, unsigned count);
+
+/* PS2HOST_MUSIC_TEST=file.mp3: that MP3 played over the game from its
+   first sound (music.h's check). */
+void MusicTest() {
     static const bool music_test = [] {
         if (const char* path = std::getenv("PS2HOST_MUSIC_TEST")) MusicPlay(path);
         return true;
     }();
     (void)music_test;
+}
+
+inline short ToShort(short v) { return v; }
+inline short ToShort(float v) { return short(std::clamp(long(std::lround(v * 32768.0f)), -32768l, 32767l)); }
+inline float ToFloat(short v) { return v * (1.0f / 32768.0f); }
+inline float ToFloat(float v) { return v; }
+
+}  // namespace
+
+void AudioFramesMixed(const float* frames, unsigned count) {
+    MusicTest();
+    GiveOut(frames, count);
+}
+
+void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken) {
+    MusicTest();
     // The host's music mixed in (music.h): into a copy, the SPU2's own as it is.
     static thread_local std::vector<short> mixed;
     if (taken.loading) {                    // a port's loading screen: the game behind it unheard
@@ -605,8 +632,19 @@ void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken
         MusicApply(taken, mixed.data(), count);
         frames = mixed.data();
     }
+    GiveOut(frames, count);
+}
+
+namespace {
+
+template <class Frame>
+void GiveOut(const Frame* frames, unsigned count) {
+    Device& d = D();
     if (d.wav) {
-        std::fwrite(frames, 4, count, d.wav);
+        static thread_local std::vector<short> recorded;
+        recorded.resize(2 * std::size_t(count));
+        for (std::size_t k = 0; k < recorded.size(); ++k) recorded[k] = ToShort(frames[k]);
+        std::fwrite(recorded.data(), 4, count, d.wav);
         d.wav_frames += count;
     }
     if (!d.open) return;
@@ -663,10 +701,12 @@ void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken
     float* data = r.data.data();
     for (unsigned k = 0; k < count; ++k) {
         const unsigned long long at = (w + k) % kRingFrames;
-        data[2 * at] = frames[2 * k] * (1.0f / 32768.0f);
-        data[2 * at + 1] = frames[2 * k + 1] * (1.0f / 32768.0f);
+        data[2 * at] = ToFloat(frames[2 * k]);
+        data[2 * at + 1] = ToFloat(frames[2 * k + 1]);
     }
     r.written.store(w + count, std::memory_order_release);
 }
+
+}  // namespace
 
 }  // namespace ps2host

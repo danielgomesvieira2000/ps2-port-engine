@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -32,6 +34,8 @@
 #include "ps2host/ipu.h"
 #include "iop_vm_internal.h"
 #include "spu2.h"
+#include "ps2host/mixer.h"
+#include "ps2host/music.h"
 #include "ps2host/mc2.h"
 #include "ps2host/memory.h"
 #include "ps2host/vif.h"
@@ -2411,6 +2415,190 @@ void NumberedPacketsDrawNatively() {
     gs.rasterize = rasterize_before;
 }
 
+// The port's own mixer against the SPU2's model: notes of made-up samples (one
+// shots and loops, every filter), envelopes, rates, volumes, let go, cut and
+// started again at random on both - what a driver reads back the same at every
+// step, the sound within the SPU2's own rounding; the reverb's presets too.
+void MixerPlaysAsTheSpu2() {
+    using ps2host::iop::Spu2;
+    namespace mixer = ps2host::mixer;
+    std::uint32_t seed = 12345;
+    const auto random = [&](std::uint32_t below) {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) % below;
+    };
+    // Samples: 6 to 60 blocks, their data at 0x10000 on in sound memory.
+    std::vector<std::uint8_t> data;
+    std::vector<std::uint32_t> places;
+    for (int i = 0; i < 24; ++i) {
+        places.push_back(std::uint32_t(data.size()));
+        const std::uint32_t blocks = 6 + random(54), from = random(blocks - 1);
+        const bool looped = i % 2 != 0;
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            data.push_back(std::uint8_t((5 + random(8)) | random(5) << 4));
+            data.push_back(std::uint8_t((b + 1 == blocks ? (looped ? 3 : 1) : 0) | (looped && b == from ? 4 : 0)));
+            for (int k = 0; k < 14; ++k) data.push_back(std::uint8_t(random(256)));
+        }
+    }
+    std::vector<mixer::SamplePtr> samples;
+    for (std::uint32_t at : places) samples.push_back(mixer::DecodeAdpcm(&data[at], data.size() - at));
+
+    for (int run = 0; run < 11; ++run) {
+        // Every preset with core 0's reverb in memory of its own; the last, the
+        // game's preset with both at the same place, as its driver sets them.
+        const bool shared = run == 10;
+        const int preset = shared ? 4 : run;
+        Spu2 spu;
+        mixer::Mixer mix;
+        const std::uint32_t kAt = 0x10000;
+        spu.Write(kAt, data.data(), Spu2::u32(data.size()));
+        for (std::uint32_t core = 0; core < 2; ++core) {
+            spu.SetEffectAttr(core, core && preset ? preset | 0x100 : 0x100, 0x1800, 0x1800, 40, 50);
+            spu.SetCoreAttr(2 | core, 1);
+            spu.SetParam(0x0F80 | core, 0);
+            spu.SetParam(0x1080 | core, 0);
+            spu.SetParam(0x0980 | core, core ? 0x3FFF : 0x3000);
+            spu.SetParam(0x0A80 | core, 0x3FFF);
+            mix.Volume(int(core), (core ? 0x3FFF : 0x3000) / 16384.0f, 0x3FFF / 16384.0f);
+        }
+        spu.SetAddr(0x1D00, shared ? 0x1FFFFF : 0x1BFFFF);
+        spu.SetEffectAttr(0, 0x100, 0, 0, 0, 0);
+        spu.SetParam(0x0801, 0xFCF);
+        mix.SetReverb(1, preset, 0x1800 / 16384.0f, 0x1800 / 16384.0f, 40, 50, true);
+        if (!shared) mix.SetReverb(0, 1, 0, 0, 0, 0, true);     // (any but "off": its own memory)
+        spu.SetNativeMix(true);
+        const std::function<void(Spu2::u32)> none = [](Spu2::u32) {};
+        std::uint32_t wet[2] = {0, 0};
+        bool gone[2][24];                       // let go, or never started: its end asked by no driver
+        for (auto& core : gone)
+            for (bool& g : core) g = true;
+        double sound = 0, error = 0, most = 0, steady[2] = {};
+        std::uint64_t clock = 0;
+        int differences = 0;
+        std::vector<float> out;
+        for (int turn = 0; turn < 1500; ++turn) {
+            for (int k = 0; turn < 1100 && k < 2; ++k) {
+                const std::uint32_t core = random(2), v = random(24), bit = 1u << v, at = v << 1 | core;
+                const std::uint32_t left = random(0x800), right = random(0x800), pitch = 0x200 + random(0x2000);
+                switch (random(5)) {
+                case 0: case 1: {
+                    const std::uint32_t which = random(24);
+                    const std::uint32_t a = random(2) << 15 | random(50) << 8 | random(256), s = random(4) << 14 | (random(100) << 6) | random(2) << 5 | random(20);
+                    spu.SetParam(0x0000 | at, left);
+                    spu.SetParam(0x0100 | at, right);
+                    spu.SetParam(0x0200 | at, pitch);
+                    spu.SetAddr(0x2000 | at, kAt + places[which]);
+                    // (No start of a loop marked before: a one-shot never goes back, a loop's is marked.)
+                    spu.SetParam(0x0300 | at, a);
+                    spu.SetParam(0x0400 | at, s);
+                    const bool sent = random(2) != 0;
+                    wet[core] = sent ? wet[core] | bit : wet[core] & ~bit;
+                    spu.SetSwitch(0x1800 | core, 0xFFFFFF);
+                    spu.SetSwitch(0x1A00 | core, 0xFFFFFF);
+                    spu.SetSwitch(0x1900 | core, wet[core]);
+                    spu.SetSwitch(0x1B00 | core, wet[core]);
+                    spu.SetSwitch(0x1500 | core, bit);
+                    mixer::Note note;
+                    note.sample = samples[which];
+                    note.rate = pitch / 4096.0;
+                    note.left = left / 16384.0f;
+                    note.right = right / 16384.0f;
+                    note.attack_decay = a;
+                    note.sustain_release = s;
+                    note.wet_left = note.wet_right = sent;
+                    mix.Start(int(core), int(v), note);
+                    gone[core][v] = false;
+                    break;
+                }
+                case 2:
+                    spu.SetSwitch(0x1600 | core, bit);
+                    mix.Release(int(core), int(v));
+                    gone[core][v] = true;
+                    break;
+                case 3:
+                    if (random(4)) break;
+                    spu.SetParam(0x0400 | at, 0xC021);
+                    spu.SetSwitch(0x1600 | core, bit);
+                    mix.Cut(int(core), int(v));
+                    gone[core][v] = true;
+                    break;
+                default:
+                    spu.SetParam(0x0000 | at, left);
+                    spu.SetParam(0x0100 | at, right);
+                    spu.SetParam(0x0200 | at, pitch);
+                    mix.Gains(int(core), int(v), left / 16384.0f, right / 16384.0f);
+                    mix.Rate(int(core), int(v), pitch / 4096.0);
+                }
+            }
+            const std::uint32_t count = 1 + random(400);
+            spu.Mix(clock, count, none, none);
+            out.resize(2 * std::size_t(count));
+            mix.Mix(clock, count, nullptr, out.data());
+            clock += count;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                // (The SPU2 rounds every product down: a steady few units a
+                // voice, inaudible, taken out here below some 20 Hz.)
+                const double a = spu.Mixed()[i] / 32768.0, all = out[i] - a;
+                steady[i & 1] += (all - steady[i & 1]) * 0.0026;
+                const double d = all - steady[i & 1];
+                sound += a * a;
+                error += d * d;
+                most = std::max(most, std::fabs(all));
+            }
+            for (std::uint32_t core = 0; core < 2; ++core)
+                for (std::uint32_t v = 0; v < 24; ++v) {
+                    const int level = int(spu.GetParam(0x0500 | v << 1 | core));
+                    const bool ended = (spu.GetSwitch(0x1700 | core) >> v) & 1;
+                    if (level != mix.Level(int(core), int(v))) ++differences;
+                    if (!gone[core][v] && ended != mix.Ended(int(core), int(v))) ++differences;
+                }
+        }
+        const double samples_out = double(clock) * 2;
+        const double level = 10 * std::log10(sound / samples_out + 1e-15), wrong = 10 * std::log10(error / samples_out + 1e-15);
+        std::printf("  mixer, reverb %d%s: %.1f dBFS, the difference %.1f dBFS (most %.5f), read back differently %d\n", preset, shared ? " beside core 0's" : "", level, wrong, most, differences);
+        Check(differences == 0, "mixer: levels and ends as the SPU2's");
+        Check(level > -45 && wrong < -80 && most < 0.003, "mixer: the SPU2's sound, within its rounding");
+    }
+}
+
+// The host's inputs - streams at their gains, a movie's sound in the game's
+// place, the player's music - in the port's own mix as MusicApply adds them.
+void MixerTakesTheHostsInputs() {
+    using ps2host::MixTaken;
+    constexpr unsigned kCount = 700;
+    for (int kind = 0; kind < 3; ++kind) {
+        MixTaken taken;
+        taken.mixing = true;
+        for (int i = 0; i < 3; ++i) {               // (the third runs out part of the way; together past full scale)
+            MixTaken::Input in;
+            in.left = 1.0f - 0.3f * i;
+            in.right = 0.4f + 0.3f * i;
+            std::vector<int> sums;
+            for (unsigned n = 0; n < (i == 2 ? 300u : kCount); ++n)
+                for (int side = 0; side < 2; ++side) {
+                    in.frames.push_back(short(20000 * std::sin(0.01 * (i + 1) * n + side)));
+                    sums.push_back(int(std::lround(in.frames.back() * (side ? in.right : in.left))));
+                }
+            taken.inputs.push_back(in);
+            taken.streams.push_back(sums);
+        }
+        if (kind >= 1) {
+            taken.movie = true;
+            for (int n = 0; n < 2 * 500; ++n) taken.movie_frames.push_back(short(n * 31));
+        }
+        if (kind == 2)
+            for (int n = 0; n < 2 * 650; ++n) taken.music.push_back(n * 17 - 9000);
+        std::vector<short> frames(2 * kCount, 0);
+        ps2host::MusicApply(taken, frames.data(), kCount);
+        ps2host::mixer::Mixer mixer;
+        std::vector<float> mixed(2 * kCount);
+        mixer.Mix(0, kCount, &taken, mixed.data());
+        float most = 0;
+        for (std::size_t i = 0; i < mixed.size(); ++i) most = std::max(most, std::fabs(mixed[i] * 32768.0f - frames[i]));
+        Check(most <= 2.0f, "mixer: the streams, a movie's sound and the music as MusicMix adds them");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--save-worker") == 0) return SaveWorker(argv[2]);
     const std::string program = argc > 0 ? std::filesystem::absolute(argv[0]).string() : std::string();
@@ -2469,6 +2657,8 @@ int main(int argc, char** argv) {
     SpuReverbHasNoImage();
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
+    MixerPlaysAsTheSpu2();
+    MixerTakesTheHostsInputs();
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

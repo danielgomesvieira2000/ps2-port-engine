@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -40,6 +41,8 @@
 #include "spu2.h"
 #include "ps2host/disc.h"
 #include "ps2host/libsd.h"
+#include "ps2host/mixer.h"
+#include "sound_check.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
@@ -1402,10 +1405,50 @@ void EnableSound() {
     S().spu.SetOutput([](const Spu2::s16* frames, u32 count) { AudioFrames(frames, count); });
 }
 
+namespace {
+/* The port's own mixer in the SPU2's place (mixer::Native): the samples due
+   counted here, the host's inputs taken for them, the mixing posted. */
+bool MixerRun(Sound& s, u64 now) {
+    static mixer::SampleClock clock;
+    u64 first = 0;
+    const u32 count = clock.Due(now, &first);
+    if (count) {
+        auto taken = std::make_shared<MixTaken>();
+        const bool heard = s.spu.HasOutput();
+        if (heard) *taken = AudioTake(count, true);
+        libsd::Post([first, count, taken, heard] {
+            Timed timed(Section::Spu2);
+            static thread_local std::vector<float> frames;      // (the worker's: it outlives the program's end)
+            frames.assign(2 * std::size_t(count), 0.0f);
+            if (mixer::Spu2()) sound_check::Mix(S().spu, first, count, *taken);     // (the reference, for the same frames)
+            mixer::Main().Mix(first, count, taken->loading ? nullptr : taken.get(), frames.data());
+            if (taken->loading) std::fill(frames.begin(), frames.end(), 0.0f);
+            if (mixer::Spu2()) sound_check::Compare(first, count);
+            if (heard) AudioFramesMixed(frames.data(), count);
+        });
+        libsd::Flush();
+    }
+    return clock.PlayedUs() + 21 < now;
+}
+/* PS2HOST_SOUND_TIME=1: the game's thread's time spent on the sound, and (as
+   the program ends) the sound worker's processor time. */
+bool g_time_sound = false;
+u64 g_sound_ns = 0;
+struct GameThreadTime {
+    std::chrono::steady_clock::time_point begun;
+    GameThreadTime() { if (g_time_sound) begun = std::chrono::steady_clock::now(); }
+    ~GameThreadTime() {
+        if (g_time_sound) g_sound_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begun).count());
+    }
+};
+}  // namespace
+
 // Due sound interrupts: a voice transfer's completion, a block transfer's
 // half-buffer. Called by the interpreter's scheduler (iop_vm.cpp).
 bool SoundInterrupts(Vm& vm, bool idle) {
     Sound& s = S();
+    const GameThreadTime timed_here;
+    if (mixer::Native()) return MixerRun(s, vm.NowUs());
     if (libsd::OffThread()) {
         // No IOP code drives the SPU2: the samples due counted here, the
         // host's streams taken for them, the mixing posted to the worker.
@@ -1588,10 +1631,20 @@ void WorkerLoop() {
 }
 
 void DrainAtExit() {
-    Drain();
+    Finish();
     g_off_thread = false;               // what comes after (nothing, as a rule) runs where it is
 }
 }  // namespace
+
+void Finish() {
+    if (iop::g_time_sound)
+        Post([] {
+            std::fprintf(stderr, "[sound] the worker's processor time %.2f s; the game's thread on the sound %.2f s\n",
+                         sound_check::ThreadSeconds(), double(iop::g_sound_ns) / 1e9);
+        });
+    iop::g_time_sound = false;
+    Drain();
+}
 
 void RunOffThread(bool on) {
     if (!on || g_off_thread) return;
@@ -1599,6 +1652,7 @@ void RunOffThread(bool on) {
     // destructors then run after it (the worker drained into them).
     (void)AudioActive();
     (void)S();
+    iop::g_time_sound = std::getenv("PS2HOST_SOUND_TIME") != nullptr;
     std::thread(WorkerLoop).detach();
     std::atexit(DrainAtExit);
     g_off_thread = true;

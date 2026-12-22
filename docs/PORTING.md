@@ -115,6 +115,8 @@ Options for finding out why boot stops, passed after `run --`:
 | `--iop-trace` | every IOP library call the game's own modules make |
 | `PS2HOST_RPC_TRACE=<sid>`, `PS2HOST_SPU2_TRACE=FILE` | a module server's RPC calls and answers (sid in hex) - what a native answer must give; every write to the SPU2 with the emulated time, for `engine/tools/spu2_trace_diff.py` (a native driver against the interpreted one) |
 | `PS2HOST_SOUND_THREAD=off` | with native sound drivers: the SPU2 mixed on the game's thread, not the sound worker's |
+| `PS2HOST_SOUND_NATIVE=1` | with native sound drivers: the port's own mixer in the SPU2's place (also the setting `native_sound=1`; docs/SOUND.md); `=check=<prefix>` both side by side, compared (`tools/sound_check.py`) |
+| `PS2HOST_SOUND_TIME=1` | the sound worker's processor time and the game's thread's on the sound, as the program ends |
 | `PS2HOST_SCENE_CAPTURE=FILE`, `PS2HOST_SCENE_MATCH=1`, `PS2HOST_SCENE_WORLD=1` (File #2) | the native renderer's: every model drawn captured as a draw item (FILE, for `scene_census.py` and `scene_meshes.py`); the VU1 draws matched to their items; the pictures between steps drawn from world state (docs/native/RENDERER.md) - `PS2HOST_SCENE_WORLD_CHECK=1` sets the world's rows against the VU's at each step |
 | `--timeout S` | the time limit (30 s); `--budget N` makes a run deterministic |
 

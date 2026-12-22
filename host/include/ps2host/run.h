@@ -874,8 +874,11 @@ void AudioFrames(const short* frames, unsigned count);
    `count` frames, then the game's frames given out with it - the second
    possibly on another thread (iop_libs.cpp's sound worker). */
 struct MixTaken;
-MixTaken AudioTake(unsigned count);
+MixTaken AudioTake(unsigned count, bool for_mixer = false);
 void AudioFramesTaken(const short* frames, unsigned count, const MixTaken& taken);
+/* The port's own mixer's frames (mixer.h: stereo, 1.0 full, the host's sound
+   already in them), given out. */
+void AudioFramesMixed(const float* frames, unsigned count);
 /* Whether the SPU2's output goes anywhere (a device or --audio-wav). */
 bool AudioActive();
 /* What the ring holds beyond its target dropped (faded in from where it

@@ -58,6 +58,7 @@ bool OffThread();                       // on: and this is not the worker
 void Post(std::function<void()> work);  // run on the worker in order (now, if off)
 void Flush();                           // hand what was posted to the worker (each IOP run's samples)
 void Drain();                           // wait for what was posted
+void Finish();                          // ...the last of it, as the program ends (PS2HOST_SOUND_TIME: said how long it took)
 
 }  // namespace ps2host::libsd
 

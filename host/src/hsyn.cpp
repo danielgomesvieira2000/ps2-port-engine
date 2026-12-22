@@ -8,9 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <vector>
 
 #include "ps2host/libsd.h"
+#include "ps2host/mixer.h"
+#include "sound_check.h"
 
 namespace ps2host::hsyn {
 
@@ -19,15 +22,19 @@ namespace {
 using s32 = std::int32_t;
 using s8 = std::int8_t;
 using u16 = std::uint16_t;
+using s16 = std::int16_t;
 namespace sd = ps2host::libsd;
 namespace e = ps2host::libsd::entry;
 
 u32 Le32(const u8* p) { return u32(p[0]) | u32(p[1]) << 8 | u32(p[2]) << 16 | u32(p[3]) << 24; }
 u16 Le16(const u8* p) { return u16(p[0] | p[1] << 8); }
 
-/* A bank: the HD and where its chunks are; the BD's place in sound memory. */
+/* A bank: the HD and where its chunks are; the BD's place in sound memory -
+   for the port's own mixer, the BD itself and its samples decoded, each as it
+   is first played. */
 struct Bank {
-    std::vector<u8> hd;
+    std::vector<u8> hd, bd;
+    std::map<u32, mixer::SamplePtr> samples;
     u32 spu = 0;
     u32 prog = 0, sset = 0, smpl = 0, vagi = 0;     // the chunks' offsets in the HD
     bool ok = false;
@@ -42,6 +49,9 @@ struct Bank {
         return &hd[chunk + off];
     }
 };
+
+/* The bank's sample at `at` in its BD, for the mixer. */
+mixer::SamplePtr SampleAt(Bank& b, u32 at);
 
 struct Channel {
     int prog = 0;
@@ -93,8 +103,8 @@ struct Synth {
 };
 
 Synth& Y() {
-    static Synth s;
-    return s;
+    static Synth* const s = new Synth;          // (kept: the sound worker runs to the program's end)
+    return *s;
 }
 
 void Warn(const char* what) {
@@ -155,19 +165,60 @@ u32 Pitch(const Voice& v) {
     return std::min<u32>(u32((unsigned long long)pitch * (rate * 65536u / 48000u) >> 16), 0x3FFF);
 }
 
+mixer::SamplePtr SampleAt(Bank& b, u32 at) {
+    mixer::SamplePtr& s = b.samples[at];
+    if (!s) {
+        s = at < b.bd.size() ? mixer::DecodeAdpcm(&b.bd[at], b.bd.size() - at) : mixer::DecodeAdpcm(nullptr, 0);
+        if (s->ended_early) Warn("a sample without an end");
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------- the voices' player
+// The SPU2's model through libsd (written as the module wrote it), the port's
+// own mixer (ps2host/mixer.h), or - a test's - both.
+
+float Gain(u32 volume) { return float(volume) / 16384.0f; }      // (VOLL's 0x3FFF: full)
+
+void KeyOff(u32 core, u32 voices) {
+    if (mixer::Spu2()) sd::SetSwitch(e::kKeyOff | core, voices);
+    if (mixer::Native())
+        for (int i = 0; i < 24; ++i)
+            if (voices & (1u << i)) mixer::Main().Release(int(core), i);
+}
+
+/* A voice's envelope now, 0 to 0x7FFF; whether its sample has ended. */
+u32 LevelOf(const Voice& v) {
+    if (!mixer::Spu2()) return u32(mixer::Main().Level(v.core, v.index));
+    const u32 level = sd::GetParam(e::kEnvx | e::Voice(0, u32(v.core), u32(v.index)));
+    if (mixer::Native()) sound_check::Same("level", v.core, v.index, int(level), mixer::Main().Level(v.core, v.index));
+    return level;
+}
+bool EndedOf(const Voice& v) {
+    if (!mixer::Spu2()) return mixer::Main().Ended(v.core, v.index);
+    const bool ended = (sd::GetSwitch(e::kEndX | u32(v.core)) >> v.index) & 1;
+    // (A voice let go is freed by its level alone; the SPU2's runs on after its end, the mixer's does not.)
+    if (mixer::Native() && v.state != kReleased) sound_check::Same("end", v.core, v.index, ended, mixer::Main().Ended(v.core, v.index));
+    return ended;
+}
+
 void Write(Voice& v) {
     u32 l, r;
     Volume(v, &l, &r);
     const u32 p = Pitch(v);
     const u32 at = e::Voice(0, u32(v.core), u32(v.index));
     if (l != v.voll || r != v.volr) {
-        sd::SetParam(e::kVolL | at, l);
-        sd::SetParam(e::kVolR | at, r);
+        if (mixer::Spu2()) {
+            sd::SetParam(e::kVolL | at, l);
+            sd::SetParam(e::kVolR | at, r);
+        }
+        if (mixer::Native()) mixer::Main().Gains(v.core, v.index, Gain(l), Gain(r));
         v.voll = l;
         v.volr = r;
     }
     if (p != v.pitch) {
-        sd::SetParam(e::kPitch | at, p);
+        if (mixer::Spu2()) sd::SetParam(e::kPitch | at, p);
+        if (mixer::Native()) mixer::Main().Rate(v.core, v.index, p / 4096.0);
         v.pitch = p;
     }
 }
@@ -182,8 +233,11 @@ void Free(Voice& v) {
 /* A voice cut at once (0x6354, a steal): released fast, freed. */
 void Cut(Voice& v, bool free) {
     const u32 at = e::Voice(0, u32(v.core), u32(v.index));
-    sd::SetParam(e::kAdsr2 | at, 0xC021);
-    sd::SetSwitch(e::kKeyOff | u32(v.core), 1u << v.index);
+    if (mixer::Spu2()) {
+        sd::SetParam(e::kAdsr2 | at, 0xC021);
+        sd::SetSwitch(e::kKeyOff | u32(v.core), 1u << v.index);
+    }
+    if (mixer::Native()) mixer::Main().Cut(v.core, v.index);
     if (free) Free(v);
 }
 
@@ -248,7 +302,7 @@ void NoteOn(int port_index, int ch, int key, int vel, int id) {
                 for (auto& core : y.voices)
                     for (Voice& v : core)
                         if (v.state == kHeld && v.port == port_index && v.ch == ch && v.smpl[0xE] == smpl[0xE]) {
-                            sd::SetSwitch(e::kKeyOff | u32(v.core), 1u << v.index);
+                            KeyOff(u32(v.core), 1u << v.index);
                             v.state = kReleased;
                         }
             const int prio = smpl[0xF];
@@ -303,7 +357,7 @@ void NoteOff(int port_index, int ch, int key, int id) {
             }
         }
     for (u32 core = 0; core < 2; ++core)
-        if (off[core]) sd::SetSwitch(e::kKeyOff | core, off[core]);
+        if (off[core]) KeyOff(core, off[core]);
 }
 
 void AllSoundOffChannel(int port, int ch) {
@@ -329,7 +383,7 @@ void KeyOn() {
     // core by core, core 0's first, each core's key-on once its voices are set.
     std::vector<Voice*> ready;
     for (Voice* v : y.queue) {
-        if (sd::GetParam(e::kEnvx | e::Voice(0, u32(v->core), u32(v->index))) >= 1000) waiting.push_back(v);
+        if (LevelOf(*v) >= 1000) waiting.push_back(v);
         else ready.push_back(v);
     }
     for (u32 core = 0; core < 2; ++core) {
@@ -340,16 +394,36 @@ void KeyOn() {
             u32 l, r;
             Volume(*v, &l, &r);
             const u32 p = Pitch(*v);
-            sd::SetParam(e::kVolL | at, l);
-            sd::SetParam(e::kVolR | at, r);
-            sd::SetParam(e::kPitch | at, p);
-            sd::SetAddr(e::kSsa | at, v->spu_address);
-            sd::SetParam(e::kAdsr1 | at, Le16(v->smpl + 0x12));
-            sd::SetParam(e::kAdsr2 | at, Le16(v->smpl + 0x14));
+            if (mixer::Spu2()) {
+                sd::SetParam(e::kVolL | at, l);
+                sd::SetParam(e::kVolR | at, r);
+                sd::SetParam(e::kPitch | at, p);
+                sd::SetAddr(e::kSsa | at, v->spu_address);
+                sd::SetParam(e::kAdsr1 | at, Le16(v->smpl + 0x12));
+                sd::SetParam(e::kAdsr2 | at, Le16(v->smpl + 0x14));
+            }
             v->voll = l;
             v->volr = r;
             v->pitch = p;
             const u32 bit = 1u << v->index, flags = v->smpl[0x29];
+            v->state = kHeld;
+            v->since_kon = 0;
+            if (mixer::Native()) {
+                mixer::Note note;
+                note.sample = SampleAt(y.ports[v->port].bank, Le32(v->vagi));
+                note.rate = p / 4096.0;
+                note.left = Gain(l);
+                note.right = Gain(r);
+                note.attack_decay = Le16(v->smpl + 0x12);
+                note.sustain_release = Le16(v->smpl + 0x14);
+                note.dry_left = (flags & 1) != 0;
+                note.dry_right = (flags & 2) != 0;
+                note.wet_left = (flags & 4) != 0;
+                note.wet_right = (flags & 8) != 0;
+                mixer::Main().Start(v->core, v->index, note);
+                if (mixer::Spu2()) sound_check::Started(v->core, v->index, v->port, Le32(v->vagi), p, l, r);
+            }
+            if (!mixer::Spu2()) continue;
             y.noise[core] &= ~bit;
             sd::SetSwitch(e::kNoiseOn | core, y.noise[core]);
             // The dry and reverb sends from the sample's flags (bit 0 L, 1 R, 2 reverb L, 3 reverb R).
@@ -366,8 +440,6 @@ void KeyOn() {
             sd::SetSwitch(e::kVmixEL | core, wl);
             sd::SetSwitch(e::kVmixER | core, wr);
             on |= bit;
-            v->state = kHeld;
-            v->since_kon = 0;
         }
         if (on) sd::SetSwitch(e::kKeyOn | core, on);
     }
@@ -381,9 +453,8 @@ void Update() {
         for (Voice& v : core) {
             if (v.state == kFree || v.state == kQueued) continue;
             ++v.since_kon;
-            const u32 at = e::Voice(0, u32(v.core), u32(v.index));
-            const u32 envx = sd::GetParam(e::kEnvx | at);
-            const bool ended = (sd::GetSwitch(e::kEndX | u32(v.core)) >> v.index) & 1;
+            const u32 envx = LevelOf(v);
+            const bool ended = EndedOf(v);
             if ((v.state == kReleased && envx == 0) || (v.state != kReleased && ended && envx == 0 && v.since_kon > 3)) {
                 Free(v);
                 continue;
@@ -396,7 +467,7 @@ void Update() {
 
 void Effect(u32 core) {
     Synth::Effect& f = Y().effect[core];
-    sd::SetEffectAttr(core, f.mode, f.depth, f.depth, f.delay, f.feedback);
+    SetReverb(core, f.mode, f.depth, f.delay, f.feedback);
     f.mode &= ~0x100u;
 }
 
@@ -437,7 +508,7 @@ void Controller(int port_index, int ch, int cc, int value) {
                         off[v.core] |= 1u << v.index;
                     }
             for (u32 k = 0; k < 2; ++k)
-                if (off[k]) sd::SetSwitch(e::kKeyOff | k, off[k]);
+                if (off[k]) KeyOff(k, off[k]);
         }
         break;
     case 98: c.nrpn_lsb = value; break;
@@ -526,10 +597,21 @@ void Init() {
     }
 }
 
-bool Load(int port, u32 spu_address, const std::vector<u8>& hd) {
+void SetReverb(u32 core, u32 mode, s32 depth, u32 delay, u32 feedback) {
+    if (mixer::Spu2()) sd::SetEffectAttr(core, mode, depth, depth, delay, feedback);
+    if (!mixer::Native()) return;
+    // (The depth as EVOL takes it: 0x3FFF full, no sign.)
+    const float gain = (depth & 0x8000) ? 1.0f : float(s16(u32(depth) << 1)) / 32768.0f;
+    mixer::Main().SetReverb(int(core & 1), int(mode & 0xFF), gain, gain, int(delay), int(feedback), (mode & 0x100) != 0);
+    // On the console both cores' reverbs use the same memory (this driver puts both at its end): two at once would mix.
+    if ((core & 1) == 0 && (mode & 0xFF) != 0) Warn("a reverb on core 0, whose memory the console shared with core 1's");
+}
+
+bool Load(int port, u32 spu_address, const std::vector<u8>& hd, const std::vector<u8>& bd) {
     if (port < 0 || port >= kPorts) return false;
     Bank b;
     b.hd = hd;
+    if (mixer::Native()) b.bd = bd;
     b.spu = spu_address;
     // "IECSsreV" (SCEIVers), then "IECSdaeH" (SCEIHead) at 0x10: its chunk
     // size, the HD's size, the BD's, then the Prog, Sset, Smpl, Vagi chunks.

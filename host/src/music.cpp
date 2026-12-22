@@ -383,7 +383,7 @@ void MusicApply(const MixTaken& taken, short* frames, unsigned count) {
     }
 }
 
-MixTaken MusicTake(unsigned count) {
+MixTaken MusicTake(unsigned count, bool for_mixer) {
     MixTaken taken;
     taken.mixing = true;
     {
@@ -392,12 +392,20 @@ MixTaken MusicTake(unsigned count) {
         for (HostStream& st : h.s) {
             if (st.paused || st.frames.empty()) continue;
             const std::size_t n = std::min<std::size_t>(count, st.frames.size() / 2);
-            std::vector<int> add(2 * n);
-            for (std::size_t k = 0; k < n; ++k) {
-                add[2 * k] = int(std::lround(st.frames[2 * k] * st.left));
-                add[2 * k + 1] = int(std::lround(st.frames[2 * k + 1] * st.right));
+            if (for_mixer) {
+                MixTaken::Input in;
+                in.frames.assign(st.frames.begin(), st.frames.begin() + std::ptrdiff_t(2 * n));
+                in.left = st.left;
+                in.right = st.right;
+                taken.inputs.push_back(std::move(in));
+            } else {
+                std::vector<int> add(2 * n);
+                for (std::size_t k = 0; k < n; ++k) {
+                    add[2 * k] = int(std::lround(st.frames[2 * k] * st.left));
+                    add[2 * k + 1] = int(std::lround(st.frames[2 * k + 1] * st.right));
+                }
+                taken.streams.push_back(std::move(add));
             }
-            taken.streams.push_back(std::move(add));
             st.frames.erase(st.frames.begin(), st.frames.begin() + std::ptrdiff_t(2 * n));
             st.played += n;
         }
