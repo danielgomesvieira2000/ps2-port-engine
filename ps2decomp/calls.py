@@ -13,9 +13,11 @@ register before anything writes it, or passes it on to a callee that reads it.
 from __future__ import annotations
 
 import collections
+import functools
 import re
 import struct
 
+from .analysis import ImageAnalyzer
 from .r5900 import DISASM
 from .structs import argument_use
 from .symexec import FLOAT_ARG_BASE, FLOAT_ARG_REGS
@@ -151,24 +153,22 @@ def float_returning(database, image, base) -> frozenset:
         return DISASM.decode(struct.unpack_from("<I", image, pc - base)[0], pc)
 
     found, tails = set(), collections.defaultdict(set)
-    for func in functions.values():
-        start, end = func["addr"], func["end"]
-        for pc in range(start, end, 4):
-            ins = decode(pc)
-            if ins.is_jump and ins.mnemonic == "j" and ins.target in functions                     and not (start <= ins.target < end):
-                tails[start].add(ins.target)
-            if not ins.is_call or ins.target not in functions:
-                continue
-            for after in range(pc + 8, min(end, pc + 8 + 4 * _RESULT_WINDOW), 4):
-                step = decode(after)
-                if step.is_branch or step.is_jump or step.is_call:
-                    break
-                read, written = _float_operands(step)
-                if 0 in read:
-                    found.add(ins.target)
-                    break
-                if 0 in written:
-                    break
+    for start, end, pc in _every_word(functions, image, base):
+        ins = decode(pc)
+        if ins.is_jump and ins.mnemonic == "j" and ins.target in functions and ins.target != start:
+            tails[start].add(ins.target)
+        if not ins.is_call or ins.target not in functions:
+            continue
+        for after in range(pc + 8, min(end, pc + 8 + 4 * _RESULT_WINDOW), 4):
+            step = decode(after)
+            if step.is_branch or step.is_jump or step.is_call:
+                break
+            read, written = _float_operands(step)
+            if 0 in read:
+                found.add(ins.target)
+                break
+            if 0 in written:
+                break
     work = list(found)
     while work:
         for target in tails.get(work.pop(), ()):
@@ -191,22 +191,19 @@ def int_returning(database, image, base) -> frozenset:
         return DISASM.decode(struct.unpack_from("<I", image, pc - base)[0], pc)
 
     found, tails = set(), collections.defaultdict(set)
-    for func in functions.values():
-        start, end = func["addr"], func["end"]
-        for pc in range(start, end, 4):
-            ins = decode(pc)
-            if ins.is_jump and ins.mnemonic == "j" and ins.target in functions \
-                    and not (start <= ins.target < end):
-                tails[start].add(ins.target)
-            if not ins.is_call or ins.target not in functions:
-                continue
-            for after in range(pc + 8, min(end, pc + 8 + 4 * _RESULT_WINDOW), 4):
-                step = decode(after)
-                if 2 in _read_registers(step):
-                    found.add(ins.target)
-                    break
-                if step.is_branch or step.is_jump or step.is_call or _written_register(step) == 2:
-                    break
+    for start, end, pc in _every_word(functions, image, base):
+        ins = decode(pc)
+        if ins.is_jump and ins.mnemonic == "j" and ins.target in functions and ins.target != start:
+            tails[start].add(ins.target)
+        if not ins.is_call or ins.target not in functions:
+            continue
+        for after in range(pc + 8, min(end, pc + 8 + 4 * _RESULT_WINDOW), 4):
+            step = decode(after)
+            if 2 in _read_registers(step):
+                found.add(ins.target)
+                break
+            if step.is_branch or step.is_jump or step.is_call or _written_register(step) == 2:
+                break
     work = list(found)
     while work:
         for target in tails.get(work.pop(), ()):
@@ -223,38 +220,9 @@ def v0_preserving(database, image, base) -> frozenset:
     either, returns with the caller's $v0 still in place - and callers do rely on
     that, returning a value they set before the call. Treating such a call's $v0 as
     the callee's result made the model return whatever the callee happened to start
-    with. A call through a register or a kernel call (which returns in $v0) rules
-    a function out; the rest is a fixed point over the call graph.
+    with. Found as preserved_registers finds the others.
     """
-    from .structs import _written_register
-
-    functions = {f["addr"]: f for f in database["functions"] if f["size"]}
-    candidates, needs = set(), {}
-    for address, func in functions.items():
-        writes, callees = False, set()
-        for pc in range(func["addr"], func["end"], 4):
-            ins = DISASM.decode(struct.unpack_from("<I", image, pc - base)[0], pc)
-            if _written_register(ins) == 2 or ins.mnemonic in ("syscall", "jalr"):
-                writes = True
-                break
-            if ins.is_call or (ins.is_jump and not ins.is_return and ins.mnemonic != "jr"):
-                if not (func["addr"] <= ins.target < func["end"]):
-                    callees.add(ins.target)
-            elif ins.mnemonic == "jr" and not ins.is_return:
-                writes = True                     # a jump table: unknown targets
-                break
-        if not writes:
-            candidates.add(address)
-            needs[address] = callees
-    preserving = set(candidates)
-    changed = True
-    while changed:
-        changed = False
-        for address in list(preserving):
-            if not needs[address] <= preserving:
-                preserving.discard(address)
-                changed = True
-    return frozenset(preserving)
+    return frozenset(preserved_registers(database, image, base, frozenset((2,))))
 
 
 def v0_setting(database, image, base) -> frozenset:
@@ -388,10 +356,10 @@ def preserved_registers(database, image, base, every=frozenset(PRESERVABLE), wri
     function that never touches it (Resident Evil Outbreak's 0x00190100 holds
     its argument in $t1 across a call to 0x0018F570, and reads it after).
     A register is preserved by a function that writes it nowhere - not in its
-    body, its cold chunks, or any function it calls or jumps to. A call through
-    a register, a kernel call, a jump table, a branch or a fall-through out of
-    the function's known code, or a call into the middle of something, and
-    nothing is: a fixed point over the call graph, from the conservative side.
+    body, its cold blocks, the cases of its jump tables, or any function it calls
+    or jumps to. A call through a register, a kernel call, a jump table that is
+    not found, or a call into the middle of something, and nothing is: a fixed
+    point over the call graph, from the conservative side.
     """
     functions = {f["addr"]: f for f in database["functions"] if f["size"]}
     if writes is None:
@@ -400,36 +368,17 @@ def preserved_registers(database, image, base, every=frozenset(PRESERVABLE), wri
             return () if register is None else (register,)
     kept, needs = {}, {}
     for address, func in functions.items():
-        ranges = [(func["addr"], func["end"])] + [tuple(c) for c in func.get("chunks") or ()]
-
-        def inside(target):
-            return any(low <= target < high for low, high in ranges)
-
         written, callees, unknown = set(), set(), False
-        for low, high in ranges:
-            last = DISASM.decode(struct.unpack_from("<I", image, high - 8 - base)[0], high - 8)
-            if not last.ends_block:
-                unknown = True                       # runs on past what is known
-            for pc in range(low, high, 4):
-                ins = DISASM.decode(struct.unpack_from("<I", image, pc - base)[0], pc)
-                if ins.mnemonic in ("syscall", "jalr") or (ins.mnemonic == "jr" and not ins.is_return):
-                    unknown = True
-                    break
-                written.update(writes(ins))
-                if (ins.is_call or ins.is_jump or ins.is_branch) and not ins.is_return:
-                    if ins.target is None or ins.target < 0:
-                        unknown = True
-                    elif ins.is_call or not inside(ins.target):
-                        if ins.is_branch and not ins.is_call:
-                            unknown = True           # a branch out of the function
-                        elif ins.target in functions:
-                            callees.add(ins.target)
-                        else:
-                            unknown = True
-            if unknown:
-                break
+        for first, _defs, _successors, is_call in _graph(
+                func, image, base, functions, lambda ins: (ins, 0)).values():
+            if is_call:
+                unknown = unknown or first is None
+                callees.add(first)
+            else:
+                unknown = unknown or first.mnemonic == "syscall"
+                written.update(writes(first))
         kept[address] = frozenset() if unknown else every - written
-        needs[address] = callees
+        needs[address] = frozenset() if unknown else callees
     changed = True
     while changed:
         changed = False
@@ -462,7 +411,8 @@ def stack_readers(database, image, base) -> frozenset:
     readers, frameless_calls = set(), {}
     for address, func in functions.items():
         frame, reads, callees = 0, False, set()
-        for pc in range(func["addr"], func["end"], 4):
+        own = code_of(func, image, base, functions)
+        for pc in [pc for low, high in own for pc in range(low, high, 4)]:
             ins = DISASM.decode(struct.unpack_from("<I", image, pc - base)[0], pc)
             if ins.mnemonic in ("addiu", "daddiu") and ins.rs == 29:
                 if ins.rt == 29:
@@ -477,7 +427,7 @@ def stack_readers(database, image, base) -> frozenset:
                 if ins.rd != 29:
                     reads = True                 # $sp copied with no frame: its caller's
             if (ins.is_call or ins.is_jump) and ins.target is not None and ins.target >= 0:
-                if not func["addr"] <= ins.target < func["end"]:
+                if not any(low <= ins.target < high for low, high in own):
                     callees.add(ins.target)
         if reads:
             readers.add(address)
@@ -558,75 +508,172 @@ def _effects(ins) -> tuple:
     return uses, defs
 
 
-def _graph(func, image, base, functions, effects=None, kept=None) -> list:
-    """The function as nodes (uses, defs, successors, call target) in address order.
+def pieces(func) -> list:
+    """A function's code as the database has it: its body, then its pieces out of
+    line - the cold blocks and the cases of its jump tables, which lie among other
+    functions' (analysis.py `chunks`). An overlay's external functions are listed
+    without theirs: _graph finds them by following the code."""
+    return [(func["addr"], func["end"])] + sorted(
+        (low, high) for low, high in func.get("chunks") or () if high > low)
 
-    A call is its own node after its delay slot: it uses whatever the callee reads
-    and defines every argument register, all of which are caller-saved. A call
-    target of None means "reads everything" - a call through a register, a jump
-    table, a jump to somewhere that is not a known function.
+
+@functools.lru_cache(maxsize=8)
+def _analyzer(image, base):
+    return ImageAnalyzer(image, base)
+
+
+# As many instructions outside a function's listed pieces are followed (what is
+# not code would lead anywhere); a path past them is one nothing is known of.
+_BEYOND = 16384
+
+
+def _graph(func, image, base, functions, effects=None, kept=None, clobbers=ALL_ARGUMENTS,
+           cases=None) -> dict:
+    """The function as nodes {key: (uses, defs, successors, is_call)}, over every
+    piece of it and through its jump tables. A key is an instruction's address,
+    ("slot", address) for a delay slot run with its jump, ("call", address of the
+    jal) or ("tail", address of the jump); an address may stand for an unknown
+    callee, too, where a path is followed no further.
+
+    A call is its own node after its delay slot, with the callee in place of the
+    uses: it uses whatever that reads, and defines the `clobbers` (by default every
+    argument register, all of which are caller-saved). A callee of None means
+    "reads everything" - a call through a register, a jump table that is not
+    found, a call to somewhere that is not a known function.
+
+    Code in no listed piece and in no function's is followed where a path leads
+    there: a branch out of the body goes on to what it reaches. Running or jumping
+    into another function's start is a tail call.
 
     `effects` stands in for _effects (another view of an instruction's registers).
-    With `kept` ({function: mask of argument-vector indices it leaves alone}) a
-    call defines only what its callee may write: an argument register read after
-    a call that does not touch it is still the caller's argument.
+    With `kept` ({function: mask of the clobbers it leaves alone}) a call defines
+    only what its callee may write: an argument register read after a call that
+    does not touch it is still the caller's argument. `cases`(address of the jr,
+    register) may name targets of a jump whose table the analysis does not find;
+    the jump still leads to the unknown as well.
     """
-    _effects = effects or globals()["_effects"]
-    start, end = func["addr"], func["end"]
+    effects = effects or _effects
+    kept = kept or {}
+    top = base + len(image)
+    held = lambda address: base <= address and address + 4 <= top
+    ranges = [(low, min(high, top)) for low, high in pieces(func) if held(low)]
     nodes = {}
-    slots = set()
 
     def decode(address):
         return DISASM.decode(struct.unpack_from("<I", image, address - base)[0], address)
 
-    address = start
-    while address < end:
-        if address in slots:
-            address += 4
-            continue
+    def add(address):
         ins = decode(address)
-        uses, defs = _effects(ins)
-        if not ins.has_delay_slot or address + 4 >= end:
-            successors = [address + 4] if address + 4 < end else []
-            if ins.has_delay_slot or (ins.is_jump and not ins.is_call):
-                successors = []
-            nodes[address] = (uses, defs, successors, False)
-            address += 4
-            continue
+        uses, defs = effects(ins)
+        leaves = ("tail", address)
 
-        slot = address + 4
-        slots.add(slot)
-        slot_uses, slot_defs = _effects(decode(slot))
-        after = address + 8
-        target = ins.target
-        inside = start <= target < end
+        def to(target):
+            """The key control goes to: the code there, or a node for leaving."""
+            if target != func["addr"] and target in functions or not held(target):
+                key = leaves if leaves not in nodes else ("tail", address + 4)
+                nodes[key] = (target if target in functions else None, 0, [], True)
+                return key
+            return target
 
+        if not ins.has_delay_slot or not held(address + 4):
+            ends = ins.is_jump or ins.has_delay_slot
+            nodes[address] = (uses, defs, [] if ends else [to(address + 4)], False)
+            return
+        slot, after = ("slot", address + 4), address + 8
         if ins.is_call:
-            callee = target if ins.mnemonic == "jal" and target in functions else None
-            nodes[address] = (uses, defs, [slot], False)
-            nodes[slot] = (slot_uses, slot_defs, [("call", address)], False)
-            left = kept.get(callee, 0) if kept and callee is not None else 0
-            nodes[("call", address)] = (callee, ALL_ARGUMENTS & ~left, [after], True)
+            callee = ins.target if ins.mnemonic == "jal" and ins.target in functions else None
+            nodes["call", address] = (callee, clobbers & ~kept.get(callee, 0), [to(after)], True)
+            taken = [("call", address)]
         elif ins.is_return:
-            nodes[address] = (uses, defs, [slot], False)
-            nodes[slot] = (slot_uses, slot_defs, [], False)
+            taken = []
         elif ins.is_branch:
-            branch_targets = [target] if inside else [("tail", address)]
-            nodes[address] = (uses, defs, [slot] + ([after] if ins.is_likely else []), False)
-            nodes[slot] = (slot_uses, slot_defs,
-                           branch_targets + ([] if ins.is_likely else [after]), False)
-            if not inside:
-                nodes[("tail", address)] = (None, 0, [], True)
-        else:                                     # j, b, jr to somewhere else
-            nodes[address] = (uses, defs, [slot], False)
-            if inside:
-                nodes[slot] = (slot_uses, slot_defs, [target], False)
+            taken = [to(ins.target)]
+            if ins.mnemonic != "b" and not ins.is_likely:
+                taken.append(to(after))
+        elif ins.mnemonic == "jr":
+            table = _analyzer(image, base).jump_table(address, ins.rs)
+            if table:
+                taken = []
+                for target in dict.fromkeys(table):
+                    if target != func["addr"] and target in functions:
+                        nodes["tail", address, target] = (target, 0, [], True)
+                        target = ("tail", address, target)
+                    taken.append(target)
             else:
-                callee = target if target in functions else None
-                nodes[slot] = (slot_uses, slot_defs, [("tail", address)], False)
-                nodes[("tail", address)] = (callee, 0, [], True)
-        address += 8
+                named = cases(address, ins.rs) if cases else ()
+                taken = [a for a in named if any(low <= a < high for low, high in ranges)]
+                taken = taken or [low for low, _high in ranges[1:]]
+                nodes[leaves] = (None, 0, [], True)
+                taken.append(leaves)
+        else:
+            taken = [to(ins.target)]
+        nodes[address] = (uses, defs, [slot] + ([to(after)] if ins.is_likely else []), False)
+        nodes[slot] = (*effects(decode(address + 4)), taken, False)
+
+    for low, high in ranges:
+        address = low
+        while address < high:                    # a slot is a node by itself only if jumped to
+            add(address)
+            address += 8 if ("slot", address + 4) in nodes else 4
+    ahead = [a for node in list(nodes.values()) for a in node[2]]
+    beyond = 0
+    while ahead:
+        address = ahead.pop()
+        if address in nodes or not isinstance(address, int):
+            continue
+        if beyond == _BEYOND or not held(address) or not decode(address).is_valid:
+            nodes[address] = (None, 0, [], True)
+            continue
+        beyond += 1
+        add(address)
+        ahead += [a for key in (address, ("slot", address + 4), ("call", address))
+                  if key in nodes for a in nodes[key][2]]
     return nodes
+
+
+def code_of(func, image, base, functions) -> list:
+    """The function's code as runs [(low, high)]: its pieces, and what they lead
+    to that is in none."""
+    held = {a for low, high in pieces(func) for a in range(low, high, 4)
+            if base <= a and a + 4 <= base + len(image)}
+    for key, node in _graph(func, image, base, functions, lambda ins: (0, 0)).items():
+        if isinstance(key, int) and not node[3]:
+            held.add(key)
+        elif not isinstance(key, int) and key[0] == "slot":
+            held.add(key[1])
+    runs = []
+    for address in sorted(held):
+        if runs and runs[-1][1] == address:
+            runs[-1][1] = address + 4
+        else:
+            runs.append([address, address + 4])
+    return [tuple(run) for run in runs]
+
+
+def _every_word(functions, image, base):
+    """(function, end of the run, address) of every instruction of them."""
+    for func in functions.values():
+        for low, high in code_of(func, image, base, functions):
+            for address in range(low, high, 4):
+                yield func["addr"], high, address
+
+
+def loose_code(functions, seen, image, base) -> list:
+    """The stretches between these functions that hold a call and are in none
+    (`seen`: the addresses that are)."""
+    stretches, start = [], None
+    low = max(min((f["addr"] for f in functions), default=0), base)
+    high = min(max((f["end"] for f in functions), default=0), base + len(image) - 3)
+    for address in range(low, high, 4):
+        if address in seen:
+            start = None
+        elif start is None:
+            start = address
+            stretches.append([address, address + 4])
+        else:
+            stretches[-1][1] = address + 4
+    word = lambda a: struct.unpack_from("<I", image, a - base)[0]
+    return [(a, b) for a, b in stretches if any(word(at) >> 26 == 3 for at in range(a, b, 4))]
 
 
 def _live_in(nodes, start, parameters) -> int:

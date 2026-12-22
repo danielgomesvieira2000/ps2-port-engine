@@ -75,9 +75,12 @@ def relied_registers(database, image, base, kept: dict, parameters: dict) -> dic
     floats = calls.float_returning(database, image, base)
     argument = [4 + i for i in range(8)] + [FLOAT + 12 + i for i in range(8)]
     read_by = {a: sum(1 << argument[i] for i in p) for a, p in parameters.items()}
-    relied, callees = {}, {}
-    for address, func in functions.items():
+    relied, callees, seen = {}, {}, set()
+
+    def look(func):
+        address = func["addr"]
         nodes = calls._graph(func, image, base, functions, _all_effects)
+        seen.update(k if isinstance(k, int) else k[1] for k in nodes)
         at_return = (1 << 2 if address in returning else 0) | \
                     (1 << FLOAT if address in floats else 0)
         live = dict.fromkeys(nodes, 0)
@@ -114,6 +117,14 @@ def relied_registers(database, image, base, kept: dict, parameters: dict) -> dic
                 found = after & kept[first]
                 if found:
                     relied[first] = relied.get(first, 0) | found
+
+    for func in functions.values():
+        look(func)
+    # Code the analysis has in no function calls them as well.
+    outside = {f["addr"] for f in database.get("external_functions") or ()}
+    own = [f for a, f in functions.items() if a not in outside]
+    for low, high in calls.loose_code(own, seen, image, base):
+        look({"addr": low, "end": high})
     work = list(relied)
     while work:
         address = work.pop()
@@ -146,9 +157,8 @@ def wide_results(database, image, base) -> frozenset:
     graphs = {}
     for address, func in functions.items():
         nodes = calls._graph(func, image, base, functions, lambda ins: (ins, 0))
-        order = sorted((k for k in nodes if isinstance(k, int)))
-        order += [k for k in nodes if not isinstance(k, int)]
-        order.sort(key=lambda k: k if isinstance(k, int) else k[1] + 6)
+        order = sorted(nodes, key=lambda k: k if isinstance(k, int) else
+                       k[1] + (0 if k[0] == "slot" else 6))
         graphs[address] = (nodes, order)
     callers = {}
     for address, (nodes, _order) in graphs.items():
@@ -158,7 +168,7 @@ def wide_results(database, image, base) -> frozenset:
 
     def solve(address, wide) -> bool:
         nodes, order = graphs[address]
-        into = {order[0]: 0} if order else {}
+        into = {address: 0}
         slots, result, changed = set(), False, True
         while changed:
             changed = False

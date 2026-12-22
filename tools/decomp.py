@@ -1043,13 +1043,114 @@ class Arity(dict):
 FACTS_VERSION = "1"
 
 
+def _overlays(game) -> dict:
+    """{directory: (start, end, image, the images in memory with it, {function
+    starts})} of the overlays of a game (or of the game an overlay is of), those
+    analysed."""
+    base = game.base or game
+    found = {}
+    for relative in base.overlays:
+        directory = os.path.normpath(base.path(relative))
+        described = os.path.join(directory, "game.json")
+        analysed = os.path.join(directory, "build", "functions.json")
+        if not (os.path.exists(described) and os.path.exists(analysed)):
+            continue
+        with open(described, encoding="utf-8") as handle:
+            overlay = json.load(handle)["overlay"]
+        image = lambda entry: os.path.normcase(os.path.normpath(os.path.join(directory, entry["image"])))
+        with open(analysed, encoding="utf-8") as handle:
+            starts = {f["addr"] for f in json.load(handle)["functions"]}
+        start = int(overlay["address"], 0)
+        size = int(overlay.get("size", "0"), 0) or os.path.getsize(image(overlay))
+        found[directory] = (start, start + size, image(overlay),
+                            {image(e) for e in overlay.get("resident", ())}, starts)
+    return found
+
+
+def _ambiguous_starts(game) -> frozenset:
+    """Where a function outside this program is another one in another overlay
+    that may be loaded there instead: a call to it is not known to be to the one
+    this program was analysed with, and nothing is said of what it reads."""
+    if game.base is None:
+        return frozenset()
+    overlays = _overlays(game)
+    own = overlays.get(os.path.normpath(game.directory))
+    if own is None:
+        return frozenset()
+    beside = [o for o in overlays.values() if o[2] in own[3]]
+    others = [o for o in overlays.values() if o[2] not in own[3] and o is not own]
+    return frozenset(a for b in beside for o in others for a in b[4] & o[4]
+                     if o[0] <= a < o[1])
+
+
+def calls_of(func, image: bytes, base: int) -> set:
+    """Every function a function calls: the analysis's list, and what its
+    machine code names besides - an overlay's functions, the executable's calls
+    to which its own analysis cannot know."""
+    found = set(func.get("calls", ()))
+    for low, high in calls.pieces(func):
+        for address in range(low, min(high, base + len(image) - 3), 4):
+            word = int.from_bytes(image[address - base:address - base + 4], "little")
+            if word >> 26 == 3:
+                found.add((word & 0x03FFFFFF) << 2)
+    return found
+
+
+def callee_facts(game, database, image: bytes, base: int, functions) -> Arity:
+    """What a check of these functions is told of their callees and of what
+    their callers rely on. A callee in an overlay is known when just one overlay
+    has a function there, by that overlay's facts as last found."""
+    facts = call_facts(game, database, image, base)
+    parameters, unknown = facts["parameters"], facts["unknown"]
+    arity = Arity()
+    arity.kept, arity.wide, arity.relied = dict(facts["kept"]), set(facts["wide"]), dict(facts["relied"])
+    elsewhere = {}
+    for target in set().union(*(calls_of(f, image, base) for f in functions)) if functions else ():
+        if target in parameters:
+            arity[target] = 0xFFFFFFFF if target in unknown else sum(1 << i for i in parameters[target])
+        else:
+            elsewhere[target] = None
+            arity[target] = 0xFFFFFFFF
+    if elsewhere:
+        overlays = _overlays(game)
+        for directory, overlay in overlays.items():
+            here = [t for t in elsewhere if t in overlay[4] and
+                    sum(t in o[4] for o in overlays.values()) == 1]
+            path = os.path.join(directory, "build", "decomp_call_facts.json")
+            if not here or not os.path.exists(path):
+                continue
+            with open(path, encoding="utf-8") as handle:
+                theirs = json.load(handle)
+            lost, wide = set(theirs["unknown"]), set(theirs["wide"])
+            for target in here:
+                name = str(target)
+                if target not in lost and name in theirs["parameters"]:
+                    arity[target] = sum(1 << i for i in theirs["parameters"][name])
+                arity.kept[target] = theirs["kept"].get(name, 0)
+                if target in wide:
+                    arity.wide.add(target)
+    for address, mask in overlay_reliance(game).items():
+        arity.relied[address] = arity.relied.get(address, 0) | mask & arity.kept.get(address, 0)
+    return arity
+
+
+def facts_key(func, arity, image: bytes, base: int) -> str:
+    """The facts one function's check rests on: a stored outcome is reused only
+    while they are what they were."""
+    rows = sorted((t, arity.get(t, 0xFFFFFFFF), arity.kept.get(t, 0), t in arity.wide)
+                  for t in calls_of(func, image, base))
+    rows = [r for r in rows if r[1:] != (0xFFFFFFFF, 0, False)]          # nothing known
+    return hashlib.sha256(repr((rows, arity.relied.get(func["addr"], 0))).encode()).hexdigest()[:16]
+
+
 def call_facts(game, database, image: bytes, base: int) -> dict:
     """exact_parameters' and callfacts' answers for a program, kept in its build
     directory under the image, its analysis and the code that finds them: a
     check of one file does not solve the whole call graph again."""
-    digest = hashlib.sha256(FACTS_VERSION.encode())
+    ambiguous = _ambiguous_starts(game)
+    digest = hashlib.sha256(("%s %s" % (FACTS_VERSION, sorted(ambiguous))).encode())
     _hash_files(digest, [os.path.abspath(__file__), game.elf_path, game.database_path] +
-                [os.path.join(ENGINE, "ps2decomp", n) for n in ("callfacts.py", "calls.py", "structs.py", "r5900.py")])
+                [os.path.join(ENGINE, "ps2decomp", n) for n in ("analysis.py", "callfacts.py", "calls.py", "structs.py", "r5900.py")])
     key = digest.hexdigest()
     path = game.path(os.path.join(game.build, "decomp_call_facts.json"))
     kept_facts = None
@@ -1060,6 +1161,8 @@ def call_facts(game, database, image: bytes, base: int) -> dict:
         except (OSError, ValueError):
             kept_facts = None
     if kept_facts is None or kept_facts.get("key") != key:
+        database = dict(database, external_functions=[
+            f for f in database.get("external_functions") or () if f["addr"] not in ambiguous])
         whole = callfacts.with_externals(database)
         kept = callfacts.kept_registers(whole, image, base)
         parameters, unknown = exact_parameters(database, image, base, kept)
@@ -1128,7 +1231,7 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
     pairs = "\n".join("    {0x%08Xu, P_%08X, F_%08X, %d, kPool_%08X, int(sizeof kPool_%08X / 8), 0x%Xull},"
                       % (a, a, a, returns[a], a, a, relied.get(a, 0)) for a in addresses)
     table = "\n".join("    {0x%08Xu, 0x%Xu, 0x%Xull, %s}," % (t, m, kept.get(t, 0), "true" if t in wide else "false")
-                      for t, m in sorted(arity.items())) or "    {0u, 0xFFFFu, 0ull, false},"
+                      for t, m in sorted(arity.items())) or "    {0xFFFFFFFFu, 0xFFFFFFFFu, 0ull, false},"
     words = "\n".join("    {0x%08Xu, 0x%08Xu}," % (a, w) for a, w in sorted((constants or {}).items()))
     driver = HARNESS % {"declarations": declarations + "\n" + pools, "pairs": pairs, "arity": table,
                         "constants": words or "    {0u, 0u},"}
@@ -1252,7 +1355,8 @@ def write_verified(game, verified: list) -> str:
 # memory prepared for just its functions (as --file does), so its outcome
 # depends on nothing but what goes into the key below: the file, the shared
 # headers, the runtime's headers, these tools, the image and its analysis, the
-# interpreter's seeds, the forms it is compared with, and the number of cases.
+# interpreter's seeds, the forms it is compared with, and the number of cases -
+# and, function by function, what is known of its callees and callers (facts_key).
 # An outcome whose key is unchanged is reused; every other file is checked
 # again, several at a time.
 
@@ -1382,6 +1486,13 @@ def emit_parallel(game, args, sources) -> int:
     os.makedirs(cache, exist_ok=True)
     common = common_key(game, args.cases)
     forms = shipped_forms(game, [a for _p, _t, entries in sources for a, _l, _r in entries])
+    database = game.load_database()
+    section = game.load_elf().exec_sections[0]
+    image = game.load_elf().section_data(section)
+    functions = [f for f in database["functions"]
+                 if f["addr"] in {a for _p, _t, entries in sources for a, _l, _r in entries}]
+    arity = callee_facts(game, database, image, section.addr, functions)
+    facts = {"0x%08X" % f["addr"]: facts_key(f, arity, image, section.addr) for f in functions}
     report, todo, reused = {}, [], 0
     for path, text, entries in sources:
         name = os.path.basename(path)
@@ -1393,30 +1504,38 @@ def emit_parallel(game, args, sources) -> int:
                 outcome = json.load(handle)
         if outcome is not None and not args.recheck and outcome.get("key") == key and \
                 set(outcome["functions"]) == {"0x%08X" % a for a, _l, _r in entries}:
-            report.update(outcome["functions"])
-            reused += 1
+            # Of a file that is the same, just the functions told something
+            # else of their callees or callers are checked again.
+            stale = [a for a in outcome["functions"]
+                     if outcome.get("facts", {}).get(a) != facts.get(a)]
+            if not stale:
+                report.update(outcome["functions"])
+                reused += 1
+            else:
+                todo.append((name, key, stored, stale, outcome["functions"]))
         else:
-            todo.append((name, key, stored))
+            todo.append((name, key, stored, (), {}))
     print("  %d files: %d unchanged (outcomes reused), %d to check, %d at a time"
           % (len(sources), reused, len(todo), args.jobs))
     started = time.time()
 
     def check(item):
-        name, key, stored = item
+        name, key, stored, stale, before = item
         out = os.path.join(cache, name + ".new.json")
         if os.path.exists(out):
             os.remove(out)
         command = [sys.executable, os.path.abspath(__file__), "--game", game.directory,
                    "--file", name, "--cases", str(args.cases), "--report", out] + \
-            (["--recheck"] if args.recheck else [])
+            [word for a in stale for word in ("--only", a)] + (["--recheck"] if args.recheck else [])
         run = subprocess.run(command, capture_output=True, text=True)
         if not os.path.exists(out):
             return name, None, (run.stdout + run.stderr).strip().splitlines()[-12:]
         with open(out, encoding="utf-8") as handle:
-            functions = json.load(handle)
+            functions = {**before, **json.load(handle)}
         os.remove(out)
         with open(stored, "w", encoding="utf-8") as handle:
-            json.dump({"key": key, "functions": functions}, handle, indent=1)
+            json.dump({"key": key, "facts": {a: facts.get(a) for a in functions},
+                       "functions": functions}, handle, indent=1)
         return name, functions, None
 
     broken = []
@@ -1551,16 +1670,7 @@ def main(argv=None) -> int:
     library = liftcheck.LiftedFunctions(dll, machine, testplan.VERIFY_BUDGET)
     returns = {a: RETURNS[r] for a, (_l, r) in declared.items()}
 
-    facts = call_facts(game, database, image, section.addr)
-    parameters, unknown = facts["parameters"], facts["unknown"]
-    targets = set()
-    for func in functions:
-        targets.update(func.get("calls", ()))
-    arity = Arity({t: 0xFFFFFFFF if t in unknown or t not in parameters
-                   else sum(1 << i for i in parameters[t]) for t in targets})
-    arity.kept, arity.wide, arity.relied = facts["kept"], facts["wide"], dict(facts["relied"])
-    for address, mask in overlay_reliance(game).items():
-        arity.relied[address] = arity.relied.get(address, 0) | mask & facts["kept"].get(address, 0)
+    arity = callee_facts(game, database, image, section.addr, functions)
 
     seeds = interpreter_seeds(game)
     code = sorted((f["addr"], f["addr"] + size_of(f)) for f in database["functions"])

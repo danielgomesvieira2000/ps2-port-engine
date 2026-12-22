@@ -80,5 +80,115 @@ class CallFacts(unittest.TestCase):
         self.assertEqual(callfacts.wide_results(database, image, BASE), {at[0], at[2]})
 
 
+def lui(rt, imm): return i_type(0x0F, 0, rt, imm)
+def sltiu(rt, rs, imm): return i_type(0x0B, rs, rt, imm)
+def addu(rd, rs, rt): return r_type(rs, rt, rd, 0x21)
+def sll(rd, rt, sa): return r_type(0, rt, rd, 0, sa)
+def beq(rs, rt, words): return i_type(0x04, rs, rt, words)
+
+
+def jr(rs): return rs << 21 | 8
+
+
+class Pieces(unittest.TestCase):
+    """A function's cold blocks and the cases of its jump tables lie outside its
+    bounds: what they read, write, call and return is the function's as well."""
+    LEAF, SWITCH, CASE, TABLE = BASE, BASE + 0x40, BASE + 0x100, BASE + 0x200
+    AT, T0 = 1, 8
+
+    def program(self, case, leaf=(JR_RA, NOP), listed=True, bound=2):
+        """f(n): switch (n) { case 0: `case`; case 1: return 1; }, with a leaf it may call."""
+        body = [sltiu(self.AT, A0, bound), beq(self.AT, 0, 9), NOP, lui(self.AT, self.TABLE >> 16),
+                addiu(self.AT, self.AT, self.TABLE), sll(V1, A0, 2), addu(V1, self.AT, V1), lw(V1, 0, V1),
+                jr(V1), NOP, NOP, JR_RA, addiu(V0, 0, 1)]
+        if not bound:
+            body[0] = addiu(self.AT, 0, 1)
+        words = {self.LEAF: leaf, self.SWITCH: body, self.CASE: case,
+                 self.TABLE: [self.CASE, self.SWITCH + 44]}
+        image = bytearray(0x208)
+        for at, listing in words.items():
+            struct.pack_into("<%dI" % len(listing), image, at - BASE, *listing)
+        functions = [{"addr": a, "end": a + 4 * len(words[a]), "size": 4 * len(words[a]), "calls": []}
+                     for a in (self.LEAF, self.SWITCH)]
+        if listed:
+            functions[1]["chunks"] = [[self.CASE, self.CASE + 4 * len(case)]]
+        return {"functions": functions, "regions": []}, bytes(image), BASE
+
+    ENTER = [addiu(SP, SP, -16), sd(RA, 0, SP)]
+    LEAVE = [ld(RA, 0, SP), JR_RA, addiu(SP, SP, 16)]
+
+    def test_an_argument_a_case_reads(self):
+        for listed in (True, False):                 # an overlay's callee outside it is without them
+            sure, unknown = decomp.exact_parameters(*self.program([sw(A2, 0, 0), JR_RA, NOP], listed=listed))
+            self.assertEqual(sure[self.SWITCH], (0, 2))
+            self.assertNotIn(self.SWITCH, unknown)
+
+    def test_a_jump_whose_table_is_not_found_reads_what_cannot_be_known(self):
+        sure, unknown = decomp.exact_parameters(*self.program([sw(A2, 0, 0), JR_RA, NOP], bound=0))
+        self.assertEqual(len(sure[self.SWITCH]), 16)
+        self.assertIn(self.SWITCH, unknown)
+
+    def test_a_register_a_case_writes_is_not_kept(self):
+        kept = callfacts.kept_registers(*self.program([addiu(A3, 0, 0), JR_RA, NOP]))[self.SWITCH]
+        self.assertFalse(kept >> A3 & 1)
+        self.assertTrue(kept >> self.T0 & 1)
+        self.assertEqual(callfacts.kept_registers(*self.program([JR_RA, NOP], bound=0)).get(self.SWITCH, 0), 0)
+
+    def test_a_result_written_in_a_cold_block_is_not_kept(self):
+        cold = [beq(A0, 0, 39), NOP, JR_RA, NOP]     # to 0x1000A0
+        words = cold + [NOP] * 36 + [JR_RA, addiu(V0, 0, 1)]
+        database = {"functions": [{"addr": BASE, "end": BASE + 16, "size": 16, "calls": []}], "regions": []}
+        kept = callfacts.kept_registers(database, struct.pack("<%dI" % len(words), *words), BASE)
+        self.assertFalse(kept[BASE] >> V0 & 1)
+        self.assertTrue(kept[BASE] >> A3 & 1)
+
+    def test_a_register_a_case_reads_after_its_call_is_relied_on(self):
+        case = self.ENTER + [addiu(V1, 0, 1), jal(self.LEAF), NOP, sw(V1, 0, 0)] + self.LEAVE
+        given = self.program(case)
+        kept = callfacts.kept_registers(*given)
+        sure, _unknown = decomp.exact_parameters(*given)
+        self.assertEqual(callfacts.relied_registers(*given, kept, sure), {self.LEAF: 1 << V1})
+
+    def test_a_case_returns_64_bits(self):
+        self.assertEqual(callfacts.wide_results(*self.program([JR_RA, ld(V0, 0, A0)])), {self.SWITCH})
+        self.assertEqual(callfacts.wide_results(*self.program([JR_RA, lw(V0, 0, A0)])), frozenset())
+
+    def test_running_into_the_next_function_is_a_tail_call(self):
+        database, image, at = program([addiu(A0, 0, 1)], [sw(A1, 0, A0), JR_RA, NOP])
+        self.assertEqual(decomp.exact_parameters(database, image, BASE)[0], {at[0]: (1,), at[1]: (0, 1)})
+
+
+class Outcomes(unittest.TestCase):
+    """A stored outcome holds while what its function was told of others does."""
+
+    def key(self, arity=None, kept=None, wide=(), relied=None):
+        facts = decomp.Arity(arity or {})
+        facts.kept, facts.wide, facts.relied = kept or {}, set(wide), relied or {}
+        image = struct.pack("<4I", jal(BASE + 0x40), NOP, JR_RA, NOP)
+        return decomp.facts_key({"addr": BASE, "end": BASE + 16, "size": 16, "calls": []}, facts, image, BASE)
+
+    def test_what_changes_it(self):
+        callee, other = BASE + 0x40, BASE + 0x80
+        nothing = self.key()
+        self.assertEqual(nothing, self.key({callee: 0xFFFFFFFF, other: 3}, {other: 4}, (other,), {other: 1}))
+        changed = [self.key({callee: 1}), self.key({callee: 3}), self.key(kept={callee: 4}),
+                   self.key(wide=(callee,)), self.key(relied={BASE: 4})]
+        self.assertEqual(len(set(changed + [nothing])), 6)
+
+    def test_a_function_two_overlays_have_there(self):
+        overlay = lambda image, start, end, beside, starts: (start, end, image, beside, starts)
+        overlays = {os.path.normpath("/g/a"): overlay("a", 0x100, 0x200, {"b"}, {0x100}),
+                    os.path.normpath("/g/b"): overlay("b", 0x200, 0x300, set(), {0x200, 0x240, 0x280}),
+                    os.path.normpath("/g/c"): overlay("c", 0x200, 0x260, set(), {0x200, 0x250, 0x280})}
+
+        class Game:
+            base, directory = object(), "/g/a"
+        saved, decomp._overlays = decomp._overlays, lambda game: overlays
+        try:
+            self.assertEqual(decomp._ambiguous_starts(Game), {0x200})
+        finally:
+            decomp._overlays = saved
+
+
 if __name__ == "__main__":
     unittest.main()

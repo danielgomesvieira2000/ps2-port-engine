@@ -120,10 +120,14 @@ def sites_of(program: Program, keeps=()) -> dict:
         return uses | uses << LANE, defs | defs << LANE
 
     found, seen = {}, set()
+    doubled = {a: m | m << LANE for a, m in dict(keeps).items()}
     own = [f for f in program.database["functions"] if f["size"]]
 
     def look(func):
-        nodes = _graph(program, func, functions, effects, dict(keeps))
+        ranges = calls.pieces(func)
+        nodes = calls._graph(
+            func, image, base, functions, effects, doubled, RESULT | RESULT << LANE,
+            lambda at, register: pointers(program, _piece_start(ranges, at), at, register))
         seen.update(k if isinstance(k, int) else k[1] for k in nodes)
         made = [k for k in nodes if nodes[k][3]]
         if not made:
@@ -137,6 +141,8 @@ def sites_of(program: Program, keeps=()) -> dict:
             read, passed = live & RESULT, live >> LANE & RESULT
             if not read | passed:
                 continue
+            if isinstance(key, int):               # where a path was followed no further
+                continue
             callee, through = nodes[key][0], False
             targets = () if callee is None else (callee,)
             if callee is None:
@@ -144,7 +150,7 @@ def sites_of(program: Program, keeps=()) -> dict:
                 if ins.mnemonic in ("jal", "j"):       # to what is not in its analysis
                     targets = (ins.target,)
                 elif ins.mnemonic in ("jalr", "jr"):
-                    targets = pointers(program, _piece_start(ranges_of(func), key[1]),
+                    targets = pointers(program, _piece_start(ranges, key[1]),
                                        key[1], ins.rs)
                     through = True
                 else:
@@ -153,34 +159,9 @@ def sites_of(program: Program, keeps=()) -> dict:
 
     for func in own:
         look(func)
-    for low, high in _between(program, own, seen):
+    for low, high in calls.loose_code(own, seen, image, base):
         look({"addr": low, "end": high})
     return found
-
-
-def _between(program, functions, seen) -> list:
-    """The stretches between the functions that hold a call and are in none."""
-    stretches, start = [], None
-    low = max(min((f["addr"] for f in functions), default=0), program.base)
-    high = min(max((f["end"] for f in functions), default=0),
-               program.base + len(program.image) - 3)
-    for address in range(low, high, 4):
-        if address in seen:
-            start = None
-        elif start is None:
-            start = address
-            stretches.append([address, address + 4])
-        else:
-            stretches[-1][1] = address + 4
-    word = lambda a: struct.unpack_from("<I", program.image, a - program.base)[0]
-    return [(a, b) for a, b in stretches if any(word(at) >> 26 == 3 for at in range(a, b, 4))]
-
-
-def ranges_of(func) -> list:
-    """The function's pieces: its body, and the ones out of line - the cases of a
-    jump table, the cold blocks (analysis.py `chunks`)."""
-    return [(func["addr"], func["end"])] + sorted(
-        (low, high) for low, high in func.get("chunks") or () if high > low)
 
 
 def _piece_start(ranges, address) -> int:
@@ -194,89 +175,6 @@ def _piece_start(ranges, address) -> int:
         if not before:
             return start
         start = min(before)
-
-
-def _graph(program, func, functions, effects, keeps) -> dict:
-    """The function as nodes {key: (uses or callee, defs, successors, is_call)}:
-    calls._graph's, but over every piece of the function and through its jump
-    tables. (That one stops at the body's end, which is all a question about
-    arguments needs: a jump out of it reads everything. Here the calls made in
-    the cases count.) A jump through a register whose table is not found may go
-    to any piece; code that is in no piece and no function is followed where a
-    path leads there. A key is an address, ("slot", address) for a delay slot run
-    with its jump, ("call", address) or ("tail", address). A call's defs are what
-    it may write of the results: all but its `keeps`."""
-    image, base = program.image, program.base
-    held_in = lambda a: base <= a and a + 4 <= base + len(image)
-    ranges = [(low, high) for low, high in ranges_of(func) if held_in(low) and held_in(high - 4)]
-    nodes = {}
-
-    def add(address):
-        """The node of the instruction there; where the code goes on after it."""
-        ins = _decode(image, base, address)
-        uses, defs = effects(ins)
-        leaves = ("tail", address)
-
-        def to(target):
-            if target != func["addr"] and target in functions or not held_in(target):
-                nodes[leaves] = (target if target in functions else None, 0, [], True)
-                return leaves
-            return target
-
-        if not ins.has_delay_slot or not held_in(address + 4):
-            nodes[address] = (uses, defs, [to(address + 4)] if not ins.is_jump else [], False)
-            return
-        slot, after = ("slot", address + 4), address + 8
-        if ins.is_call:
-            callee = ins.target if ins.mnemonic == "jal" and ins.target in functions else None
-            left = keeps.get(callee, 0)
-            nodes["call", address] = (callee, RESULT & ~left | (RESULT & ~left) << LANE,
-                                      [to(after)], True)
-            taken = [("call", address)]
-        elif ins.is_return:
-            taken = []
-        elif ins.is_branch:
-            taken = [to(ins.target)]
-            if ins.mnemonic != "b" and not ins.is_likely:
-                taken.append(to(after) if taken[0] != leaves else after)
-        elif ins.mnemonic == "jr":
-            held = pointers(program, _piece_start(ranges, address), address, ins.rs)
-            # (what is read past the table's end is another's: with a case of its
-            # own among them, only its own count)
-            taken = [a for a in held if any(low <= a < high for low, high in ranges)]
-            if not taken:
-                taken = [] if held else [low for low, _high in ranges[1:]]
-                nodes[leaves] = (None, 0, [], True)
-                taken.append(leaves)
-        else:
-            taken = [to(ins.target)]
-        nodes[address] = (uses, defs, [slot] + ([after] if ins.is_likely else []), False)
-        nodes[slot] = (*effects(_decode(image, base, address + 4)), taken, False)
-
-    for low, high in ranges:
-        address = low
-        while address < high:                    # a slot is run by itself only if jumped to
-            add(address)
-            address += 8 if ("slot", address + 4) in nodes else 4
-    ahead = [a for node in list(nodes.values()) for a in node[2]]
-    beyond = 0
-    while ahead:
-        address = ahead.pop()
-        if address in nodes or not isinstance(address, int):
-            continue
-        if beyond == _BEYOND or not held_in(address):
-            nodes[address] = (0, 0, [], False)
-            continue
-        beyond += 1
-        known = set(nodes)
-        add(address)
-        ahead += [a for key in set(nodes) - known for a in nodes[key][2]]
-    return nodes
-
-
-# As much code outside a function's known pieces is followed (what is not code
-# would lead anywhere).
-_BEYOND = 2048
 
 
 def _live_after(nodes, order):
@@ -483,11 +381,9 @@ def _part(program: Program) -> tuple:
 
 
 def kept_by(program: Program) -> dict:
-    """{function: which of $v0 and $f0 it leaves as they were}. (Not
-    calls.v0_preserving: that reads the body alone, not the pieces out of line.)"""
+    """{function: which of $v0 and $f0 it leaves as they were}."""
     whole = callfacts.with_externals(program.database)
-    keeps = {a: V0 for a in calls.preserved_registers(whole, program.image, program.base,
-                                                      frozenset((2,)))}
+    keeps = {a: V0 for a in calls.v0_preserving(whole, program.image, program.base)}
     for a, registers in calls.preserved_floats(whole, program.image, program.base).items():
         if 0 in registers:
             keeps[a] = keeps.get(a, 0) | F0
@@ -536,7 +432,7 @@ def wanted_by(game, jobs: int, fresh: bool = False) -> dict:
     games = games_of(game)
     digest = hashlib.sha256()
     paths = [os.path.abspath(__file__)] + [os.path.join(ENGINE, "ps2decomp", n) for n in (
-        "callfacts.py", "calls.py", "structs.py", "r5900.py")]
+        "analysis.py", "callfacts.py", "calls.py", "structs.py", "r5900.py")]
     for g in games:
         paths += [g.elf_path, g.database_path, os.path.join(g.directory, "game.json")]
     for path in paths:
