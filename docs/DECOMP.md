@@ -106,6 +106,28 @@ function that passed when it should not have:
   objects or parameters are not resolved (`--verbose` counts them, and lists
   what rests on a call that may lead to several overlays), so an empty list is
   not a proof.
+* **Branches the cases never take.** 50,000 cases of hashed memory compare only
+  what they reach: a menu that asks for a depth of 2, a screen of 7 and a button
+  at once passes with anything written there.
+  `python engine/tools/decomp_cover.py --game games/<name>` (`--file`, `--only`;
+  `--sources <drafts> --out <directory>` for drafts) says what those cases reach
+  of each function and steers to the rest. It compiles the lifted form - the
+  original's control flow, not the source's - with each side of its branches, its
+  calls and its jump table targets counted, runs the native check's own cases
+  unchanged, and then changes what a case that came to a branch had read by then
+  (bytes of memory, arguments, what a call returns or writes: to the other operand
+  of a comparison, a constant of the function's, a bit of one) until the other side
+  is reached or the budget ends. The decompiled form is compared on every steered
+  case, with the bytes behind the pointers into the function's own frame that it
+  hands to a callee, and a difference is made as small as it goes. A difference is
+  a question, not a verdict: the case may be nothing the game ever has there (those
+  with structures on top of each other, or a callee writing what it never does, are
+  marked); a branch never reached is one too, as some are contradictions the
+  compiler left. For `void` functions `$v0` and `$f0` are listed as notes
+  (decomp_results.py says which are read). Outcomes are kept a source file at a
+  time in the game's build directory (`decomp_cover/`) until something they rest on
+  changes. It decides nothing about what the port installs, and exits with 1 when
+  anything differed. Run it before installing a batch.
 * **Results as functions give them**: a word, sign-extended - an `int` tested
   whole (`bgtz $v0`) reads as its low word.
 * **The function's jump tables as the image has them.** Hashed memory sent
