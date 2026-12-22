@@ -579,6 +579,68 @@ void WorldRows(const std::vector<u32>& a, const Code& x, const std::vector<u32>&
         if (carried_by[r] < 4) ++kind.carried[size_t(r) * 4 + carried_by[r]];
 }
 
+/* A named thing's matrices (ListBlendOptions::placed_rows) held in the world:
+   their world columns in the two steps, from the older step's `x` and the
+   newer's `y` - or from the newer's alone (no `x`: a thing the older step had
+   not; or one put elsewhere: then both, false in `moved_there`). `rows`: set
+   for each. False, nothing added: its rows not known, or no matrix there (its
+   axes' w not 0, its place's not 1, through the camera's inverse). */
+bool WorldPlaced(const std::vector<u32>& a, const Code* x, const std::vector<u32>& b, const Code& y,
+                 ListBlendPlan& plan, std::vector<u8>& rows, u32 segment, const ListBlendOptions& o, bool* there) {
+    const size_t start = plan.world.size();
+    rows.assign(y.words / 4, 0);
+    bool held = false;
+    for (const ListBlendOptions::PlacedRows& p : o.placed_rows) {
+        if (p.words != y.words || p.camera >= t_world->cameras.size() || (p.first_row + 4) * 4 > y.words) continue;
+        const ListBlendPlan::Camera& camera = t_world->cameras[p.camera];
+        ListBlendPlan::WorldRow w[4];
+        bool ok = true;
+        for (u32 r = 0; r < 4 && ok; ++r) {
+            float ma[4], mb[4];
+            for (u32 k = 0; k < 4; ++k) {
+                mb[k] = Float(b[y.at + 1 + 4 * (p.first_row + r) + k]);
+                ma[k] = x ? Float(a[x->at + 1 + 4 * (p.first_row + r) + k]) : 0.0f;
+                ok &= Plausible(ma[k]) && Plausible(mb[k]);
+            }
+            w[r].at = y.at + 1 + 4 * (p.first_row + r);
+            w[r].camera = p.camera;
+            w[r].segment = segment;
+            MatVec(camera.inverse_b, mb, w[r].b);
+            if (x) MatVec(camera.inverse_a, ma, w[r].a);
+            else std::memcpy(w[r].a, w[r].b, sizeof w[r].a);
+            const float want = r == 3 ? 1.0f : 0.0f;
+            for (const float* v : {w[r].a, w[r].b}) ok &= std::fabs(v[3] - want) < 2e-2f;
+        }
+        if (!ok) {
+            plan.world.resize(start);
+            rows.assign(y.words / 4, 0);
+            return false;
+        }
+        if (x) {
+            float d = 0.0f;
+            for (int k = 0; k < 3; ++k) d += (w[3].b[k] - w[3].a[k]) * (w[3].b[k] - w[3].a[k]);
+            if (d > o.placed_most * o.placed_most) held = true;
+        }
+        for (u32 r = 0; r < 4; ++r) {
+            plan.world.push_back(w[r]);
+            rows[p.first_row + r] = 1;
+        }
+    }
+    if (held)
+        for (size_t i = start; i < plan.world.size(); ++i) std::memcpy(plan.world[i].a, plan.world[i].b, sizeof plan.world[i].a);
+    if (there) *there = held;
+    if (plan.world.size() == start) return false;
+    if (x) {
+        // (a thing of its kind seen, for one with no name new this step: WorldNew)
+        WorldKind& kind = t_world_kinds[y.words];
+        ++kind.seen;
+        kind.carried.resize(size_t(y.words / 4) * 4, 0);
+        for (size_t i = start; i < plan.world.size(); ++i)
+            if (plan.world[i].camera < 4) ++kind.carried[size_t((plan.world[i].at - y.at - 1) / 4) * 4 + plan.world[i].camera];
+    }
+    return true;
+}
+
 /* A thing new this step (no match in the older list: come into the
    picture as the camera turned): the rows its kind's matched things had in
    the world (most of them, three or more seen) held where they are in the
@@ -658,6 +720,7 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
     // (blended in the world: the rows of its first UNPACK of floats a camera carries - WorldRows)
     static thread_local std::vector<u8> world_rows;
     bool header = true;
+    bool placed = false;            // a named thing's, its matrices known: what jumps beside them steps by its row alone
     for (u32 j = s.first; j < s.end; ++j) {
         if (older(j) == ~0u) continue;
         const Code& y = cb[j];
@@ -665,9 +728,13 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
         const bool first_floats = header && y.floats && y.words && !(y.code & 0x8000);
         if (first_floats) header = false;
         world_rows.clear();
-        if (first_floats && t_world && x.words == y.words && skip_hi == 0 &&
-            std::memcmp(&a[x.at + 1], &b[y.at + 1], y.words * 4) != 0)
-            WorldRows(a, x, b, y, plan, world_rows, segment, o);
+        if (first_floats && t_world && x.words == y.words && skip_hi == 0) {
+            bool elsewhere = false;
+            placed = s.named && WorldPlaced(a, &x, b, y, plan, world_rows, segment, o, &elsewhere);
+            if (placed && elsewhere) return true;       // (put elsewhere, not moved: the newer step's, held in the world)
+            if (!placed && std::memcmp(&a[x.at + 1], &b[y.at + 1], y.words * 4) != 0)
+                WorldRows(a, x, b, y, plan, world_rows, segment, o);
+        }
         const auto in_world = [&](u32 k) { return !world_rows.empty() && world_rows[k / 4]; };
         // (Not an UNPACK to the double buffer, FLG: a batch's own data -
         // model-space vertices, the same each step, and where not, values
@@ -757,7 +824,7 @@ bool PlanPair(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, co
             const bool wraps = fa >= 0.0f && fa <= 1.0f && fb >= 0.0f && fb <= 1.0f && std::fabs(fb - fa) > 0.5f &&
                                had_before && (before > 0) != (fb - fa > 0) && std::fabs(before) < 0.5f;
             const bool jumps = wraps || past_cut || (!steady && std::fabs(fb - fa) > o.jump * scale[k & 3]);
-            if (jumps && steps_alone(k / 4)) {
+            if (jumps && (placed || steps_alone(k / 4))) {
                 // This row alone the newer step's (its words already planned taken back).
                 const u32 row_at = y.at + 1 + (k / 4) * 4;
                 while (plan.at.size() > mark && plan.at.back() >= row_at) {
@@ -1292,7 +1359,9 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
             for (u32 j = s.first; j < s.end; ++j) {
                 const Code& y = cb[j];
                 if (!y.floats || !y.words || (y.code & 0x8000)) continue;
-                WorldNew(b.words, y, plan, jb);
+                static thread_local std::vector<u8> rows;
+                if (!s.named || !WorldPlaced(a.words, nullptr, b.words, y, plan, rows, jb, o, nullptr))
+                    WorldNew(b.words, y, plan, jb);
                 break;
             }
         }
@@ -1316,12 +1385,12 @@ ListBlend PlanListBlend(const Vif1Chain& a, const Vif1Chain& b, const ListBlendO
         for (const Jumped& j : order_first ? std::vector<Jumped>{} : jumped) {
             const Segment& s = sb[j.newer];
             const Code& y = cb[s.first];
-            if (!y.floats || !y.words) continue;
+            if (s.named || !y.floats || !y.words) continue;     // (a named thing's match is its own)
             u32 best = ~0u;
             float best_d = 0.0f;
             const u32 from = j.older > 8 ? j.older - 8 : 0;
             for (u32 i = from; i < sa.size() && i <= j.older + 8; ++i) {
-                if (i == j.older || (used[i] && !jumped_partner[i])) continue;
+                if (i == j.older || sa[i].named || (used[i] && !jumped_partner[i])) continue;
                 const Code& x = ca[sa[i].first];
                 if (x.code != y.code || x.words != y.words) continue;
                 u32 words = 0;

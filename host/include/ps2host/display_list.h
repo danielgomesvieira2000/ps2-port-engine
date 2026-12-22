@@ -12,7 +12,10 @@
  * list's segments is matched with one of the older list's of the same VIF
  * codes - the one in its place, or, where the game drew its things in another
  * order (two billboards that traded places), the one whose first values are
- * nearest. In a matched pair the UNPACK data (not those to the double buffer,
+ * nearest. A segment with a MARK in it is the thing the MARK names (a port's
+ * own number for it, VifStream::on_mark's word) and is matched with that one
+ * alone, wherever it is in the older list: two things alike - the same model
+ * drawn twice - are never taken for each other. In a matched pair the UNPACK data (not those to the double buffer,
  * FLG: a batch's own, read as more than coordinates) that are plausible
  * floats (0, or 1e-6 to 1e9 either way - a projection's translations reach
  * 2e7: a GIF tag, a count, a colour read as a far smaller or odd float) and
@@ -185,6 +188,20 @@ struct ListBlendOptions {
     // wrong camera's threw a thing across the picture - and in a line its
     // small move is right. A slow mouse turn is ~0.24, a fast one past 1.
     float world_least = 0.02f;
+    // Where a thing named by a port (a MARK in it: its own identity, the same
+    // each step and no other thing's) has its matrix in its first UNPACK of
+    // floats, by that one's words: 4 rows from `first_row`, seen through the
+    // camera `camera` (of world_cameras). Known so, they are blended in the
+    // world whatever the rows did (a turn's jump, a light's row beside them
+    // that fits no camera), what else of the thing jumps steps by its row
+    // alone, and a named thing the older step had not (or had more than
+    // `placed_most` away: put elsewhere, not moved) is held where the newer
+    // step has it in the world, the camera's move between the steps its own.
+    struct PlacedRows {
+        u32 words, first_row, camera;
+    };
+    std::vector<PlacedRows> placed_rows;
+    float placed_most = 200.0f;
 };
 
 struct ListBlend {
