@@ -1582,6 +1582,7 @@ void SaveFilesSurviveDamage() {
     changed[changed.rfind('2')] = '9';
     SetFileText(at("save.json"), changed);
     Check(file.Read(&data) == Status::kRecovered && data.Get("points").Number() == 1, "a changed number is damage");
+    Check(file.set_aside().size() == 1 && FileText(at(file.set_aside()[0].c_str())) == changed, "and the name it is kept under is told");
     bool kept = false;
     for (const auto& entry : std::filesystem::directory_iterator(folder))
         kept = kept || (entry.path().filename().u8string().find(".damaged-") != std::string::npos &&
@@ -1593,13 +1594,14 @@ void SaveFilesSurviveDamage() {
     std::filesystem::rename(at("save.json"), at("save.backup.json"));
     SetFileText(at("save.new.json"), "{\"half");
     Check(file.Read(&data) == Status::kRecovered && data.Get("points").Number() == 3, "a swap cut short loses nothing");
+    Check(file.set_aside().empty(), "nor is anything set aside");
     Check(set(file, 4) == Status::kOk && file.Read(&data) == Status::kOk && data.Get("points").Number() == 4,
           "and the save goes on");
 
     // Both damaged: a new one, the two kept.
     SetFileText(at("save.json"), "a");
     SetFileText(at("save.backup.json"), "b");
-    Check(set(file, 5) == Status::kDamaged && file.Read(&data) == Status::kOk && data.Get("points").Number() == 5,
+    Check(set(file, 5) == Status::kDamaged && file.set_aside().size() == 2 && file.Read(&data) == Status::kOk && data.Get("points").Number() == 5,
           "both damaged: a new save");
     int a = 0, b = 0;
     for (const auto& entry : std::filesystem::directory_iterator(folder)) {

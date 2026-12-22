@@ -449,13 +449,14 @@ Found Open(const fs::path& path, const Options& options, Value* data) {
 }
 
 /* A damaged file under a name of its own; false when it could not be moved (it then stays, and nothing is written). */
-bool SetAside(const fs::path& path, const fs::path& folder, const std::string& name) {
+bool SetAside(const fs::path& path, const fs::path& folder, const std::string& name, std::vector<std::string>* kept) {
     std::error_code error;
     for (int n = 1; n < 10000; ++n) {
         const fs::path to = folder / Utf8Path(name + ".damaged-" + std::to_string(n) + ".json");
         if (fs::exists(to, error)) continue;
         if (!MoveOver(path, to)) return false;
         std::fprintf(stderr, "[save] the damaged file is kept as %s\n", to.filename().u8string().c_str());
+        kept->push_back(to.filename().u8string());
         return true;
     }
     return false;
@@ -487,6 +488,7 @@ Status File::Load(Value* data) {
     const fs::path file = folder / Utf8Path(name_ + ".json");
     const fs::path backup = folder / Utf8Path(name_ + ".backup.json");
     *data = Value::Object();
+    set_aside_.clear();
     const Found found = Open(file, options_, data);
     if (found == Found::kGood) return Status::kOk;
     if (found == Found::kNewer) return Status::kNewer;
@@ -495,7 +497,7 @@ Status File::Load(Value* data) {
     const Found second = Open(backup, options_, data);
     if (second == Found::kNewer) return Status::kNewer;
     if (second == Found::kUnreadable) return Status::kFailed;
-    if (found == Found::kBad && !SetAside(file, folder, name_)) return Status::kFailed;
+    if (found == Found::kBad && !SetAside(file, folder, name_, &set_aside_)) return Status::kFailed;
     if (second == Found::kGood) {
         // Put back at once, a copy of it: the next program finds a whole file.
         std::string text;
@@ -504,7 +506,7 @@ Status File::Load(Value* data) {
         return Status::kRecovered;
     }
     *data = Value::Object();
-    if (second == Found::kBad && !SetAside(backup, folder, name_)) return Status::kFailed;
+    if (second == Found::kBad && !SetAside(backup, folder, name_, &set_aside_)) return Status::kFailed;
     return found == Found::kBad || second == Found::kBad ? Status::kDamaged : Status::kNone;
 }
 

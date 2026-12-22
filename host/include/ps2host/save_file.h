@@ -120,6 +120,9 @@ public:
        was found, and that the change is on the disk; the others that it is not. */
     Status Change(const std::function<bool(Value& data)>& change, Value* after = nullptr);
 
+    /* The names ("<name>.damaged-<n>.json") the last Read or Change set damaged files aside under: for a word to the player. */
+    const std::vector<std::string>& set_aside() const { return set_aside_; }
+
     std::string path() const;
     const std::string& folder() const { return folder_; }
     /* The names ("<name>" of "<name>.json") of the save files in a folder that start so, sorted. */
@@ -130,6 +133,7 @@ private:
     bool Store(const Value& data);
     std::string folder_, name_;
     Options options_;
+    std::vector<std::string> set_aside_;
 };
 
 /* Bytes as text and back (a block of a game's state no one has named yet). */
