@@ -319,7 +319,11 @@ void Reverb::Process(const float* in, float* out, std::size_t count, u64 first, 
     if (asleep_) {
         float most = 0;
         for (std::size_t i = 0; i < 2 * count; ++i) most = std::max(most, std::fabs(in[i]));
-        if (most <= kNothing) return;
+        if (most <= kNothing) {
+            // (Its place moves on: where it is over the last 8 samples matters - Overrun.)
+            at_ = std::size_t((at_ + 2 * (((first + count) >> 1) - (first >> 1))) % turn_);
+            return;
+        }
         asleep_ = false;
         quiet_ = 0;
     }

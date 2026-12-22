@@ -2473,7 +2473,7 @@ void MixerPlaysAsTheSpu2() {
         for (auto& core : gone)
             for (bool& g : core) g = true;
         double sound = 0, error = 0, most = 0, steady[2] = {};
-        std::uint64_t clock = 0;
+        std::uint64_t clock = 0, compared = 0;
         int differences = 0;
         std::vector<float> out;
         for (int turn = 0; turn < 1500; ++turn) {
@@ -2530,7 +2530,16 @@ void MixerPlaysAsTheSpu2() {
                     mix.Rate(int(core), int(v), pitch / 4096.0);
                 }
             }
-            const std::uint32_t count = 1 + random(400);
+            // (Once, everything cut and 20 seconds of silence: the mixer's reverb sleeps, and wakes in step.)
+            const bool pause = turn == 400;
+            for (int i = 0; pause && i < 48; ++i) {
+                const std::uint32_t core = i & 1, v = i / 2;
+                spu.SetParam(0x0400 | v << 1 | core, 0xC021);
+                spu.SetSwitch(0x1600 | core, 1u << v);
+                mix.Cut(int(core), int(v));
+                gone[core][v] = true;
+            }
+            const std::uint32_t count = pause ? 960001 : 1 + random(400);
             spu.Mix(clock, count, none, none);
             out.resize(2 * std::size_t(count));
             mix.Mix(clock, count, nullptr, out.data());
@@ -2541,9 +2550,11 @@ void MixerPlaysAsTheSpu2() {
                 const double a = spu.Mixed()[i] / 32768.0, all = out[i] - a;
                 steady[i & 1] += (all - steady[i & 1]) * 0.0026;
                 const double d = all - steady[i & 1];
+                most = std::max(most, std::fabs(all));
+                if (pause) continue;                // (the silence is no part of the averages)
                 sound += a * a;
                 error += d * d;
-                most = std::max(most, std::fabs(all));
+                ++compared;
             }
             for (std::uint32_t core = 0; core < 2; ++core)
                 for (std::uint32_t v = 0; v < 24; ++v) {
@@ -2553,7 +2564,7 @@ void MixerPlaysAsTheSpu2() {
                     if (!gone[core][v] && ended != mix.Ended(int(core), int(v))) ++differences;
                 }
         }
-        const double samples_out = double(clock) * 2;
+        const double samples_out = double(compared);
         const double level = 10 * std::log10(sound / samples_out + 1e-15), wrong = 10 * std::log10(error / samples_out + 1e-15);
         std::printf("  mixer, reverb %d%s: %.1f dBFS, the difference %.1f dBFS (most %.5f), read back differently %d\n", preset, shared ? " beside core 0's" : "", level, wrong, most, differences);
         Check(differences == 0, "mixer: levels and ends as the SPU2's");
