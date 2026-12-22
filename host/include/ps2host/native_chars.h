@@ -229,9 +229,9 @@ inline void MakeBlended(const float* h, const float* pos, const float* nrm, cons
     MakeWith(h, pos, nrm, tx, m, m, true, full, out);
 }
 
-// The guard band's place alone (the triangles' test), four lanes at once: the same operations in the same order
-// as MakeWith's (each product and sum rounded on its own, under the caller's rounding) - the same bits.
-inline void Guard(const float* h, const float* q, float* g) {
+// The place through its matrix (or its four, by its weights), four lanes at once: the same operations in the same
+// order as MakeWith's (each product and sum rounded on its own, under the caller's rounding) - the same bits.
+inline __m128 PlaceOf(const float* h, const float* q) {
     const std::uint32_t first = First(h);
     std::uint32_t idx[4];
     std::memcpy(idx, q + 12, 16);
@@ -252,15 +252,43 @@ inline void Guard(const float* h, const float* q, float* g) {
         for (int r = 0; r < 4; ++r) m[r] = row(idx[0] & 0xFFFF, r);
     }
     const __m128 px = _mm_set1_ps(q[0]), py = _mm_set1_ps(q[1]), pz = _mm_set1_ps(q[2]);
-    const __m128 p = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(m[0], px), _mm_mul_ps(m[1], py)), _mm_mul_ps(m[2], pz)), m[3]);
-    alignas(16) float pl[4];
-    _mm_store_ps(pl, p);
-    const __m128 gx = _mm_set1_ps(pl[0]), gy = _mm_set1_ps(pl[1]), gz = _mm_set1_ps(pl[2]);
-    const __m128 gd = _mm_add_ps(
-        _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(h + 20), gx), _mm_mul_ps(_mm_loadu_ps(h + 24), gy)),
-                   _mm_mul_ps(_mm_loadu_ps(h + 28), gz)),
-        _mm_loadu_ps(h + 32));
-    _mm_storeu_ps(g, gd);
+    return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(m[0], px), _mm_mul_ps(m[1], py)), _mm_mul_ps(m[2], pz)), m[3]);
+}
+
+// A place through four of the header's rows, from `rows` (the place's w taken as 1, as the microcode's).
+inline __m128 ThroughRows(const float* rows, __m128 p) {
+    const __m128 x = _mm_shuffle_ps(p, p, _MM_SHUFFLE(0, 0, 0, 0)), y = _mm_shuffle_ps(p, p, _MM_SHUFFLE(1, 1, 1, 1)),
+                 z = _mm_shuffle_ps(p, p, _MM_SHUFFLE(2, 2, 2, 2));
+    return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(rows), x), _mm_mul_ps(_mm_loadu_ps(rows + 4), y)),
+                                 _mm_mul_ps(_mm_loadu_ps(rows + 8), z)),
+                      _mm_loadu_ps(rows + 12));
+}
+
+// The guard band's place alone (the triangles' test).
+inline void Guard(const float* h, const float* q, float* g) { _mm_storeu_ps(g, ThroughRows(h + 20, PlaceOf(h, q))); }
+
+// The guard band's place, and the place on the screen as the programs that drop faces turned away keep it: X, Y, Z
+// over w, not yet FTOI4's, and w itself.
+inline void MakeView(const float* h, const float* q, float* guard, float* screen) {
+    const __m128 p = PlaceOf(h, q);
+    _mm_storeu_ps(guard, ThroughRows(h + 20, p));
+    float cp[4];
+    _mm_storeu_ps(cp, ThroughRows(h + 4, p));
+    const float over = cp[3] == 0.0f ? (std::signbit(cp[3]) ? -3.4028234663852886e38f : 3.4028234663852886e38f) : 1.0f / cp[3];
+    for (int l = 0; l < 3; ++l) screen[l] = cp[l] * over;
+    screen[3] = cp[3];
+}
+
+// Is the triangle of three screen places (`c` the newest) turned away? As the microcode's OPMULA, OPMSUB and MULW:
+// the sign bit of the cross product's z by the newest vertex's winding sign (so a z of 0 by a -1 is turned away too).
+inline bool FacesAway(const float* a, const float* b, const float* c, float sign) {
+    const float bx = b[0] - a[0], by = b[1] - a[1];
+    const float cx = c[0] - a[0], cy = c[1] - a[1];
+    const float one = cx * by;
+    const float two = bx * cy;
+    const float cross = one - two;
+    const float z = cross * sign;
+    return std::signbit(z);
 }
 
 // A vertex of either kind (the header's), its five quadwords `q`.
