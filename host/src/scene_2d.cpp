@@ -126,10 +126,10 @@ bool Pass(const u32* at, u32 count, std::vector<u32>* out, std::vector<u32>* las
             case 0x01: rgba = p[0], q = p[1], has_colour = true; break;
             case 0x02: s = p[0], t = p[1]; break;
             case 0x03: uv = p[0]; break;
-            case 0x05: {
+            case 0x04: case 0x05: {                         // (XYZF2: its Z 24 bits, its fog of no use without FGE)
                 if (!has_prim || !has_colour || other) return false;
                 const u32 type = prim & 7, each = type == 6 || type == 1 ? 2 : 3;
-                const u32 v[kVertexWords] = {p[0], p[1], rgba, s, t, q, uv};
+                const u32 v[kVertexWords] = {p[0], to == 0x04 ? p[1] & 0xFFFFFF : p[1], rgba, s, t, q, uv};
                 if (queued + 1 < each) {
                     std::memcpy(strip[queued++], v, sizeof v);
                     break;
@@ -154,7 +154,7 @@ bool Pass(const u32* at, u32 count, std::vector<u32>* out, std::vector<u32>* las
                 }
                 continue;                                   // (not a register left)
             }
-            case 0x04: case 0x0C: case 0x0D: case 0x16: return false;
+            case 0x0C: case 0x0D: case 0x16: return false;
             case 0x06: is = kPassTex0; break;
             case 0x08: is = kPassClamp; break;
             case 0x14: is = kPassTex1; break;
