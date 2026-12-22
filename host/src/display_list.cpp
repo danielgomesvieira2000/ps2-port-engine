@@ -337,8 +337,11 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
             if (std::fabs(e[k] - d[k]) > (k >= 12 ? 1e-3f * reach : 2e-3f)) return false;
     }
     // The screw: the turn's axis and angle, the point it turns about, the slide along it.
+    // (The angle by its sine and cosine: by the cosine alone a small one is lost in the rounding - a turn of nothing read
+    // as 0.001, and RE4's camera walking bounced a pixel past the newer step before it.)
     const float trace = d[0] + d[5] + d[10];
-    const float angle = std::acos(std::clamp((trace - 1.0f) * 0.5f, -1.0f, 1.0f));
+    const float turn[3] = {d[6] - d[9], d[8] - d[2], d[1] - d[4]};      // (the axis, by 2 sin)
+    const float angle = std::atan2(std::sqrt(turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2]), trace - 1.0f);
     const float tau[3] = {d[12], d[13], d[14]};
     plan.angle = angle;
     plan.slide = 0.0f;
@@ -350,7 +353,7 @@ bool WorldCameras(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa
     } else {
         if (angle > o.world_most || angle > 3.0f) return false;
         // (R(i, j) = d[4 * j + i])
-        float u[3] = {d[6] - d[9], d[8] - d[2], d[1] - d[4]};
+        float u[3] = {turn[0], turn[1], turn[2]};
         const float n = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
         if (n < 1e-9f) return false;
         for (float& v : u) v /= n;
