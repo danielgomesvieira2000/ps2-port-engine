@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -24,6 +25,7 @@
 #include "ps2host/host.h"
 #include "ps2host/hud.h"
 #include "ps2host/libnet.h"
+#include "ps2host/save_file.h"
 #include "ps2host/settings.h"
 #include "ps2host/run.h"
 #include "ps2host/scene_2d.h"
@@ -1500,6 +1502,179 @@ void IopInstructionsMatchTheR5900() {
     Check(failures == 0, "every IOP instruction vector matches");
 }
 
+// ---- a port's own save files (save_file.h)
+
+void SaveValuesReadBack() {
+    using ps2host::save::Value;
+    Value data;
+    data.At("wallet/points") = 1200;
+    data.At("text") = "a \"quote\", a \\ and a\nline";
+    data.At("list") = Value::List();
+    data.At("list").Add(Value(-3));
+    data.At("list").Add(Value(std::int64_t(4000000000)));
+    data["on"] = true;
+    Value back;
+    std::string why;
+    Check(Value::Parse(data.Write(), &back, &why) && back == data, "a save's values read back as written");
+    Check(back.Find("wallet/points").Number() == 1200 && back.Find("wallet/none/deeper").Number(7) == 7,
+          "a save's values by their paths");
+    Check(back.members().front().first == "list", "a save's members are in the order of their names");
+    for (const char* bad : {"", "{", "{\"a\":1", "{\"a\":1}x", "{\"a\":1,\"a\":2}", "[1,]", "1.5", "\"a", "{\"a\" 1}",
+                            "[1e3]", "\"\\u12\"", "nul"})
+        Check(!Value::Parse(bad, &back), "what is no JSON is refused");
+    Check(!Value::Parse(std::string(100, '['), &back), "JSON too deep is refused");
+    for (std::size_t size = 0; size < 6; ++size) {
+        const std::vector<std::uint8_t> bytes = {0, 255, 16, 77, 128, 3};
+        const std::vector<std::uint8_t> part(bytes.begin(), bytes.begin() + long(size));
+        std::vector<std::uint8_t> read;
+        Check(ps2host::save::FromBase64(ps2host::save::ToBase64(part.data(), part.size()), &read) && read == part,
+              "bytes as text and back");
+    }
+    std::vector<std::uint8_t> read;
+    Check(!ps2host::save::FromBase64("AB=C", &read) && !ps2host::save::FromBase64("ABC", &read), "a cut text is no bytes");
+}
+
+std::filesystem::path SaveTestFolder(const char* name) {
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() /
+        ("ps2host_save_" + std::string(name) + "_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(folder);
+    return folder;
+}
+std::string FileText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+void SetFileText(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+void SaveFilesSurviveDamage() {
+    using ps2host::save::File;
+    using ps2host::save::Status;
+    using ps2host::save::Value;
+    const std::filesystem::path folder = SaveTestFolder("damage");
+    const auto at = [&](const char* name) { return folder / name; };
+    ps2host::save::Options options;
+    options.format = "test save";
+    File file(folder.u8string(), "save", options);
+    const auto set = [](File& to, int points) {
+        return to.Change([&](Value& data) { data["points"] = points; return true; });
+    };
+    Value data;
+    Check(file.Read(&data) == Status::kNone && data.is_object(), "no save yet");
+    Check(set(file, 1) == Status::kNone && set(file, 2) == Status::kOk, "a save is written");
+    Check(file.Read(&data) == Status::kOk && data.Get("points").Number() == 2, "and read");
+    Check(!std::filesystem::exists(at("save.new.json")) && std::filesystem::exists(at("save.backup.json")),
+          "the last one is the backup, nothing else is left");
+    Check(file.Change([](Value& d) { d["points"] = 99; return false; }) == Status::kOk &&
+              file.Read(&data) == Status::kOk && data.Get("points").Number() == 2, "a change given up writes nothing");
+
+    // Every place a write may be cut short at, and a byte changed.
+    const std::string whole = FileText(at("save.json"));
+    for (std::size_t cut = 0; cut + 2 < whole.size(); cut += 7) {
+        SetFileText(at("save.json"), whole.substr(0, cut));
+        const Status status = file.Read(&data);
+        Check(status == Status::kRecovered && data.Get("points").Number() == 1, "a save cut short: the backup is taken");
+        Check(file.Read(&data) == Status::kOk && data.Get("points").Number() == 1, "and is the save from then on");
+    }
+    std::string changed = whole;
+    changed[changed.rfind('2')] = '9';
+    SetFileText(at("save.json"), changed);
+    Check(file.Read(&data) == Status::kRecovered && data.Get("points").Number() == 1, "a changed number is damage");
+    bool kept = false;
+    for (const auto& entry : std::filesystem::directory_iterator(folder))
+        kept = kept || (entry.path().filename().u8string().find(".damaged-") != std::string::npos &&
+                        FileText(entry.path()) == changed);
+    Check(kept, "the damaged file is set aside as it was");
+
+    // The program ended between the backup and the swap, or while the new file was written.
+    set(file, 3);
+    std::filesystem::rename(at("save.json"), at("save.backup.json"));
+    SetFileText(at("save.new.json"), "{\"half");
+    Check(file.Read(&data) == Status::kRecovered && data.Get("points").Number() == 3, "a swap cut short loses nothing");
+    Check(set(file, 4) == Status::kOk && file.Read(&data) == Status::kOk && data.Get("points").Number() == 4,
+          "and the save goes on");
+
+    // Both damaged: a new one, the two kept.
+    SetFileText(at("save.json"), "a");
+    SetFileText(at("save.backup.json"), "b");
+    Check(set(file, 5) == Status::kDamaged && file.Read(&data) == Status::kOk && data.Get("points").Number() == 5,
+          "both damaged: a new save");
+    int a = 0, b = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+        const std::string text = FileText(entry.path());
+        a += text == "a", b += text == "b";
+    }
+    Check(a == 1 && b == 1, "and neither damaged file is written over");
+
+    // Versions.
+    ps2host::save::Options newer = options;
+    newer.version = 2;
+    newer.upgrade = [](Value& d, int from) {
+        if (from != 1) return false;
+        d["coins"] = d.Get("points");
+        return d.Erase("points");
+    };
+    File next(folder.u8string(), "save", newer);
+    Check(next.Read(&data) == Status::kOk && data.Get("coins").Number() == 5 && !data.Has("points"),
+          "an older version is brought up to date");
+    Check(file.Read(&data) == Status::kOk, "which reading does not write");
+    Check(next.Change([](Value& d) { d["coins"] = 6; return true; }) == Status::kOk, "the next change does");
+    const std::string text = FileText(at("save.json"));
+    Check(file.Read(&data) == Status::kNewer && set(file, 7) == Status::kNewer && FileText(at("save.json")) == text,
+          "a newer version's save is left alone");
+    ps2host::save::Options other = options;
+    other.format = "another save";
+    other.version = 2;
+    SetFileText(at("other.json"), text);
+    Check(File(folder.u8string(), "other", other).Read(&data) == Status::kDamaged, "another kind of file is not taken");
+    const std::vector<std::string> names = File::Names(folder.u8string(), "sa");
+    Check(names.size() == 1 && names[0] == "save", "a folder's saves, without their backups");
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);
+}
+
+/* A second program (this one again, "--save-worker FOLDER"): 100 points, one at a time. */
+int SaveWorker(const std::string& folder) {
+    ps2host::save::Options options;
+    options.format = "test save";
+    options.lock_ms = 60000;
+    ps2host::save::File file(folder, "save", options);
+    for (int i = 0; i < 100; ++i) {
+        const auto status = file.Change([](ps2host::save::Value& data) {
+            data["points"] = data.Get("points").Number() + 1;
+            return true;
+        });
+        if (status != ps2host::save::Status::kOk && status != ps2host::save::Status::kNone) return 1;
+    }
+    return 0;
+}
+
+void SaveFilesAreSharedByPrograms(const std::string& program) {
+    const std::filesystem::path folder = SaveTestFolder("shared");
+    std::vector<std::thread> threads;
+    int ended[3] = {-1, -1, -1};
+    for (int i = 0; i < 3; ++i)
+        threads.emplace_back([&, i] {
+            std::string line = "\"" + program + "\" --save-worker \"" + folder.string() + "\"";
+#ifdef _WIN32
+            line = "\"" + line + "\"";                  // cmd takes the outer pair off
+#endif
+            ended[i] = std::system(line.c_str());
+        });
+    for (std::thread& thread : threads) thread.join();
+    ps2host::save::Options options;
+    options.format = "test save";
+    ps2host::save::Value data;
+    ps2host::save::File file(folder.u8string(), "save", options);
+    Check(ended[0] == 0 && ended[1] == 0 && ended[2] == 0, "three programs change one save");
+    Check(file.Read(&data) == ps2host::save::Status::kOk && data.Get("points").Number() == 300,
+          "and nothing of any of them is lost");
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);
+}
+
 }  // namespace
 
 // A core's sound-data input (a block transfer's PCM): heard at its BVOL in the
@@ -2234,7 +2409,9 @@ void NumberedPacketsDrawNatively() {
     gs.rasterize = rasterize_before;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--save-worker") == 0) return SaveWorker(argv[2]);
+    const std::string program = argc > 0 ? std::filesystem::absolute(argv[0]).string() : std::string();
     NumberedPacketsDrawNatively();
     SettingsReadPastAByteOrderMark();
     BlanksLockToTheScreen();
@@ -2272,6 +2449,9 @@ int main() {
 #endif
     VifRunsMicroprogramsOnAVu();
     MemoryCardKeepsSaves();
+    SaveValuesReadBack();
+    SaveFilesSurviveDamage();
+    SaveFilesAreSharedByPrograms(program);
     VuLanesAreTheModel();
     VuCompiledIsTheInterpreter();
     VuFastIsTheExactButFlags();
