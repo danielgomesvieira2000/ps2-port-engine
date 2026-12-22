@@ -10,6 +10,7 @@
  * 2 IMAGE (and 3): NLOOP quadwords of image data for HWREG.
  */
 
+#include "ps2host/scene_2d.h"
 #include "ps2host/gs.h"
 #include "ps2host/gs_blend.h"
 #include "ps2host/profile.h"
@@ -211,6 +212,14 @@ void Gs::Native(const u32* words, u32 count) {
     // (flag 4: no packet follows - the PRIM its tag would set, set here, as the tag's PRE would)
     const bool no_packet = (words[0] & 4) != 0;
     if (no_packet && tag_prim != ~0ull) WriteRegister(0x00, tag_prim);
+    // (a 2D packet's, scene_2d.h: its last vertex's colour and coordinates too, as the packet would leave them -
+    // the next packet may set none of its own)
+    if ((words[0] & scene::kPayload2D) && count >= scene::k2DHead + scene::kVertexWords) {
+        const u32* last = words + count - scene::kVertexWords;
+        WriteRegister(0x01, u64(last[2]) | u64(last[5]) << 32);
+        WriteRegister(0x02, u64(last[3]) | u64(last[4]) << 32);
+        WriteRegister(0x03, last[6]);
+    }
     u64 prim = Prim();
     if (tag_prim != ~0ull) prim = (prmodecont_ & 1) ? tag_prim : ((tag_prim & 7) | (prmode_ & ~7ull));
     Finish();                           // (the renderer reads local memory as of now)

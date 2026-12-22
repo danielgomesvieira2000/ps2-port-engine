@@ -892,7 +892,11 @@ void PlanColors(const std::vector<u32>& a, const std::vector<Code>& ca, u32 sa, 
         u32 ia = x.at + 1, ib = y.at + 1;
         const u32 end = y.at + 1 + y.words;
         while (ib + 4 <= end) {
-            if (std::memcmp(&a[ia], &b[ib], 16) != 0) break;   // (another packet: no more of this code's)
+            // (another packet: no more of this code's. Bits 16-45 are no part of a tag: scene_2d.h's number there,
+            // another when the texture is - a mist's next picture - is the same packet)
+            if (((a[ia] ^ b[ib]) & 0xFFFF) || ((a[ia + 1] ^ b[ib + 1]) & 0xFFFFC000u) || a[ia + 2] != b[ib + 2] ||
+                a[ia + 3] != b[ib + 3])
+                break;
             const u64 tag = b[ib] | u64(b[ib + 1]) << 32;
             const u64 regs = b[ib + 2] | u64(b[ib + 3]) << 32;
             ia += 4;
