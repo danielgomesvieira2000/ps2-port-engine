@@ -261,6 +261,23 @@ public:
     std::function<void()> on_held_end;
     /* The payload's words 3-4: the tag's PRIM (~0: none - PRIM as it is). Recorded ('N') as it comes. */
     void Native(const u32* words, u32 count);
+    /* A picture's own state (scene_2d.h, FrameSetUp): from a payload that begins it (kPayloadOwnState) what the native
+       draws are drawn in is this, their payloads' writes come here, and no register is written or read; until a GIF
+       packet comes, whose registers these then are (counted). PS2HOST_FRAME_CHECK=1: kept beside the registers, the
+       two compared at every native draw. */
+    struct DrawState {
+        Context ctx[2];
+        u64 prim = 0, prmode = 0, prmodecont = 1, texa = 0, fogcol = 0, pabe = 0, dthe = 0, colclamp = 1;
+        u32 vertex[4] = {};             // the last one of a packet's own: RGBA, S, T, Q; its UV
+        u32 uv = 0;
+        bool has_vertex = false, has_palette = false;
+    };
+    /* What the display shows, said by the game's port: the picture's place, size and format; its size on the screen;
+       a field at a time. Until a privileged register is written. */
+    struct Shown {
+        u32 fbp = 0, fbw = 0, psm = 0, x = 0, y = 0, width = 0, height = 0, repeat = 1, field = 0, check = 0;
+    };
+    u64 states_taken = 0, states_given_back = 0;        // (pictures begun with their own state; the registers' again)
     /* BeginRecord's, after the registers: what a recording needs of its own that the stream does not carry - the
        native draws' meshes uploaded before it began ('M' records: the bridge's). */
     std::function<void(std::FILE*)> on_record_begin;
@@ -381,6 +398,14 @@ public:
 private:
     void LocalToLocal();
 
+    DrawState state_;
+    bool own_ = false, own_check_ = false;
+    Shown shown_;
+    bool own_shown_ = false;
+    void Set(u32 address, u64 value);
+    void GiveBack();                            // the registers, as the state and the display have it
+    void SetShown(const Shown& s);
+    void CompareState(const NativeCall& call);
     std::FILE* record_ = nullptr;               // BeginRecord's stream
     GsPicture* keep_ = nullptr;                 // KeepInput's
     void Keep(int path, const u32* words, u32 count);
@@ -430,6 +455,10 @@ inline Gs& TheGs() {
 }
 
 }  // namespace gs
+
+/* What the display shows from here on, in turn with the draws (a port's flip: no privileged register written). */
+void ShowPicture(const gs::Gs::Shown& shown);
+
 }  // namespace ps2host
 
 #endif  /* PS2HOST_GS_H */

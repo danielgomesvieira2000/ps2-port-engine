@@ -276,6 +276,10 @@ void Gs::DecodeTexture(std::vector<u32>* pixels, u32* width, u32* height) const 
 
 bool Gs::Displayed(u32* fbp, u32* fbw, u32* psm) const {
     ++census.displayed;
+    if (own_shown_) {
+        *fbp = shown_.fbp, *fbw = shown_.fbw, *psm = shown_.psm;
+        return *fbw != 0;
+    }
     int circuit = Bits(pmode_, 1, 1) ? 1 : Bits(pmode_, 0, 1) ? 0 : -1;
     if (circuit < 0) {
         if (!dispfb_[1] && !dispfb_[0]) return false;

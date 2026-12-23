@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -200,6 +201,79 @@ u32 SetUp(const u32* at, u32 count) {
     return 0;
 }
 
+// -------------------------------------------------- a picture's set-up from the game's state
+
+FrameSetUp g_setups[1024];
+std::atomic<bool> g_frame_native{false}, g_frame_check{false};
+
+void Write(std::vector<u32>& o, u32 to, u64 value) { o.insert(o.end(), {to, u32(value), u32(value >> 32)}); }
+
+/* The state it says, a kPayloadRegisters' writes in the order of the packet's; the start's clear: a pass. */
+void StateOf(const FrameSetUp& s, std::vector<u32>* state, std::vector<u32>* clear) {
+    state->assign(1, kPayloadRegisters | kPayloadOwnState);
+    clear->clear();
+    const u32 x = u32(s.x * 16), y = u32(s.y * 16) + (s.half_line ? 8 : 0);
+    if (!s.start) {
+        const u64 frame = u64(s.mask) << 32 | u64(s.target_format) << 24 | u64(s.width / 64) << 16 | s.target;
+        const u64 depth = u64(s.depth_format) << 24 | s.depth;
+        Write(*state, 0x4C, frame), Write(*state, 0x4D, frame);
+        Write(*state, 0x4E, depth), Write(*state, 0x4F, depth);
+        Write(*state, 0x18, u64(y) << 32 | x), Write(*state, 0x19, u64(y) << 32 | x);
+        Write(*state, 0x45, s.dither ? 1 : 0), Write(*state, 0x46, 1);
+        return;
+    }
+    PassDraw d;
+    d.prim = 6, d.vertices = 2;
+    d.value[kPassFba] = 0;
+    d.value[kPassScissor] = u64(s.width - 1) << 16 | u64(s.height - 1) << 48;
+    d.value[kPassTest] = 0x30003;                           // (every pixel, whatever its depth)
+    d.set = 1u << kPassFba | 1u << kPassScissor | 1u << kPassTest;
+    clear->assign(kPassHead, 0);
+    (*clear)[0] = kPayloadPass | kPayloadMaterial | 4, (*clear)[3] = 6, (*clear)[5] = 1;
+    clear->resize(kPassHead + kPassDrawWords);
+    std::memcpy(&(*clear)[kPassHead], &d, sizeof d);
+    const u32 one = 1;                                      // (its Q as the game has it; no texture: of no use)
+    for (int k = 0; k < 2; ++k) {
+        const u32 at_x = x + (k ? s.width * 16 : 0), at_y = y + (k ? s.height * 16 : 0);
+        clear->insert(clear->end(), {(at_x & 0xFFFF) | at_y << 16, 0, s.clear, 0, 0, one, 0});
+    }
+    Write(*state, 0x4A, s.fba), Write(*state, 0x4B, s.fba);
+    for (u32 i = 0; i < 2; ++i) Write(*state, 0x40 + i, s.scissor[i]), Write(*state, 0x47 + i, s.test[i]), Write(*state, 0x4E + i, s.zbuf[i]);
+    Write(*state, 0x00, 6), Write(*state, 0x49, 0), Write(*state, 0x1A, 1);
+}
+
+/* PS2HOST_FRAME_CHECK=1: the set-up against the packet the game made of the same. */
+void CheckSetUp(const FrameSetUp& s, const u32* packet, u32 nloop) {
+    static u64 same = 0, wrong = 0;
+    static thread_local std::vector<u32> state, clear, pass, last;
+    StateOf(s, &state, &clear);
+    std::map<u32, u64> ours, theirs;
+    for (std::size_t i = 1; i + 3 <= state.size(); i += 3) ours[state[i]] = u64(state[i + 1]) | u64(state[i + 2]) << 32;
+    const bool is_pass = Pass(packet + 4, nloop, &pass, &last);
+    if (is_pass) {
+        for (std::size_t i = 4; i + 4 <= last.size(); i += 4) theirs[last[i + 2]] = Low(&last[i]);
+        // (the clear's colour and corner, no vertex's after it; the dither matrix, no one's)
+        theirs.erase(0x01), theirs.erase(0x05), theirs.erase(0x44);
+    } else {
+        for (u32 i = 0; i < nloop; ++i) theirs[packet[4 + 4 * i + 2] & 0xFF] = Low(packet + 4 + 4 * i);
+    }
+    const bool alike = is_pass == s.start && ours == theirs && (!is_pass || pass == clear);
+    if (!alike && ++wrong <= 10) {
+        std::fprintf(stderr, "[frame] DIFFERENT: a %s; ours and the packet's:", s.start ? "start" : "target");
+        for (const auto& [to, value] : theirs)
+            if (!ours.count(to) || ours[to] != value) std::fprintf(stderr, " %02X %llX/%llX", to, (unsigned long long)(ours.count(to) ? ours[to] : ~0ull), (unsigned long long)value);
+        for (const auto& [to, value] : ours)
+            if (!theirs.count(to)) std::fprintf(stderr, " %02X %llX/none", to, (unsigned long long)value);
+        for (std::size_t i = 0; is_pass && i < std::max(pass.size(), clear.size()); ++i)
+            if (i >= pass.size() || i >= clear.size() || pass[i] != clear[i])
+                std::fprintf(stderr, " clear[%zu] %X/%X", i, i < clear.size() ? clear[i] : 0, i < pass.size() ? pass[i] : 0);
+        std::fprintf(stderr, "\n");
+    }
+    same += alike;
+    if ((same + wrong) % 1000 == 0)
+        std::fprintf(stderr, "[frame] set-ups: %llu as their packets, %llu DIFFERENT\n", (unsigned long long)same, (unsigned long long)wrong);
+}
+
 enum Kind { kNative, kLate, kLeft, kPlain };
 
 /* PS2HOST_2D_LOG=1: the packets of path 2 that draw, every 20,000 - native
@@ -306,6 +380,11 @@ void Registers(const u32* words, u32 count) {
     if (out.size() > 1) GsNative(out.data(), u32(out.size()));
 }
 
+bool IsPassTag(u64 low) {
+    const u64 magic = (low >> 32) & 0x3FFF;
+    return magic == kPassMagic || magic == kFrameMagic;
+}
+
 void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
     const auto rest = [own, path](const u32* w, u32 n, u32 at) { own ? Registers(w, n) : GsWords(path, w, n, at); };
     static const bool native = std::getenv("PS2HOST_EFFECTS_NATIVE") != nullptr;
@@ -317,6 +396,14 @@ void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
         open = 0;
         return GsWords(path, words, count, from);
     }
+    if (own && FrameChecked())
+        for (u32 at = std::min(open, count); at + 4 <= count;) {
+            const u64 low = Low(words + at);
+            const u32 nloop = u32(low & 0x7FFF), flg = u32(low >> 58) & 3, nreg = u32(low >> 60) ? u32(low >> 60) : 16;
+            if (((low >> 32) & 0x3FFF) == kFrameMagic && flg == 0 && nreg == 1 && at + 4 * (1 + nloop) <= count)
+                CheckSetUp(g_setups[(low >> 16) & 1023], words + at, nloop);
+            at += 4 * (1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop));
+        }
     constexpr u32 kMost = 512;
     static thread_local u32 payload[k2DHead + kMost * kVertexWords];
     u32 sent = 0, at = std::min(open, count);
@@ -353,11 +440,20 @@ void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
             } else if (Logged()) {
                 Count(kLeft);
             }
+        } else if (on && own && ((low >> 32) & 0x3FFF) == kFrameMagic && FrameNative() && !FrameChecked()) {
+            // (the picture's set-up: what it says, not its packet)
+            static thread_local std::vector<u32> state, clear;
+            if (at > sent) rest(words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
+            StateOf(g_setups[number & 1023], &state, &clear);
+            if (!clear.empty()) GsNative(clear.data(), u32(clear.size()));
+            GsNative(state.data(), u32(state.size()));
+            sent = at + size;
+            if (Logged()) Count(kNative);
         } else if (static thread_local std::vector<u32> pass, last;
-                   on && ((low >> 32) & 0x3FFF) == kPassMagic && flg == 0 && !((low >> 46) & 1) && nreg == 1 && (regs & 15) == 0xE &&
+                   on && IsPassTag(low) && flg == 0 && !((low >> 46) & 1) && nreg == 1 && (regs & 15) == 0xE &&
                    (before = SetUp(packet + 4, nloop)) < nloop &&
                    Pass(packet + 4 + 4 * before, nloop - before, &pass, &last)) {
-            pass[1] = number;
+            pass[1] = ((low >> 32) & 0x3FFF) == kPassMagic ? number : 0;
             if (at > sent) rest(words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
             if (before) {                                       // (the offset and the like, set ahead of its draws)
                 const u32 tag[4] = {0x8000 | before, 0x10000000, 0xE, 0};
@@ -383,6 +479,15 @@ void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
 void DirectWords(const u32* words, u32 count, u32 from, int path) { Direct(words, count, from, path, false); }
 void OwnWords(const u32* words, u32 count, u32 from, int path) { Direct(words, count, from, path, true); }
 
+std::uint32_t FrameSetUpNumber(const FrameSetUp& s) {
+    static u32 next = 0;
+    g_setups[++next & 1023] = s;
+    return next & 1023;
+}
+bool FrameNative() { return g_frame_native.load(std::memory_order_relaxed); }
+bool FrameChecked() { return g_frame_check.load(std::memory_order_relaxed); }
+void SetFrameNative(bool native, bool check) { g_frame_native = native, g_frame_check = check; }
+
 bool Own(const u32* words, u32 count, bool images) {
     if (!GsNativeDraws()) return false;
     static thread_local std::vector<u32> pass, last;
@@ -405,7 +510,7 @@ bool Own(const u32* words, u32 count, bool images) {
             if (nloop) return false;
         } else {
             u32 before = 0;
-            const bool is_pass = magic == kPassMagic && (before = SetUp(packet + 4, nloop)) < nloop &&
+            const bool is_pass = IsPassTag(low) && (before = SetUp(packet + 4, nloop)) < nloop &&
                                  Pass(packet + 4 + 4 * before, nloop - before, &pass, &last);
             for (u32 i = 0; i < nloop && !is_pass; ++i) {
                 const u32 to = packet[4 + 4 * i + 2] & 0xFF;

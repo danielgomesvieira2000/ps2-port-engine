@@ -49,6 +49,7 @@
 #include "ps2host/profile.h"
 #include "ps2host/refresh_lock.h"
 #include "ps2host/run.h"
+#include "ps2host/scene_2d.h"
 
 namespace ps2host {
 
@@ -719,6 +720,21 @@ bool GsFrame(u64 frame) {
     e[2] = u32(frame >> 32);
     g_feed->Publish(3, true);
     return true;
+}
+
+void ShowPicture(const gs::Gs::Shown& shown) {
+    if (Vif1Async() && !OnVif1Worker()) {
+        Vif1Run([shown] { ShowPicture(shown); });
+        return;
+    }
+    constexpr u32 kCount = 1 + sizeof shown / 4;
+    u32 words[kCount] = {scene::kPayloadShown};
+    std::memcpy(words + 1, &shown, sizeof shown);
+    if (!g_feed) return gs::TheGs().Native(words, kCount);
+    u32* e = g_feed->Reserve(1 + kCount);
+    e[0] = Header(kNative, 1, kCount);
+    std::memcpy(e + 1, words, sizeof words);
+    g_feed->Publish(1 + kCount, true);
 }
 
 void GsPrivileged(u32 address, u64 value) {

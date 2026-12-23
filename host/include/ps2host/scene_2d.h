@@ -92,5 +92,36 @@ bool Own(const std::uint32_t* words, std::uint32_t count, bool images);
 /* Register writes: [0] the flag, then for each its address and its value's
    two halves. */
 constexpr std::uint32_t kPayloadRegisters = 0x10000;
+/* With kPayloadRegisters: from here the state is the native draws' own
+   (gs::Gs::DrawState), not the GS's registers - a picture's set-up, below. */
+constexpr std::uint32_t kPayloadOwnState = 0x20000;
+/* What is displayed (gs::Shown): [0] the flag, [1] its words. */
+constexpr std::uint32_t kPayloadShown = 0x40000;
+
+/* A picture's set-up from the game's own state, in the place of the packet of
+   registers it makes of the same (the packet's tag marked as a pass's, with
+   kFrameMagic, the number of this in bits 16-31): the target its next picture
+   is drawn into, as it is changed; or the picture's start, its clear and the
+   state after it. */
+struct FrameSetUp {
+    bool start = false;
+    std::uint32_t width = 0, height = 0;
+    float x = 0, y = 0;                         // where the picture's corner is among the vertices' coordinates
+    // the target's
+    std::uint32_t target = 0, target_format = 0, depth = 0, depth_format = 0;      // (places in pages: which image it is)
+    std::uint32_t mask = 0;
+    bool dither = false, half_line = false;
+    // the start's
+    std::uint32_t clear = 0;                    // RGBA
+    std::uint64_t scissor[2] = {}, test[2] = {}, zbuf[2] = {}, fba = 0;     // as the game's emitters keep them
+};
+constexpr std::uint64_t kFrameMagic = 0x2A9F;
+/* A number for it, good for the next 1,023. The EE's thread. */
+std::uint32_t FrameSetUpNumber(const FrameSetUp& s);
+/* PS2HOST_FRAME_NATIVE=1 and PS2HOST_FRAME_CHECK=1 (the packets and the
+   registers used as ever, and the set-ups compared with them). */
+bool FrameNative();
+bool FrameChecked();
+void SetFrameNative(bool native, bool check);
 
 }  // namespace ps2host::scene
