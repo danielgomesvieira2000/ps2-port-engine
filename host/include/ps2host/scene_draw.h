@@ -10,6 +10,7 @@
  */
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -64,6 +65,11 @@ struct Material {
     std::uint32_t depth_write = 0;
     std::uint32_t log2_width = 0, log2_height = 0;
 };
+/* Bits 24-31 of a payload's flags: a model's kind, for the renderer's census alone (render_census.h; 0 without it). */
+inline std::uint32_t PayloadPart(std::uint32_t kind) {
+    static const bool census = [] { const char* e = std::getenv("PS2HOST_RENDER_CENSUS"); return e && *e && *e != '0'; }();
+    return census ? kind << 24 : 0;
+}
 constexpr std::uint32_t kPayloadMaterial = 0x400;
 /* With the characters' flag (0x100): the mesh is uploaded with triangles of
    its own - the upload is {quadwords, indices, the quadwords, the indices} -

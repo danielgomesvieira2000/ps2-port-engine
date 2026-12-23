@@ -72,6 +72,7 @@
 #include "msaa_expand_frag.h"
 #include "patch_comp.h"
 #include "shuffle_comp.h"
+#include "render_census_vk.h"
 
 namespace ps2gpu {
 
@@ -632,6 +633,8 @@ public:
     void Flush() override;
     void Kick() override {
         Flush();
+        const render_census::Timed timed(render_census::kRenderer, render_census::kSubmit);
+        render_census::PictureEnds();
         if (GpuMsaa() != msaa_asked_) ApplyMsaa();
         g_.Flush();
         ++frame_;
@@ -1060,6 +1063,7 @@ private:
         VkDeviceSize index_offset = 0;
         std::uint32_t index_count = 0;
         bool enhanced = false;                  // (gs_mesh_enhanced.glsl's)
+        std::uint32_t alpha_low = 1, alpha_high = 0;    // (its vertices' alpha, for render_census.h; not known)
     };
     MeshDraw mesh_draw_;
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
@@ -1329,6 +1333,7 @@ void* VulkanGsRenderer::Staging(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceSi
 
 void* VulkanGsRenderer::RingAlloc(VertexRing* rings, VkBufferUsageFlags usage, VkDeviceSize bytes,
                                   VkBuffer* buffer, VkDeviceSize* offset) {
+    render_census::Add(usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT ? render_census::kRingBytes : render_census::kStagingBytes, bytes);
     // The slot the commands using these are recorded into.
     VertexRing& ring = rings[g_.slot()];
     if (!ring.reset_pending) {
@@ -1398,6 +1403,7 @@ bool VulkanGsRenderer::Buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBu
         return false;
     };
     if (usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
+        render_census::Add(render_census::kStagingBytes, bytes);
         VkDeviceSize size = 64 * 1024;
         while (size < bytes) size *= 2;
         for (std::size_t i = 0; i < staging_free_.size(); ++i)
@@ -3743,7 +3749,9 @@ void VulkanGsRenderer::UploadTexture(std::uint64_t key, const std::uint32_t* pix
     Texture* texture = TextureImage(key, width, height);
     if (!texture) return;
     texture->replacement = 0;
+    const render_census::Timed timed(render_census::kRenderer, render_census::kUploads);
     Fill(*texture, pixels);
+    render_census::Texture(key, pixels, std::uint64_t(width) * height);
 }
 
 bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format, std::uint32_t width,
@@ -4102,6 +4110,9 @@ void VulkanGsRenderer::UploadMesh(std::uint64_t key, const void* quads, std::siz
         range.size = index_at + index_count * 4;
         vkFlushMappedMemoryRanges(g_.device, 1, &range);
     }
+    render_census::Mesh(key, quads, quad_count);
+    render_census::Add(render_census::kMeshes);
+    render_census::Add(render_census::kMeshBytes, vertex_bytes + index_count * 4);
     mesh.vertex_offset = offset;
     mesh.vertex_bytes = vertex_bytes;
     mesh.index_offset = offset + index_at;
@@ -4250,6 +4261,13 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     }
     MeshDraw draw{&mesh, set, std::uint32_t(offset), call.program};
     draw.enhanced = enhancements != 0;
+    if (render_census::On()) {
+        if (call.program == kMeshRoom && floats > 7) render_census::MeshAlpha(key, call.header[7], &draw.alpha_low, &draw.alpha_high);
+        if (call.program == kMeshCharacters && floats > 103) {      // (gs_mesh_chars.vert's misc.w)
+            std::memcpy(&draw.alpha_low, call.header + 103, 4);
+            draw.alpha_low = draw.alpha_high = draw.alpha_low & 0xFF;
+        }
+    }
     if (call.indices) {
         if (!call.index_count) return;
         void* idx = Vertices(call.index_count * 4, &draw.indices, &draw.index_offset);
@@ -4703,6 +4721,7 @@ void VulkanGsRenderer::Flush() {
     read_any_ = read_all_ = false;
     const Mesh* mesh = mesh_draw_.mesh;      // (DrawMesh's: its mesh, not pending_)
     if (pending_.empty() && !mesh) return;
+    const render_census::Timed timed(render_census::kRenderer, state_.part);
     const VkDeviceSize bytes = pending_.size() * sizeof(PackedVertex);
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkDeviceSize vertex_offset = 0;
@@ -4825,7 +4844,8 @@ void VulkanGsRenderer::Flush() {
     }
     // The profile's tag (MarkDraw): the target, and its texture's kind -
     // none, a target (its FBP), memory - with the shader's own blending.
-    const std::uint32_t tag = (state_.fbp & 0x1FFu) << 20 | (state_.psm & 0x3Fu) << 14 |
+    const std::uint32_t tag = render_census::Any() ? state_.part << 20 | (state_.fbp >= 512 ? 1u << 14 : 0u) :
+                              (state_.fbp & 0x1FFu) << 20 | (state_.psm & 0x3Fu) << 14 |
                               (shader_blend ? 1u << 13 : 0u) |
                               (!state_.textured ? 0u : state_.texture_target ? (1u << 12) | (state_.tex_fbp & 0x1FFu) : 0x800u);
     FragmentParams params{};
@@ -4904,6 +4924,15 @@ void VulkanGsRenderer::Flush() {
     if (material_set) params.blend_ops |= 1u << 27;                 // gs.frag: the surface detail in set 2
     const std::uint32_t count = !mesh ? std::uint32_t(pending_.size())
                                 : mesh_draw_.indices ? mesh_draw_.index_count : mesh->index_count;
+    if (render_census::On()) {
+        std::uint32_t low = mesh_draw_.alpha_low, high = mesh_draw_.alpha_high;
+        if (!mesh) low = 255, high = 0;
+        for (std::size_t i = 0; i < pending_.size(); ++i)
+            low = std::min<std::uint32_t>(low, pending_[i].a), high = std::max<std::uint32_t>(high, pending_[i].a);
+        render_census::Add(render_census::Draw{&state_, mesh, std::uint32_t(mesh_draw_.program), count, std::uint32_t(passes.size()),
+                                               t->scale, mesh && mesh_draw_.indices, shader_blend, copy_first,
+                                               mesh && mesh_draw_.enhanced, bound->width, bound->height, low, high});
+    }
     static int complaints = 0;
     if (!set && complaints < 5) {
         ++complaints;

@@ -278,6 +278,7 @@ add_library(ps2gpu STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/gpu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vk_device.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_renderer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/render_census.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/effects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/threaded_renderer.cpp)
 add_dependencies(ps2gpu ps2gpu_shaders)

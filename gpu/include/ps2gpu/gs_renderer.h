@@ -171,6 +171,8 @@ struct GsDrawState {
        the player's filter forced (1 nearest, 2 bilinear, 3 trilinear or
        anisotropic), which a texture pack's replacement follows too. */
     std::uint32_t tag = 0;
+    /* Who draws it (render_census.h; 0 but for a census): nothing is drawn by it, no batch ended. */
+    std::uint32_t part = 0;
 };
 
 /* A texture in GS local memory, and how its texels expand: TEX0's TBP0 (in

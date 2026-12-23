@@ -83,6 +83,7 @@
 #if PS2HOST_VULKAN
 #include "ps2gpu/display.h"
 #include "ps2gpu/gs_renderer.h"
+#include "ps2gpu/render_census.h"
 #endif
 
 namespace ps2host {
@@ -1567,6 +1568,7 @@ struct NativeDraw {
     const scene::Material* material = nullptr;      // the game's own (scene_draw.h), not the registers'
 };
 NativeDraw* g_native = nullptr;
+u32 g_part = 0;                         // who draws (OnNative's), for the census alone (render_census.h)
 const scene::Material* g_declined_material = nullptr;   // a native draw's, its triangles made on the CPU (OnNative)
 const scene::Material* g_2d_material = nullptr;     // a 2D packet's own (Draw2D), its primitives through OnDraw as they are
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
@@ -2172,6 +2174,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         fast.generation = call.generation;
         ps2gpu::GsDrawState& st = fast.state;      // (the renderer copies what it keeps)
         st.gouraud = gouraud;
+        st.part = g_part;
         for (std::size_t i = 0; i < n; ++i) v[i].z = std::min(v[i].z, fast.zmax);
         if (fast.y_offset) {
             for (std::size_t i = 0; i < n; ++i) v[i].y += float(fast.y_offset);
@@ -2220,6 +2223,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     state.scissor_y0 = scissor_y0;
     state.scissor_y1 = scissor_y1;
     state.gouraud = gouraud;
+    state.part = g_part;
     state.textured = (call.prim >> 4) & 1;
     if (state.textured && Bits(c.tex0, 0, 14) == g_tag_tbp.load(std::memory_order_relaxed)) state.tag = g_tag_bits;
     // (One tap: trilinear. Eight anisotropic taps cost the explosion at 3x
@@ -3039,6 +3043,14 @@ bool DrawPass(const gs::Gs::NativeCall& call) {
 bool OnNative(const gs::Gs::NativeCall& given) {
     Bridge& s = *g_bridge;
     if (!s.primary || given.count < 7) return false;
+    struct Part {
+        ~Part() { g_part = 0; }
+    } part;
+    if (ps2gpu::render_census::Any())
+        g_part = given.words[0] & scene::kPayload2D ? ps2gpu::render_census::k2D
+               : given.words[0] & scene::kPayloadPass ? ps2gpu::render_census::kPass
+               : given.words[0] >> 24 ? given.words[0] >> 24 : ps2gpu::render_census::kNative;
+    const ps2gpu::render_census::Timed timed(ps2gpu::render_census::kBridge, g_part);
     if (given.words[0] & scene::kPayload2D) return Draw2D(s, given);
     if (given.words[0] & scene::kPayloadPass) return DrawPass(given);
     // The game's own material (scene_draw.h), its words the payload's last.
@@ -4028,6 +4040,7 @@ std::string GpuShadowSummary() {
                       static_cast<unsigned long long>(g_bridge->gpu_decodes),
                       static_cast<unsigned long long>(g_bridge->gpu_clut_loads));
         std::string summary = std::string(text) + "\ngpu: " + ps2gpu::SubmitStats();
+        summary += ps2gpu::render_census::Report();
         if (texture_pack::Count())
             summary += "\ngpu: texture pack of " + std::to_string(texture_pack::Count()) + " files, " +
                        std::to_string(g_bridge->replacements) + " textures replaced";
