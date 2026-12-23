@@ -349,6 +349,8 @@ struct Bridge {
     };
     std::unordered_map<u64, SceneTexture> scene_textures;
     std::list<u64> scene_lru;       // most recent first
+    std::deque<std::pair<u64, u64>> scene_moving;   // a moving picture's last (its image's key, the renderer's): kMovingDrawn
+    u64 scene_moving_uploads = 0;
     u64 scene_bytes = 0, scene_uploads = 0;
     u64 serial = 0;                 // counts GPU draws, so a texture knows if one went over it
     // Bumped when an image starts holding drawing memory lacks, or reaches
@@ -1250,6 +1252,34 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     return renderer_key;
 }
 
+/* A moving picture's next image (scene::Image::moving), in the oldest one's place: kMovingDrawn of them at any time.
+   One of its own size goes as a replacement does - its texels its own, over the material's. */
+u64 MovingTexture(Bridge& b, const scene::Image& image) {
+    const u32 height = u32(image.rgba.size() / image.width);
+    u64 key;
+    if (b.scene_moving.size() < scene::kMovingDrawn) {
+        key = b.next_texture++;
+    } else {
+        key = b.scene_moving.front().second;
+        b.scene_moving.pop_front();
+    }
+    ++g_mutations;
+    b.renderer->ReleaseTexture(key);
+    // (a replacement's id: the packs' count from 1, a port's from its contents)
+    const u64 own = 0x4D4F564945000000ull | (b.scene_moving_uploads++ % scene::kMovingDrawn);
+    if (image.own_size) {
+        const u32 none = 0x80000000u;
+        b.renderer->UploadTexture(key, &none, 1, 1);
+        if (b.renderer->UploadReplacement(own, 0, image.width, height, 1, reinterpret_cast<const std::uint8_t*>(image.rgba.data()),
+                                          image.rgba.size() * 4))
+            b.renderer->UseReplacement(key, own);
+    } else {
+        b.renderer->UploadTexture(key, image.rgba.data(), image.width, height);
+    }
+    b.scene_moving.emplace_back(image.key, key);
+    return key;
+}
+
 /* The renderer's texture for an image of the game's own (a scene::Material's),
    uploaded the first time it is drawn - with `auto_levels` levels made from it
    where it has none (mipgen.comp's: the four texels above averaged, the colour
@@ -1261,8 +1291,11 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
         b.scene_lru.splice(b.scene_lru.begin(), b.scene_lru, found->second.lru);
         return found->second.renderer_key;
     }
+    for (const auto& [moving, renderer_key] : b.scene_moving)
+        if (moving == image_key) return renderer_key;
     const std::shared_ptr<const scene::Image> image = scene::FindImage(image_key);
     if (!image || !image->width || image->rgba.size() % image->width) return 0;
+    if (image->moving) return MovingTexture(b, *image);
     std::vector<u32> made;
     const std::vector<u32>* pixels = &image->rgba;
     if (auto_levels > 1 && image->levels == 1) {

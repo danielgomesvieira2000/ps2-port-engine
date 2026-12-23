@@ -4,6 +4,7 @@
 
 #include "ps2host/scene_draw.h"
 
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 
@@ -19,6 +20,7 @@ struct Held {
 };
 std::unordered_map<std::uint64_t, Held> g_images;
 std::uint64_t g_uses = 0, g_bytes = 0;
+std::deque<std::shared_ptr<const Image>> g_moving;      // (a moving picture's last: kMoving)
 constexpr std::uint64_t kIdleBytes = std::uint64_t(128) << 20;
 
 /* The images nothing but this table holds, the least recently used first,
@@ -40,6 +42,11 @@ void Trim() {
 void PutImage(std::shared_ptr<const Image> image) {
     if (!image || !image->key) return;
     std::lock_guard<std::mutex> hold(g_lock);
+    if (image->moving) {
+        g_moving.push_back(std::move(image));
+        if (g_moving.size() > kMoving) g_moving.pop_front();
+        return;
+    }
     Held& h = g_images[image->key];
     h.used = ++g_uses;
     if (h.image) return;                    // (the same key: the same pixels)
@@ -51,7 +58,11 @@ void PutImage(std::shared_ptr<const Image> image) {
 std::shared_ptr<const Image> FindImage(std::uint64_t key) {
     std::lock_guard<std::mutex> hold(g_lock);
     auto found = g_images.find(key);
-    if (found == g_images.end()) return nullptr;
+    if (found == g_images.end()) {
+        for (const auto& image : g_moving)
+            if (image->key == key) return image;
+        return nullptr;
+    }
     found->second.used = ++g_uses;
     return found->second.image;
 }

@@ -23,7 +23,13 @@ struct Image {
     std::uint64_t key = 0;          // not 0
     std::uint32_t width = 0, height = 0, levels = 1;
     std::vector<std::uint32_t> rgba;        // width x (the levels' heights in all)
+    bool moving = false;            // a movie's: one of a row of pictures, each drawn for a moment and then the next (kMoving)
+    bool own_size = false;          // laid over the material's 2^n x 2^m texels whatever its own size (finer than they)
 };
+/* How many of a moving picture's last images are kept, here and by the
+   renderer: a list drawn again between two steps, or one still on its way to
+   the renderer, names one of the last few. */
+constexpr std::uint32_t kMoving = 16, kMovingDrawn = 4;
 /* The image known to the renderer from now on. Any thread. Kept while anything
    else holds it, and after that until images nothing else holds take more
    than 128 MB. */

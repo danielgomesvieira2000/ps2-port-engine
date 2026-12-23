@@ -34,6 +34,10 @@ constexpr std::uint32_t k2DHead = 5 + kMaterialWords + 1, kVertexWords = 7;
 /* The number of a material, the same material the same number; 0: no more to
    be had (65,535 of them) - leave the packet as it is. Any thread. */
 std::uint32_t MaterialNumber(const Material& material, bool late);
+/* The same for a material whose image is another each time (Image::moving): one
+   of kMoving numbers kept for these, taken in turn - what the number meant
+   kMoving calls ago is forgotten. The EE's thread. */
+std::uint32_t MovingNumber(const Material& material, bool late);
 
 /* A GIF tag's low half with a material's number (0: with none). */
 constexpr std::uint64_t kTagMagic = 0x2A9D;             // bits 32-45

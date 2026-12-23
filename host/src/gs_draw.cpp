@@ -303,7 +303,7 @@ void Gs::Finish() const { const_cast<Gs*>(this)->FinishJobs(); }
    the packet came from), by its primitive and its state - primitives, packets
    and pixels (the box, within the scissor). Said every 600 pictures from
    PS2HOST_GS_CENSUS_FROM on. */
-static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex* v, u32 n) {
+static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex* v, u32 n, u64 uploaded) {
     struct Row {
         u64 prims = 0, packets = 0, last = ~0ull, first_frame = 0, last_frame = 0;
         double pixels = 0;
@@ -338,9 +338,9 @@ static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex
     const u32 type = u32(prim & 7);
     if (x1 > x0 && y1 > y0) r.pixels += double(x1 - x0) * (y1 - y0) * (type >= 3 && type <= 5 ? 0.5 : 1.0);
     if (!said) said = now;
-    if (now < said + 600) return;
-    said = now;
+    static const auto say = [](u64 now, u64 uploaded) {
     std::fprintf(stderr, "[census] === picture %llu\n", (unsigned long long)now);
+    std::fprintf(stderr, "[census] sent into local memory: %llu quadwords\n", (unsigned long long)uploaded);
     for (const auto& [k, row] : rows) {
         const auto& [path, by, p, frame, alpha, test, zmsk, psm] = k;
         std::fprintf(stderr, "[census] path %u who %08X prim %03X frame %llX alpha %llX test %llX zmsk %u psm %u: %llu packets, %llu "
@@ -351,6 +351,13 @@ static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex
         for (u32 t : row.textures) if (++shown <= 6) std::fprintf(stderr, " %X", unsigned(t));
         std::fprintf(stderr, " (%zu)\n", row.textures.size());
     }
+    };
+    // (and once more as the program ends: a picture nothing is left in says nothing)
+    static const int at_end = std::atexit([] { say(FrameNumber(), TheGs().uploads()); });
+    (void)at_end;
+    if (now < said + 600) return;
+    said = now;
+    say(now, uploaded);
 }
 
 void Gs::Draw() {
@@ -363,7 +370,7 @@ void Gs::Draw() {
         return;
     }
     static const bool census = std::getenv("PS2HOST_GS_CENSUS") != nullptr;
-    if (census) Census(Prim(), Ctx(), gif, queue_, queued_);
+    if (census) Census(Prim(), Ctx(), gif, queue_, queued_, uploads_);
     if (rasterize) timed.emplace(Section::GsDraw);
     // The software rasteriser's state; without it (--gpu), made only if the
     // texture is decoded from it - a few thousand of 73 million primitives.

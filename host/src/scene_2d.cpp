@@ -239,14 +239,32 @@ u32 MaterialNumber(const Material& material, bool late) {
     std::lock_guard<std::mutex> hold(lock);
     auto [it, fresh] = known.try_emplace(std::move(key), 0);
     if (!fresh) return it->second;
-    const u32 number = g_count.load(std::memory_order_relaxed) + 1;
-    if (number > 65535) return 0;
+    if (g_count.load(std::memory_order_relaxed) >= 65535) return 0;
+    const u32 number = g_count.fetch_add(1, std::memory_order_acq_rel) + 1;
     auto made = std::make_unique<Numbered>();
     made->material = material;
     made->late = late;
     g_numbered[number].store(made.release(), std::memory_order_release);
-    g_count.store(number, std::memory_order_release);
     return it->second = number;
+}
+
+u32 MovingNumber(const Material& material, bool late) {
+    static std::array<u32, kMoving> numbers{};
+    static std::array<std::unique_ptr<const Numbered>, 2 * kMoving> kept;    // (a reader may still be at the one replaced)
+    static u32 turn = 0;
+    const u32 n = turn++ % (2 * kMoving);
+    u32& number = numbers[n % kMoving];
+    if (!number) {
+        const u32 next = g_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (next > 65535) return 0;
+        number = next;
+    }
+    auto made = std::make_unique<Numbered>();
+    made->material = material;
+    made->late = late;
+    g_numbered[number].store(made.get(), std::memory_order_release);
+    kept[n] = std::move(made);
+    return number;
 }
 
 void DirectWords(const u32* words, u32 count, u32 from) {
