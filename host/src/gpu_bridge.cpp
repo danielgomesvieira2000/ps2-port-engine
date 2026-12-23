@@ -3747,6 +3747,23 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         };
         g.on_clut_load = [](u64 tex0, u64 texa) { return LoadClut(*g_bridge, tex0, texa); };
         g.on_transfer_done = [] { ApplyPatch(*g_bridge); };
+        g.on_picture = [](const gs::Gs::Shown& s, std::vector<u32>* pixels) {
+            auto found = g_bridge->owned.find(std::make_tuple(s.fbp, s.fbw, s.psm, false));
+            if (found == g_bridge->owned.end() || found->second.stale || s.x || s.y || (s.psm != gs::PSMCT32 && s.psm != gs::PSMCT24))
+                return false;
+            static std::vector<u32> rgba;
+            u32 w = 0, h = 0;
+            const u32 lines = s.field ? s.height / 2 : s.height, repeat = s.height / std::max(lines, 1u);
+            if (!g_bridge->renderer->ReadTarget(s.fbp, s.fbw, s.psm, &rgba, &w, &h) || w < s.width || h < lines) return false;
+            pixels->resize(std::size_t(s.width) * s.height);
+            const u32 keep = s.psm == gs::PSMCT24 ? 0x00FFFFFF : ~0u;
+            for (u32 y = 0; y < s.height; ++y)
+                for (u32 x = 0; x < s.width; ++x) {
+                    const u32 c = rgba[std::size_t(y / repeat) * w + x] & keep;
+                    (*pixels)[std::size_t(y) * s.width + x] = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);
+                }
+            return true;
+        };
     }
     if (show || bridge.primary) {
         // The window shows the GPU's picture: the displayed buffer read back

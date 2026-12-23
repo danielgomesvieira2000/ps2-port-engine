@@ -21,8 +21,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
+#include <new>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -41,6 +44,25 @@ enum Psm : u32 {
     PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A,
     PSMT8 = 0x13, PSMT4 = 0x14, PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C,
     PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A,
+};
+
+/* Zeroes from the system, not written one by one: memory no one touches is
+   never there (a port that draws all its pictures natively needs none). */
+template <class T>
+struct Untouched {
+    using value_type = T;
+    Untouched() = default;
+    template <class U> Untouched(const Untouched<U>&) {}
+    T* allocate(std::size_t n) {
+        void* p = std::calloc(n, sizeof(T));
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t) { std::free(p); }
+    template <class U> void construct(U*) {}
+    template <class U, class V> void construct(U* p, V&& v) { ::new (static_cast<void*>(p)) U(std::forward<V>(v)); }
+    template <class U> bool operator==(const Untouched<U>&) const { return true; }
+    template <class U> bool operator!=(const Untouched<U>&) const { return false; }
 };
 
 /* Local memory: 4 MB, addressed by (base pointer in 256-byte blocks, buffer
@@ -63,7 +85,7 @@ public:
     static u32 AddressReference(u32 bp, u32 bw, u32 x, u32 y, u32 psm, u32* nibble);
 
 private:
-    std::vector<u8> bytes_;
+    std::vector<u8, Untouched<u8>> bytes_;
 };
 
 struct Vertex {
@@ -277,6 +299,9 @@ public:
     struct Shown {
         u32 fbp = 0, fbw = 0, psm = 0, x = 0, y = 0, width = 0, height = 0, repeat = 1, field = 0, check = 0;
     };
+    /* Its pixels (as Picture gives them) from where the second renderer has them, not by way of local memory; false: it
+       has none. */
+    std::function<bool(const Shown&, std::vector<u32>*)> on_picture;
     u64 states_taken = 0, states_given_back = 0;        // (pictures begun with their own state; the registers' again)
     /* BeginRecord's, after the registers: what a recording needs of its own that the stream does not carry - the
        native draws' meshes uploaded before it began ('M' records: the bridge's). */
