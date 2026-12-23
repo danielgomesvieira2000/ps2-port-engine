@@ -31,6 +31,7 @@
 #include "ps2host/iop_vm.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
+#include "ps2host/system_census.h"
 
 namespace ps2host {
 
@@ -159,6 +160,12 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
             // rpc_number, send_size, receive, recv_size, rmode, server
             const u32 procedure = Word(packet, 32), receive = Word(packet, 40);
             const u32 receive_size = Word(packet, 44), server = Word(packet, 52);
+            if (census::On()) {
+                u32 id = server;                // (a module's own server by its address: sceSifBindRpc's note names it)
+                for (const auto& [known, address] : iop.servers)
+                    if (address == server) id = known;
+                census::Count(census::Kind::Rpc, id, procedure);
+            }
             if (iop::OwnsServer(server)) {
                 iop::RpcCall(server, procedure, Word(packet, 36), receive, receive_size, packet);
                 return;

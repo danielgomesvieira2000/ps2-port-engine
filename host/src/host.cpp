@@ -33,6 +33,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2host/system_census.h"
 #include "ps2host/mixer.h"
 #include "ps2host/settings.h"
 #include "ps2host/timeline.h"
@@ -759,6 +760,7 @@ void Report(const Options& options, const std::string& outcome) {
                 static_cast<unsigned long long>(gs::TheGs().pixels_drawn()));
     std::printf("%s\n", gs::TheGs().Summary().c_str());
     std::printf("%s\n", ProfileSummary().c_str());
+    census::Report();
     VuProfileReport();
     VuNativeReport();
     const std::string samples = SampleReport(std::getenv("PS2HOST_SAMPLE_TOP") ? std::atoi(std::getenv("PS2HOST_SAMPLE_TOP")) : 30);

@@ -16,6 +16,7 @@
 
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
+#include "ps2host/system_census.h"
 
 namespace ps2host {
 
@@ -74,13 +75,13 @@ const Service kServices[] = {
     {0x22, "StartThread"}, {0x23, "ExitThread"}, {0x24, "ExitDeleteThread"},
     {0x25, "TerminateThread"}, {0x29, "ChangeThreadPriority"},
     {0x2B, "RotateThreadReadyQueue"}, {0x2F, "GetThreadId"},
-    {0x30, "ReferThreadStatus"}, {0x32, "SleepThread"}, {0x33, "WakeupThread"}, {0x34, "iWakeupThread"},
+    {0x30, "ReferThreadStatus"}, {0x31, "iReferThreadStatus"}, {0x32, "SleepThread"}, {0x33, "WakeupThread"}, {0x34, "iWakeupThread"},
     {0x37, "SuspendThread"}, {0x39, "ResumeThread"}, {0x3C, "SetupThread"},
     {0x3D, "SetupHeap"}, {0x3E, "EndOfHeap"}, {0x40, "CreateSema"},
     {0x41, "DeleteSema"}, {0x42, "SignalSema"}, {0x43, "iSignalSema"},
     {0x44, "WaitSema"}, {0x45, "PollSema"}, {0x47, "ReferSemaStatus"},
     {0x4A, "SetOsdConfigParam"}, {0x4B, "GetOsdConfigParam"}, {0x5A, "kCopy"},
-    {0x64, "FlushCache"},
+    {0x5B, "SetTLBEntry/InitTLB"}, {0x64, "FlushCache"}, {0x68, "iFlushCache"}, {0x83, "FindAddress"},
     {0x70, "GsGetIMR"}, {0x71, "GsPutIMR"}, {0x73, "SetVSyncFlag"},
     {0x74, "SetSyscall"}, {0x76, "SifDmaStat"}, {0x77, "SifSetDma"},
     {0x78, "SifSetDChain"}, {0x79, "SifSetReg"}, {0x7A, "SifGetReg"},
@@ -102,6 +103,7 @@ void KernelSyscall(lifted::Context& c) {
     const s32 number = service < 0 ? -service : service;
     if (number < 0x100) ++RunStats().syscall_counts[service + 0x100];
     else ++RunStats().syscalls[service];
+    if (census::On()) census::Count(census::Kind::Syscall, u32(service), Arg(c, 0));
     // Only the first call of each service is noted (unless every call is): a game
     // makes hundreds of thousands a minute (Resident Evil Outbreak's thread
     // scheduler), and formatting each one's note cost 2-4% of the EE.

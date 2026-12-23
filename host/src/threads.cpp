@@ -55,6 +55,7 @@
 #include "ps2host/iop_vm.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
+#include "ps2host/system_census.h"
 #include "ps2host/settings.h"
 #include "ps2host/profile.h"
 #include "ps2host/refresh_lock.h"
@@ -233,6 +234,8 @@ bool RunHandlers(const std::map<u32, Handler>& handlers, u32 cause) {
         c.budget = StopRequested() ? -1 : s.loop_budget;     // a handler stops too
         const bool nested = s.in_interrupt;
         s.in_interrupt = true;
+        if (census::On())
+            census::Count(&handlers == &s.handlers ? census::Kind::IntcHandler : census::Kind::DmacHandler, cause, h.function);
         Dispatch(c, h.function);
         s.in_interrupt = nested;
         ran = true;
@@ -271,6 +274,7 @@ bool DeliverAlarms() {
         c.budget = StopRequested() ? -1 : s.loop_budget;
         const bool nested = s.in_interrupt;
         s.in_interrupt = true;
+        if (census::On()) census::Count(census::Kind::Alarm, alarm.callback, alarm.time);
         Dispatch(c, alarm.callback);
         s.in_interrupt = nested;
         ran = true;

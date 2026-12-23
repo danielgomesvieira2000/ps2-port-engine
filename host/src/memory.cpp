@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "ps2host/run.h"
+#include "ps2host/system_census.h"
 #include "ps2host/vu.h"
 #include "ps2rt/generated.h"
 
@@ -219,7 +220,18 @@ u8* ram_base = nullptr;
 bool ram_watched = false;
 u8* scratchpad_base = nullptr;
 
+namespace {
+/* A register by itself; VU memory, the IOP's and the ROM by the 4 KB. */
+void Census(ps2host::census::Kind kind, u32 address) {
+    const u32 at = address >= 0x80000000u && address < 0xC0000000u ? address & 0x1FFFFFFFu : address;
+    if (at < 0x10000000u || at >= 0x20000000u) return;      // main RAM's other windows
+    const bool registers = (at >> 24) == 0x10 || (at >> 24) == 0x12;
+    ps2host::census::Count(kind, registers ? at & ~3u : at & ~0xFFFu);
+}
+}  // namespace
+
 u64 PortRead(u32 address, u32 size, bool is_signed) {
+    if (ps2host::census::On()) Census(ps2host::census::Kind::Read, address);
     u64 value = ps2host::GuestMemory().Read(address, size);
     if (is_signed && size < 8) {
         const int shift = 64 - 8 * int(size);
@@ -228,6 +240,9 @@ u64 PortRead(u32 address, u32 size, bool is_signed) {
     return value;
 }
 
-void PortWrite(u32 address, u64 value, u32 size) { ps2host::GuestMemory().Write(address, value, size); }
+void PortWrite(u32 address, u64 value, u32 size) {
+    if (ps2host::census::On()) Census(ps2host::census::Kind::Write, address);
+    ps2host::GuestMemory().Write(address, value, size);
+}
 
 }  // namespace generated
