@@ -2873,7 +2873,15 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
     note(5, m.depth_write, Bits(c.zbuf, 32, 1) ? 0 : 1);
     if (fogged) note(6, m.fog_colour, call.fogcol & 0xFFFFFF);
     // (and again every 61st draw: local memory changes under a texture - other images, the pictures themselves)
-    if (textured && (seen.insert({m.image, c.tex0}).second || draws % 61 == 0)) {
+    // (PS2HOST_SCENE_CHECK_IMAGE=<its key>, or =all: at every draw, each time it is another in local memory, or itself again)
+    static const char* const followed_key = std::getenv("PS2HOST_SCENE_CHECK_IMAGE");
+    static const u64 followed = followed_key ? std::strtoull(followed_key, nullptr, 16) : 0;
+    static const bool follow_all = followed_key && !std::strcmp(followed_key, "all");
+    // (PS2HOST_SCENE_CHECK_FROM=<picture>: only from there on; a texture read back at every draw is slow)
+    static const char* const from = std::getenv("PS2HOST_SCENE_CHECK_FROM");
+    static const u64 first = from ? std::strtoull(from, nullptr, 10) : 0;
+    const bool follow = (follow_all || (followed && m.image == followed)) && FrameNumber() >= first;
+    if (textured && (follow || seen.insert({m.image, c.tex0}).second || draws % 61 == 0)) {
         const std::shared_ptr<const scene::Image> image = scene::FindImage(m.image);
         const u32 tw = 1u << std::min(Bits(c.tex0, 26, 4), 10u), th = 1u << std::min(Bits(c.tex0, 30, 4), 10u);
         bool renamed = false;                           // (its pixels looked at in any case)
@@ -2912,6 +2920,15 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
             std::size_t apart = 0, compared = std::min(pixels.size(), image->rgba.size());
             if (w == image->width)
                 for (std::size_t i = 0; i < compared; ++i) apart += pixels[i] != image->rgba[i];
+            if (follow) {
+                static std::unordered_map<u64, bool> losses;
+                bool& lost = losses[m.image];
+                const bool now = w != image->width || apart || !compared;
+                if (now != lost)
+                    std::fprintf(stderr, "[scene check] image %016llX at picture %llu: %s\n", (unsigned long long)m.image,
+                                 (unsigned long long)FrameNumber(), now ? "another in local memory" : "itself in local memory again");
+                lost = now;
+            }
             if (renamed && w == image->width && !apart && compared) ++renamed_alike;
             if (w != image->width || apart || !compared) {
                 static std::unordered_map<u64, u32> told;
