@@ -195,6 +195,11 @@ struct Extent {
 /* Local memory's 512 pages (8 KB, 32 blocks each), as a set. */
 using Pages = std::bitset<512>;
 
+/* A pass's own buffer (scene_2d.h): an image at a place past local memory's end, so that nothing of memory, and no
+   other image, is ever over it: never loaded, never written back. */
+constexpr u32 kOwnFbp = 512, kOwnBegin = kOwnFbp * 32;
+u32 g_own_buffer = ~0u;             // the FBP that stands for it, in the pass being drawn
+
 /* A GPU image standing for a region of local memory (--gpu). */
 struct Owned {
     u32 fbp = 0, fbw = 1, psm = 0;  // FBP (ZBP) in 2048-word units, FBW, PSM
@@ -565,6 +570,7 @@ void WriteBack(Bridge& b, Owned& o) {
     ColumnsOf(o, o.dirty_pages, o.x1, &first_col, &end_col);
     o.dirty_pages.reset();
     o.rect_dirty = false;
+    if (o.begin >= kOwnBegin) o.dirty_begin = ~0u, o.dirty_end = 0;
     if (o.dirty_end <= o.dirty_begin) return;
     // Only the rows drawn into since the last write-back: the image's other
     // rows may be stale - another image drew over them since, and memory has
@@ -728,6 +734,12 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
     }
     if (!o.stale && o.checked == b.newer_epoch) return o;
     ++g_mutations;
+    if (o.begin >= kOwnBegin) {
+        o.stale = o.stale_beyond = false;
+        o.stale_pages.reset();
+        o.checked = b.newer_epoch;
+        return o;
+    }
     // Another image's drawing over these blocks reaches this one through memory.
     for (auto& [key, other] : b.owned)
         if (&other != &o && other.gpu_newer && other.dirty_begin < o.end && o.begin < other.dirty_end) {
@@ -2086,7 +2098,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             return;
         if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) == 0) return;    // ZTST NEVER: every pixel fails
     }
-    if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && Shuffle(s, call, c, frame_psm))
+    if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && g_own_buffer == ~0u && Shuffle(s, call, c, frame_psm))
         return;
     const u32 rows = std::max(1u, y1);
     // The registers of the primitive before, and nothing changed since: its
@@ -2163,6 +2175,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     timed.emplace(Section::GpuBridge);
     ps2gpu::GsDrawState state;
     state.fbp = Bits(c.frame, 0, 9);
+    if (state.fbp == g_own_buffer) state.fbp = kOwnFbp;
     state.fbw = std::max(1u, Bits(c.frame, 16, 6));
     state.psm = frame_psm;
     state.fbmsk = u32(c.frame >> 32);
@@ -2266,6 +2279,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             const u32 tex_fbw = Bits(c.tex0, 14, 6);
             for (u32 psm : candidates) {
                 u32 tex_fbp = tbp_blocks / 32;
+                if (tex_fbp == g_own_buffer) tex_fbp = kOwnFbp;
                 // Inside another target (Containing): that one, its rows lower.
                 if (s.primary && !s.owned.count(std::make_tuple(tex_fbp, tex_fbw, psm, false))) {
                     u32 offset = 0;
@@ -2920,6 +2934,10 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
    what the packet says in place. */
 bool DrawPass(const gs::Gs::NativeCall& call) {
     u32 at = scene::kPassHead;
+    struct Own {                        // (its registers name a place in memory: no draw before or after is this state's)
+        explicit Own(u32 word) { if (word) g_own_buffer = word - 1, ++g_mutations; }
+        ~Own() { if (g_own_buffer != ~0u) g_own_buffer = ~0u, ++g_mutations; }
+    } own(call.words[1]);
     static u64 generation = 0;
     static gs::Context context;
     for (u32 d = 0; d < call.words[5]; ++d) {

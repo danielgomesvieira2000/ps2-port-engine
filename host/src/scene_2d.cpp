@@ -314,6 +314,7 @@ void DirectWords(const u32* words, u32 count, u32 from) {
         } else if (static thread_local std::vector<u32> pass, last;
                    on && ((low >> 32) & 0x3FFF) == kPassMagic && flg == 0 && !((low >> 46) & 1) && nreg == 1 && (regs & 15) == 0xE &&
                    Pass(packet + 4, nloop, &pass, &last)) {
+            pass[1] = number;
             if (at > sent) GsWords(2, words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
             GsNative(pass.data(), u32(pass.size()));
             GsWords(2, last.data(), u32(last.size()));

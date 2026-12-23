@@ -53,8 +53,12 @@ constexpr std::uint64_t TagWith(std::uint64_t low, std::uint32_t number) {
    each with the state the packet gives it, and the registers the packet writes
    left as it would leave them. What it does not say before a draw - the wrap,
    the scissor - is the registers'.
-   The payload: [0] the flags, [5] the draws' count, then each draw: a
-   PassDraw and its vertices (kVertexWords each). */
+   A pass can have a buffer that is its own from its clear to its end: the
+   place it names (FBP, in FRAME and in TEX0) then stands for an image of the
+   renderer's, not the GS's memory - nothing there is read, written or
+   brought up to date for it. Its FBP + 1 goes in the tag's bits 16-31.
+   The payload: [0] the flags, [1] that FBP + 1 (0: none), [5] the draws'
+   count, then each draw: a PassDraw and its vertices (kVertexWords each). */
 constexpr std::uint64_t kPassMagic = 0x2A9E;
 constexpr std::uint32_t kPayloadPass = 0x8000, kPassHead = 6;
 enum PassRegister { kPassTex0, kPassClamp, kPassTex1, kPassMip1, kPassMip2, kPassScissor, kPassAlpha, kPassTest, kPassFba,
@@ -66,7 +70,9 @@ struct PassDraw {
     std::uint32_t vertices = 0, unused = 0;
 };
 constexpr std::uint32_t kPassDrawWords = sizeof(PassDraw) / 4;
-constexpr std::uint64_t TagAsPass(std::uint64_t low) { return (low & ~kTagBits) | kPassMagic << 32; }
+constexpr std::uint64_t TagAsPass(std::uint64_t low, std::uint32_t own_buffer = 0) {
+    return (low & ~kTagBits) | kPassMagic << 32 | std::uint64_t(own_buffer & 0xFFFF) << 16;
+}
 
 /* A DIRECT's words on their way to the GS's path 2: the packets with a
    material sent as native draws in their places, the rest as they are. */
