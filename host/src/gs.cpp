@@ -794,6 +794,7 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
 bool Gs::Picture(std::vector<u32>* pixels, u32* width, u32* height) const {
     ++census.picture;
     Finish();
+    if (own_shown_ && !shown_.fbw) return false;            // (nothing shown yet)
     if (own_shown_ && on_picture && on_picture(shown_, pixels)) {
         *width = shown_.width;
         *height = shown_.height;

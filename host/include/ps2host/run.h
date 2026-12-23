@@ -321,6 +321,16 @@ struct DmaRegisters { u32 chcr, madr, qwc, tadr; };
    held back where the console's path 3 would be masked. */
 void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner);
 void SetDmaTaker(std::function<bool(u32 channel, DmaRegisters& regs, std::function<void()>* draw)> taker);
+/* The same with no transfer started: the chain at `tadr`, which the game was about to send. True: the taker draws it, in
+   its turn; the channel is not touched and nothing ends later. */
+bool TakeTransfer(u32 channel, u32 tadr);
+/* Words of a port's own in their turn (scene_2d.h's OwnWords), copied. */
+void SendOwnWords(const u32* words, u32 count, u32 from);
+/* A write to a GS privileged register, whole: true - the port has it, the GS does not. */
+void SetPrivilegedTaker(std::function<bool(u32 address, u64 value)> taker);
+/* A run's end, one line: what of the console's graphics hardware was used, and by which functions of the game's
+   ("[native] ..."): the GS model, VIF, GIF, DMA. */
+void SayNative();
 /* Real time: vertical blanks `factor` times as often as the display's (1:
    as they come) - for stretches the game only waits through, a loading
    screen counting frames while it loads (a game's hook turns it on and
