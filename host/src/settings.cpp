@@ -72,6 +72,12 @@ std::string Setting(const std::string& key, const std::string& fallback) {
     return found == g_values.end() ? fallback : found->second;
 }
 
+namespace {
+bool g_players_run = false;
+}
+bool PlayersRun() { return g_players_run; }
+void SetPlayersRun() { g_players_run = true; }
+
 bool SettingOn(const std::string& key, bool fallback) {
     const std::string value = Setting(key, fallback ? "on" : "off");
     return value == "on" || value == "1" || value == "true" || value == "yes";

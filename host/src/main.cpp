@@ -408,6 +408,7 @@ int main(int argc, char** argv) {
         __llvm_profile_set_filename(counts.c_str());
 #endif
         if (play.empty()) return 0;
+        ps2host::SetPlayersRun();
         for (std::string& arg : play) play_argv.push_back(arg.data());
         play_argv.push_back(nullptr);
         argc = int(play.size());
@@ -417,6 +418,7 @@ int main(int argc, char** argv) {
     if (argc == 1) {
         play = PlayArguments(argv[0]);
         if (play.empty()) return 0;
+        ps2host::SetPlayersRun();
 #if defined(_WIN32) && defined(PS2HOST_GAME_GITHUB)
         // A player's run: its crashes reported, and a newer release offered
         // (ps2host/crash_report.h, ps2host/updater.h) - installed, it starts
