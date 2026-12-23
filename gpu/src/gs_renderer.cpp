@@ -448,7 +448,14 @@ bool ShaderBlend(const GsDrawState& s) {
     // fresh copy of the picture - 60 frames a second at 3x became 47. There
     // the frame's alpha is small (under 16) while the scene is drawn: half
     // strength of almost nothing.
-    if (s.c == BlendAlpha::Dest) return s.fbw <= 2 || s.sprite_prim;
+    // Cs * (1 - Ad) + Cd * Ad always here: a layer laid under what the target
+    // shows, its alpha near 128 all over - Outbreak File #2's wet ground, one
+    // mesh a picture, one copy of it: with the blender's half of Ad the ground
+    // showed too little of what was drawn first and too much of the layer.
+    // (No other game's recorded runs blend so: their gpu_pipelines.h.)
+    if (s.c == BlendAlpha::Dest)
+        return s.fbw <= 2 || s.sprite_prim ||
+               (s.a == BlendColour::Dest && s.b == BlendColour::Source && s.d == BlendColour::Source);
     return s.c == BlendAlpha::Fix && s.fix > 0x80;
 }
 constexpr std::uint32_t kShaderBlend = 1u << 15;
