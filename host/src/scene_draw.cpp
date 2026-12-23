@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "ps2host/run.h"
 #include "ps2host/texture_pack.h"
 
 namespace ps2host::scene {
@@ -41,18 +42,35 @@ void Trim() {
 
 void PutImage(std::shared_ptr<const Image> image) {
     if (!image || !image->key) return;
-    std::lock_guard<std::mutex> hold(g_lock);
     if (image->moving) {
-        g_moving.push_back(std::move(image));
-        if (g_moving.size() > kMoving) g_moving.pop_front();
+        bool full;
+        {
+            std::lock_guard<std::mutex> hold(g_lock);
+            g_moving.push_back(std::move(image));
+            full = g_moving.size() > kMovingMost;
+        }
+        if (!full) return;
+        // (all that was sent is drawn after this, and what was not drawn by then never will be)
+        SyncGs();
+        std::lock_guard<std::mutex> hold(g_lock);
+        while (g_moving.size() > kMoving) g_moving.pop_front();
         return;
     }
+    std::lock_guard<std::mutex> hold(g_lock);
     Held& h = g_images[image->key];
     h.used = ++g_uses;
     if (h.image) return;                    // (the same key: the same pixels)
     g_bytes += image->rgba.size() * 4;
     h.image = std::move(image);
     Trim();
+}
+
+void MovingDrawn(std::uint64_t key) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    std::size_t at = 0;
+    while (at < g_moving.size() && g_moving[at]->key != key) ++at;
+    if (at == g_moving.size()) return;
+    for (; at && g_moving.size() > kMoving; --at) g_moving.pop_front();
 }
 
 std::shared_ptr<const Image> FindImage(std::uint64_t key) {

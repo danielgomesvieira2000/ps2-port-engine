@@ -1289,7 +1289,16 @@ u64 MovingTexture(Bridge& b, const scene::Image& image) {
         b.renderer->UploadTexture(key, image.rgba.data(), image.width, height);
     }
     b.scene_moving.emplace_back(image.key, key);
+    scene::MovingDrawn(image.key);
     return key;
+}
+
+/* An image SceneTextureFor will find. */
+bool SceneImageKnown(const Bridge& b, u64 image_key) {
+    if (b.scene_textures.count(image_key)) return true;
+    for (const auto& [moving, renderer_key] : b.scene_moving)
+        if (moving == image_key) return true;
+    return scene::FindImage(image_key) != nullptr;
 }
 
 /* The renderer's texture for an image of the game's own (a scene::Material's),
@@ -2910,7 +2919,7 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
         }
         CheckMaterial(s, call, checked);
     }
-    const bool own = !textured || s.scene_textures.count(material.image) || scene::FindImage(material.image);
+    const bool own = !textured || SceneImageKnown(s, material.image);
     static u64 without = 0;
     if (!own && ++without % 1000 == 1)
         std::fprintf(stderr, "[gpu] %llu 2D draws whose image is not known: the GS's texture drawn\n", (unsigned long long)without);

@@ -27,9 +27,13 @@ struct Image {
     bool own_size = false;          // laid over the material's 2^n x 2^m texels whatever its own size (finer than they)
 };
 /* How many of a moving picture's last images are kept, here and by the
-   renderer: a list drawn again between two steps, or one still on its way to
-   the renderer, names one of the last few. */
-constexpr std::uint32_t kMoving = 16, kMovingDrawn = 4;
+   renderer: a list drawn again between two steps names one of the last few.
+   One the renderer has not come to yet is kept whatever its age (a first
+   start's shaders hold the renderer up for longer than any count of them),
+   up to kMovingMost: then the game waits for the renderer. */
+constexpr std::uint32_t kMoving = 16, kMovingDrawn = 4, kMovingMost = 96;
+/* The renderer has come to this moving image: those before it are done with. */
+void MovingDrawn(std::uint64_t key);
 /* The image known to the renderer from now on. Any thread. Kept while anything
    else holds it, and after that until images nothing else holds take more
    than 128 MB. */
