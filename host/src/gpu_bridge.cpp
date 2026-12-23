@@ -351,6 +351,10 @@ struct Bridge {
     struct SceneTexture {
         u64 renderer_key = 0, bytes = 0;
         std::list<u64>::iterator lru;
+        // A texture pack's replacement for it, as Cached's.
+        bool replaced = false, pack_pending = false;
+        texture_pack::Name pack_name;
+        u64 replacement = 0, pack_generation = 0;
     };
     std::unordered_map<u64, SceneTexture> scene_textures;
     std::list<u64> scene_lru;       // most recent first
@@ -1027,9 +1031,11 @@ bool GpuHolds(const Bridge& b, u32 begin, u32 end) {
    rather than wait for them to come back. */
 void WriteBmp(const std::string& path, const std::vector<u32>& rgba, u32 stride, u32 w, u32 h, bool alpha = false);
 
-// A texture pack's replacement for the texture, uploaded in its place if its
-// file has been read (texture_pack::Find); false if not (yet).
-bool Replace(Bridge& b, Cached& t) {
+// A texture pack's replacement for the texture (Cached, or a scene image's:
+// Bridge::SceneTexture), uploaded in its place if its file has been read
+// (texture_pack::Find); false if not (yet).
+template <typename T>
+bool Replace(Bridge& b, T& t) {
     bool pending = false;
     const std::shared_ptr<const texture_pack::Image> image = texture_pack::Find(t.pack_name, &pending);
     t.pack_pending = pending;
@@ -1054,7 +1060,6 @@ bool Replace(Bridge& b, Cached& t) {
     b.renderer->UseReplacement(t.renderer_key, image->id);
     t.replaced = true;
     t.replacement = image->id;
-    t.decoded_serial = b.serial;
     ++b.replacements;
     return true;
 }
@@ -1117,7 +1122,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         t.pack_generation = texture_pack::Generation();
         if (pack || t.replaced) t.valid = t.decoded = false;
     }
-    if (t.valid && t.pack_pending && pack) Replace(b, t);       // its file read since
+    if (t.valid && t.pack_pending && pack && Replace(b, t)) t.decoded_serial = b.serial;       // its file read since
     // Its replacement gone from the GPU (not drawn for a while): again.
     if (t.replaced && !b.renderer->HasReplacement(t.replacement)) t.valid = t.decoded = false;
     // Decoded on the GPU, from its copy of local memory and its CLUT, the
@@ -1222,6 +1227,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
                 t.pack_name = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, texa,
                                                    gs::TheGs().Clut().data());
             if (!pack || !Replace(b, t)) gpu_decode();
+            else t.decoded_serial = b.serial;
             static std::set<std::string> dumped;
             std::vector<u32> pixels;
             u32 w = 0, h = 0;
@@ -1301,6 +1307,22 @@ bool SceneImageKnown(const Bridge& b, u64 image_key) {
     return scene::FindImage(image_key) != nullptr;
 }
 
+/* A scene image drawn as the pack in use has it: its replacement, asked for until its file is read, or - turned off
+   (Tab) - the game's own pixels again, which its texture still has. */
+void ReplaceScene(Bridge& b, Bridge::SceneTexture& t) {
+    const bool pack = t.pack_name.bits && texture_pack::Active() && texture_pack::Wanted(t.pack_name.bits);
+    const u64 generation = texture_pack::Generation();
+    if (t.pack_generation == generation && !(pack && t.pack_pending) &&
+        !(t.replaced && !b.renderer->HasReplacement(t.replacement)))
+        return;
+    t.pack_generation = generation;
+    const bool was = t.replaced;
+    t.replaced = t.pack_pending = false;
+    if ((pack && Replace(b, t)) || !was) return;
+    ++g_mutations;
+    b.renderer->UseReplacement(t.renderer_key, 0);
+}
+
 /* The renderer's texture for an image of the game's own (a scene::Material's),
    uploaded the first time it is drawn - with `auto_levels` levels made from it
    where it has none (mipgen.comp's: the four texels above averaged, the colour
@@ -1310,6 +1332,7 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     auto found = b.scene_textures.find(key);
     if (found != b.scene_textures.end()) {
         b.scene_lru.splice(b.scene_lru.begin(), b.scene_lru, found->second.lru);
+        ReplaceScene(b, found->second);
         return found->second.renderer_key;
     }
     for (const auto& [moving, renderer_key] : b.scene_moving)
@@ -1368,6 +1391,8 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     ++b.scene_uploads;
     b.scene_lru.push_front(key);
     t.lru = b.scene_lru.begin();
+    t.pack_name = image->pack;
+    ReplaceScene(b, t);
     b.scene_textures[key] = t;
     return t.renderer_key;
 }
@@ -2805,7 +2830,7 @@ void VerifyEnd() {
                      (unsigned long long)nv.batches, (unsigned long long)nv.triangles, (unsigned long long)nv.differ);
 }
 
-/* PS2HOST_SCENE_CHECK=1: a material of the game's own set against the GS's
+/* PS2HOST_SCENE_CHECK=1 (or =names: no texels compared, a read-back each): a material of the game's own set against the GS's
    registers at its draw - what the packets beside it say - field by field,
    and its image's texels, first and now and then, against the texture decoded
    from local memory; counted, said every 20,000 draws and at the end. */
@@ -2813,12 +2838,18 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
     static const char* const kNames[] = {"image size", "sampler", "wrap", "blend", "test", "depth write", "fog colour",
                                          "texture function"};
     static u64 draws = 0, differ[8] = {}, images = 0, images_differ = 0, unread = 0;
+    static u64 names = 0, names_differ = 0, unnamed = 0, renamed_alike = 0;
+    static const bool names_only = std::strcmp(std::getenv("PS2HOST_SCENE_CHECK"), "names") == 0;
+    static std::map<std::string, std::string> wrong;        // (the GS's name, the image's)
+    static std::set<std::string> right;
     static std::set<std::pair<u64, u64>> seen;
     static auto say = [] {
         std::fprintf(stderr, "[scene check] %llu draws; differing:", (unsigned long long)draws);
         for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %s %llu,", kNames[i], (unsigned long long)differ[i]);
         std::fprintf(stderr, " images %llu of %llu (%llu not read)\n", (unsigned long long)images_differ,
                      (unsigned long long)images, (unsigned long long)unread);
+        std::fprintf(stderr, "[scene check] pack names: %llu compared (%zu textures the same), %llu differ (%zu textures; %llu of them with the same pixels), %llu with none\n",
+                     (unsigned long long)names, right.size(), (unsigned long long)names_differ, wrong.size(), (unsigned long long)renamed_alike, (unsigned long long)unnamed);
     };
     static const int at_end = std::atexit([] { say(); });
     (void)at_end;
@@ -2845,6 +2876,32 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
     if (textured && (seen.insert({m.image, c.tex0}).second || draws % 61 == 0)) {
         const std::shared_ptr<const scene::Image> image = scene::FindImage(m.image);
         const u32 tw = 1u << std::min(Bits(c.tex0, 26, 4), 10u), th = 1u << std::min(Bits(c.tex0, 30, 4), 10u);
+        bool renamed = false;                           // (its pixels looked at in any case)
+        // The name a pack would have it by: from the image against from the GS's memory and registers, as they are now.
+        if (!image || !image->pack.bits) {
+            ++unnamed;
+            static std::map<u64, std::set<std::string>> none;       // (by the image: the GS's names for it)
+            if (none[m.image].insert(texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, call.texa, gs::TheGs().Clut().data()).Text()).second)
+                std::fprintf(stderr, "[scene check] no pack name: image %016llX, %ux%u, tex0 %llX; the GS's names for it: %zu\n",
+                             (unsigned long long)m.image, 1u << m.log2_width, 1u << m.log2_height, (unsigned long long)c.tex0, none[m.image].size());
+        } else {
+            const std::string mine = image->pack.Text(),
+                              theirs = texture_pack::NameOf(gs::TheGs().memory, c.tex0, c.clamp, call.texa, gs::TheGs().Clut().data()).Text();
+            ++names;
+            renamed = mine != theirs;
+            if (!renamed) {
+                right.insert(mine);
+            } else {
+                ++names_differ;
+                if (wrong.emplace(theirs, mine).second && wrong.size() <= 40)
+                    std::fprintf(stderr, "[scene check] pack name %s, the GS's %s (tex0 %llX clamp %llX texa %llX)\n", mine.c_str(), theirs.c_str(),
+                                 (unsigned long long)c.tex0, (unsigned long long)c.clamp, (unsigned long long)call.texa);
+            }
+        }
+        if (names_only && !renamed) {
+            if (draws % 20000 == 0) say();
+            return;
+        }
         const u64 texture = CachedTexture(s, c, call.texa, tw, th, 1);
         std::vector<u32> pixels;
         u32 w = 0, h = 0;
@@ -2855,6 +2912,7 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
             std::size_t apart = 0, compared = std::min(pixels.size(), image->rgba.size());
             if (w == image->width)
                 for (std::size_t i = 0; i < compared; ++i) apart += pixels[i] != image->rgba[i];
+            if (renamed && w == image->width && !apart && compared) ++renamed_alike;
             if (w != image->width || apart || !compared) {
                 static std::unordered_map<u64, u32> told;
                 ++images_differ;

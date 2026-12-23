@@ -83,6 +83,20 @@ std::uint64_t Generation();
 Name NameOf(const gs::Memory& memory, std::uint64_t tex0, std::uint64_t clamp, std::uint64_t texa,
             const std::uint32_t* clut);
 
+/* The same name from an image as a game holds it in memory of its own, before any of it is in the GS's: level 0's
+   texels, rows top down and tight (32-bit and 24-bit formats a word a texel, 16-bit ones two bytes, PSMT8 a byte,
+   PSMT4 two a byte, the low half first), and an indexed one's 256 or 16 colours as the GS's CLUT would have them (by
+   index: CSM1's order undone; expanded by TEXA). An empty name (bits 0, texture 0) for another format or too few
+   bytes. `clamp`: CLAMP's region of it, where the game draws only a part (a glyph smaller than its texture). A region that
+   reaches past the image names what lies beside it in the GS's memory, which is not known here: leave it 0 then. */
+struct GameImage {
+    std::uint32_t psm = 0, log2_width = 0, log2_height = 0;
+    const std::uint8_t* texels = nullptr;
+    std::size_t bytes = 0;
+    const std::uint32_t* colours = nullptr;
+    std::uint64_t texa = std::uint64_t(0x80) << 32, clamp = 0;
+};
+Name NameOf(const GameImage& image);
 /* The replacement for `name`: an override's, or the pack's (when it is on);
    null if there is none - or while its file is still being read (asked for
    here: `*pending` says so; a later call has it). */

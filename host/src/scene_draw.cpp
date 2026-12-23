@@ -4,6 +4,9 @@
 
 #include "ps2host/scene_draw.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -86,5 +89,27 @@ std::shared_ptr<const Image> FindImage(std::uint64_t key) {
 }
 
 bool ImagesReplaced() { return texture_pack::Active(); }
+
+bool ImagesWantNames() {
+    static const bool check = std::getenv("PS2HOST_SCENE_CHECK") != nullptr;
+    return check || texture_pack::Count() != 0 || texture_pack::Active();
+}
+
+void NameImage(Image* image, const texture_pack::GameImage& game, const std::uint8_t* palette, std::size_t palette_bytes) {
+    if (!ImagesWantNames()) return;
+    std::uint64_t h = image->key;
+    const auto mix = [&h](const std::uint8_t* at, std::size_t bytes) {
+        for (std::size_t i = 0; at && i < bytes; i += 8) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, at + i, std::min<std::size_t>(8, bytes - i));
+            h = (h ^ word) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 32;
+        }
+    };
+    mix(game.texels, game.bytes);
+    mix(palette, palette_bytes);
+    image->key = h ? h : 1;
+    image->pack = texture_pack::NameOf(game);
+}
 
 }  // namespace ps2host::scene

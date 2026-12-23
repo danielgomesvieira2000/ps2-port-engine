@@ -125,11 +125,20 @@ void DeliverIopPacketNow();
    the host clock (virtual under --virtual-time) - a device's time, such as a
    CD read's. */
 void DelayRpcReply(u64 ns);
+/* How long the drive takes for a read of so many bytes (cdvd.cpp; FastDisc). */
+u64 DiscReadNs(std::size_t bytes);
 /* Ask for interrupts to be delivered at the running thread's next loop head. */
 void RequestDelivery();
 /* The RPC-end packet answering an RPC request packet, for a server at
    `server` with receive buffers `buffer`/`cbuffer` (IOP addresses). */
 void QueueRpcEnd(const std::vector<u8>& request, u32 server, u32 buffer, u32 cbuffer);
+/* For a port that answers the SIF library's calls where the game makes them
+   (File #2's no_iop.cpp): no packet, no transfer, no interrupt. The address a
+   bind to server `sid` gives, 0 when an interpreted module has that server;
+   and a call to such a server, the answer written at `receive`. A device's
+   time (DelayRpcReply) is dropped: the port keeps it, if it matters. */
+u32 BoundRpcServer(u32 sid);
+void AnswerRpc(u32 server, u32 procedure, const std::vector<u8>& data, u32 receive, u32 receive_size);
 /* The IOP services the engine implements: CD/DVD (cdvd.cpp), ... */
 void InstallIopServers();
 void InstallFileIo();
@@ -140,6 +149,9 @@ const char* IopRelease();
 /* The IOP rebooted with a replacement image from the disc (IOPRPnnn.IMG):
    the releases of its modules - loadfile's answers its version check. */
 void UseIopImage(const std::string& path);
+/* A module a port loads nothing for, still found by its name
+   (sceSifSearchModuleByName). */
+void NameIopModule(const std::string& name);
 void InstallDbc();
 void InstallIopHeap();
 /* libmc's memory card server (mcserv.cpp) over --memcard's directory. */
