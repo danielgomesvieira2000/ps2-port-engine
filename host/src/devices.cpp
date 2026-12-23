@@ -278,6 +278,17 @@ std::function<void(Vif1Chain&)> g_vif1_filter;     // SetVif1ChainFilter
 std::function<void(u32, const u32*, u32, u32)> g_dma_watch;     // SetDmaWatch
 std::function<bool(u32, DmaRegisters&, std::function<void()>*)> g_dma_taker;     // SetDmaTaker
 
+std::function<bool(u32, u64)> g_privileged_taker;   // SetPrivilegedTaker
+
+// What a run used of the console's (SayNative): a channel's transfers by the game's function that started each.
+struct Used { u64 times = 0; u64 frame = 0; };
+std::map<std::pair<const char*, u32>, Used> g_used;
+void CountUse(const char* what) {
+    const std::vector<u32>& calls = CurrentCalls();
+    Used& used = g_used[{what, calls.empty() ? 0 : calls.back()}];
+    ++used.times, used.frame = FrameNumber();
+}
+
 // Walks a started transfer and leaves the registers as it would; returns a
 // note (when `describe`: a transfer is noted only the first time).
 std::string Walk(const Channel& ch, u32 chcr, bool describe) {
@@ -306,6 +317,7 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
         taken = g_dma_taker(ch.base, regs, &own);
         if (taken) state.chcr = regs.chcr, state.madr = regs.madr, state.qwc = regs.qwc, state.tadr = regs.tadr;
     }
+    CountUse(taken ? "transfers a port took" : ch.name);
     auto copy = queued && !taken ? NewChainCopy() : nullptr;
     if (queued && !taken)
         sink = [copy](const u32* words, u32 count, u32 from) {
@@ -425,6 +437,46 @@ void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void>
 
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter) { g_vif1_filter = std::move(filter); }
 void SetDmaWatch(std::function<void(u32, const u32*, u32, u32)> watch) { g_dma_watch = std::move(watch); }
+void SetPrivilegedTaker(std::function<bool(u32, u64)> taker) { g_privileged_taker = std::move(taker); }
+
+bool TakeTransfer(u32 channel, u32 tadr) {
+    if (!g_dma_taker) return false;
+    DmaRegisters regs{0x145, 0, 0, tadr};       // (a chain, its tags' upper halves too)
+    std::function<void()> own;
+    if (!g_dma_taker(channel, regs, &own)) return false;
+    if (own) Vif1Run(std::move(own));
+    return true;
+}
+
+void SendOwnWords(const u32* words, u32 count, u32 from) {
+    auto kept = std::make_shared<std::vector<u32>>(words, words + count);
+    Vif1Run([kept, from] { scene::OwnWords(kept->data(), u32(kept->size()), from, 3); });
+}
+
+void SayNative() {
+    const gs::UseCensus& gs = gs::TheGs().census;
+    u64 registers = 0, dma = 0;
+    for (int i = 0; i < 128; ++i) registers += gs.payload[i] + gs.packet[i];
+    std::map<std::string, u64> channels;
+    std::string who;
+    for (const auto& [what, used] : g_used) {
+        channels[what.first] += used.times;
+        char one[96];
+        std::snprintf(one, sizeof one, "; %s by %08X: %llu, last at %llu", what.first, unsigned(what.second),
+                      (unsigned long long)used.times, (unsigned long long)used.frame);
+        who += one;
+    }
+    for (const auto& [name, times] : channels) dma += times;
+    const u64 vif = channels["VIF0"] + channels["VIF1"], gif = channels["GIF"] + gs.words;
+    std::fprintf(stderr, "[native] %s: GS registers %llu, privileged %llu, GS memory read %llu, written %llu, palettes %llu; "
+                 "VIF transfers %llu; GIF transfers %llu, words %llu; DMA transfers %llu%s\n",
+                 registers + gs.privileged + gs.memory_read + gs.memory_written + gs.cluts + vif + gif + dma ? "the console's graphics used"
+                                                                                                             : "nothing of the console's graphics used",
+                 (unsigned long long)registers, (unsigned long long)gs.privileged, (unsigned long long)gs.memory_read,
+                 (unsigned long long)gs.memory_written, (unsigned long long)gs.cluts, (unsigned long long)vif,
+                 (unsigned long long)channels["GIF"], (unsigned long long)gs.words, (unsigned long long)dma, who.c_str());
+}
+
 void SetDmaTaker(std::function<bool(u32, DmaRegisters&, std::function<void()>*)> taker) { g_dma_taker = std::move(taker); }
 
 namespace {
@@ -909,7 +961,8 @@ void InstallDevices() {
     for (u32 reg : {0x12000000u, 0x12000020u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u, 0x120000E0u}) {
         for (u32 half : {0u, 4u}) {
             GuestMemory().OnWrite(reg + half, [reg](u32, u64) {
-                GsPrivileged(reg, GuestMemory().Read(reg, 8));
+                const u64 whole = GuestMemory().Read(reg, 8);
+                if (!g_privileged_taker || !g_privileged_taker(reg, whole)) GsPrivileged(reg, whole);
             });
         }
     }
@@ -917,6 +970,7 @@ void InstallDevices() {
     // With VIF1's worker, in turn after what it has (memory.cpp lets the
     // store through without waiting).
     m.OnWrite(kVif1Fifo + 12, [](u32, u64) {
+        CountUse("VIF1");
         const u32* fifo = Register(kVif1Fifo);
         const std::array<u32, 4> words{fifo[0], fifo[1], fifo[2], fifo[3]};
         if (Shadowing()) {
