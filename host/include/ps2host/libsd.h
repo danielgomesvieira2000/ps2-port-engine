@@ -41,6 +41,10 @@ void Write(u32 spu_address, const std::uint8_t* data, u32 size);
 /* The SPU2 mixed for a native driver: without the capture rings an IOP
    driver could read back (Spu2::SetNativeMix) - the same sound, less work. */
 void SetNativeMix(bool on);
+/* A core whose effect is OFF takes no reverb steps: they give no sound, but
+   write zeros at its work area's end - inside the other core's when a game
+   gives both the same end (Outbreak: clicks in the reverb, now and then). */
+void SetOffEffectIdle(bool on);
 
 /* A function run every `period_us` of the IOP's time, from the IOP's timer
    service, until the program ends. */

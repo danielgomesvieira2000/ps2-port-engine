@@ -6,6 +6,7 @@
 #ifndef PS2HOST_RUN_H
 #define PS2HOST_RUN_H
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -138,6 +139,9 @@ void QueueRpcEnd(const std::vector<u8>& request, u32 server, u32 buffer, u32 cbu
    time (DelayRpcReply) is dropped: the port keeps it, if it matters. */
 u32 BoundRpcServer(u32 sid);
 void AnswerRpc(u32 server, u32 procedure, const std::vector<u8>& data, u32 receive, u32 receive_size);
+/* The console's clock as sceCdReadClock gives it (sceCdCLOCK: stat, second,
+   minute, hour, pad, day, month, year, in BCD). */
+std::array<u8, 8> DiscClock();
 /* The IOP services the engine implements: CD/DVD (cdvd.cpp), ... */
 void InstallIopServers();
 void InstallFileIo();

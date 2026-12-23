@@ -77,6 +77,8 @@ public:
        capture rings (core 0's output, the voices 1 and 3, the dry and wet
        mixes written to sound memory each sample, each checked against IRQA). */
     void SetNativeMix(bool on) { native_mix_ = on; }
+    /* A core whose effect is OFF leaves sound memory alone (libsd::SetOffEffectIdle). */
+    void SetOffEffectIdle(bool on) { off_effect_idle_ = on; }
     void SetParam(u32 entry, u32 value);
     u32 GetParam(u32 entry) const;
     void SetSwitch(u32 entry, u32 value);
@@ -142,6 +144,7 @@ public:
 
 private:
     bool native_mix_ = false;
+    bool off_effect_idle_ = false;
     enum class Phase : u8 { Off, Attack, Decay, Sustain, Release };
     /* A volume as it is now (a voice's left or right, a core's main): set to
        a register's fixed value (bit 15 clear: 15 bits, signed), or moved a

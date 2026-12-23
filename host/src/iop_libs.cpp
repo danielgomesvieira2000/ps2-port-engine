@@ -1724,4 +1724,5 @@ void Write(u32 spu_address, const std::uint8_t* data, u32 size) {
     });
 }
 void SetNativeMix(bool on) { Post([on] { S().spu.SetNativeMix(on); }); }
+void SetOffEffectIdle(bool on) { Post([on] { S().spu.SetOffEffectIdle(on); }); }
 }  // namespace ps2host::libsd

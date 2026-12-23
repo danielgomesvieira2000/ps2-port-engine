@@ -546,6 +546,14 @@ GuestFunction FunctionAt(u32 address) {
     return at != end && at->address == address ? at->function : nullptr;
 }
 
+namespace {
+std::vector<std::function<void()>>& SettingsWork() {
+    static std::vector<std::function<void()>> work;
+    return work;
+}
+}  // namespace
+void AfterSettings(std::function<void()> work) { SettingsWork().push_back(std::move(work)); }
+
 bool Overridden(u32 address) { return g_overrides.count(address) != 0; }
 
 bool OverriddenInOverlay(const char* overlay, u32 address) {
@@ -919,6 +927,7 @@ int Run(const Options& options) {
         const auto equals = setting.find('=');
         if (equals != std::string::npos) RunSetting(setting.substr(0, equals), setting.substr(equals + 1));
     }
+    for (const auto& work : SettingsWork()) work();
     mixer::SettingsLoaded();                                    // (which mixer plays is one of them)
     if (options.window) OpenWindow(L"PS2 port", 1280, 896);      // or the game's title (SetGameTitle)
     iop::SetTrace(options.iop_trace);
