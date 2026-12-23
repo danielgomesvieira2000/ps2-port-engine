@@ -50,6 +50,7 @@
 #include "ps2host/host.h"
 #include "ps2host/memory.h"
 #include "ps2host/bindings.h"
+#include "ps2host/pads.h"
 #include "ps2host/run.h"
 
 namespace ps2host {
@@ -713,12 +714,49 @@ bool ReplayInput(const std::string& path) {
     return !g_replay.empty();
 }
 
+namespace {
+// pads.h's: which ports' reports are asked for, and the last ones made.
+struct PortReport {
+    bool taken = false, valid = false;
+    u8 data[kDataBytes];
+};
+PortReport g_reports[kPadPorts];
+}  // namespace
+
+static_assert(kPadReportBytes == kDataBytes);
+
+void TakePadReports(u32 port) {
+    if (port < kPadPorts) g_reports[port].taken = true;
+}
+
+bool PadConnected(u32 port) { return Present(port); }
+
+bool PadReport(u32 port, u8* report) {
+    if (port >= kPadPorts || !g_reports[port].valid) return false;
+    std::memcpy(report, g_reports[port].data, kDataBytes);
+    return true;
+}
+
+void SetPadMotors(u32 port, u8 large, u8 small) {
+    if (std::getenv("PS2HOST_RUMBLE_LOG"))
+        std::fprintf(stderr, "[pad] motors: large %u small %u\n", unsigned(large), unsigned(small));
+    PortRumble(port, large, small);
+}
+
 // Each frame: every socket's device writes its state into the next block.
 void DbcFrame() {
     ++g_frame;
     PadmanFrame();
     Dbc& d = D();
     Memory& m = GuestMemory();
+    // (a report is made once a frame, whoever reads it: PadData keeps what a held pad pressed)
+    bool made[kPadPorts] = {};
+    for (u32 port = 0; port < kPadPorts; ++port) {
+        PortReport& r = g_reports[port];
+        if (!r.taken) continue;
+        r.valid = Present(port);
+        if (r.valid) PadData(port, r.data), made[port] = true;
+    }
     for (auto& [id, s] : d.sockets) {
         const bool present = Present(s.port);
         if (d.work) m.Write(d.work + 4 * u32(id), present ? 1 : 0, 4);
@@ -731,7 +769,8 @@ void DbcFrame() {
             continue;
         }
         u8 data[kDataBytes];
-        PadData(s.port, data);
+        if (s.port < kPadPorts && made[s.port]) std::memcpy(data, g_reports[s.port].data, kDataBytes);
+        else PadData(s.port, data);
         m.Write(b + 0, 1, 1);                           // connected
         m.Write(b + 1, 0, 1);
         m.Write(b + 2, kDataBytes, 1);
