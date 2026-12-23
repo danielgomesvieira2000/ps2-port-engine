@@ -286,7 +286,13 @@ void Gs::Apply(u32 address, u64 value) {
         case 0x47: case 0x48: ctx_[address - 0x47].test = value; break;
         case 0x49: pabe_ = value; break;
         case 0x4A: case 0x4B: ctx_[address - 0x4A].fba = value; break;
-        case 0x4C: case 0x4D: ctx_[address - 0x4C].frame = value; break;
+        case 0x4C: case 0x4D: {
+            // PS2HOST_TEST_FRAME_UNMASK=1 (a test's): a FRAME that masks one lowest bit (FBMSK 1) written with it. Outbreak
+            // File #2's pictures keep red's from the picture before in the buffer: a difference stays, a level of it.
+            static const bool unmask = std::getenv("PS2HOST_TEST_FRAME_UNMASK") != nullptr;
+            ctx_[address - 0x4C].frame = unmask && value >> 32 == 1 ? value & 0xFFFFFFFFull : value;
+            break;
+        }
         case 0x4E: case 0x4F: ctx_[address - 0x4E].zbuf = value; break;
         case 0x50: bitbltbuf_ = value; break;
         case 0x51: trxpos_ = value; break;
