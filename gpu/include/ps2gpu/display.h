@@ -113,6 +113,8 @@ public:
 
     /* Fullscreen (borderless, the desktop's resolution) or a window. */
     virtual void SetFullscreen(bool on) { (void)on; }
+    /* Shows a window opened hidden (OpenHidden), in front. */
+    virtual void Show() {}
     /* Fullscreen at the desktop's own mode (borderless: 144 Hz kept), not
        one that 60 divides evenly (120 Hz on a 144 Hz screen, taken by
        switching the screen); taken again now if fullscreen. The host keeps
@@ -297,6 +299,9 @@ public:
 
 /* A window with a Vulkan swapchain; null, with `error` saying why, when there is
    no Vulkan device or window to be had. */
+/* The next window opens hidden, until its Show (a game whose first start has
+   a window of its own up meanwhile). */
+void OpenHidden(bool hidden);
 std::unique_ptr<Display> CreateVulkanDisplay(const char* title, int width, int height, std::string* error);
 /* A window drawn with Direct3D 11 (Windows; feature level 11_0): its device
    a Gpu of Api::kD3D11 (SharedGpu). Null, with `error`, when there is none. */

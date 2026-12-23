@@ -41,6 +41,7 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/hang_report.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/crash_report.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/updater.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/first_start.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/custom_songs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/disc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cdvd.cpp
@@ -381,6 +382,22 @@ function(ps2_add_port target)
         endif()
         if(WIN32)
             target_link_libraries(${target} PRIVATE comdlg32)
+        endif()
+        # A window of its own before the first start ("first_start": {"title",
+        # and the discs' names as it says them: "disc", "second_disc"} -
+        # first_start.h; Windows alone, with a second disc), and with it the
+        # program's narrow strings UTF-8: a path in any alphabet opens.
+        string(JSON start_title ERROR_VARIABLE no_first_start GET ${game_json} first_start title)
+        if(WIN32 AND NOT no_first_start AND NOT no_second)
+            string(JSON start_disc GET ${game_json} first_start disc)
+            string(JSON start_second GET ${game_json} first_start second_disc)
+            # (CMake drops a definition with a # in it: its octal escape instead.)
+            string(REPLACE "#" "\\043" start_disc "${start_disc}")
+            string(REPLACE "#" "\\043" start_second "${start_second}")
+            target_compile_definitions(${target} PRIVATE PS2HOST_FIRST_START="${start_title}"
+                                                         PS2HOST_FIRST_START_DISC="${start_disc}"
+                                                         PS2HOST_FIRST_START_SECOND="${start_second}")
+            target_sources(${target} PRIVATE ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src/utf8.manifest)
         endif()
         set(icon ${game_dir}/build/port/icon.ico)
         if(NOT EXISTS ${icon})

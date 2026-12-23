@@ -30,6 +30,7 @@
 #include <functional>
 #include <vector>
 
+#include "ps2host/first_start.h"
 #include "ps2host/gs.h"
 #include "ps2host/timeline.h"
 #include "ps2host/run.h"
@@ -324,6 +325,26 @@ void NoteGpuDone(std::uint64_t tag, std::uint64_t done_ns) {
     n = 0;
 }
 
+namespace {
+std::function<void(bool)> g_start_screen;       // SetStartScreen's: the first start's own window is up
+}  // namespace
+
+void SetStartScreen(std::function<void(bool)> end) { g_start_screen = std::move(end); }
+
+void EndStartScreen(bool made) {
+    if (!g_start_screen) return;
+    const std::function<void(bool)> end = std::move(g_start_screen);
+    g_start_screen = nullptr;
+#ifdef PS2HOST_VULKAN
+    // The game's window first, the other behind it gone then: nothing of the desktop between.
+    if (g_display) {
+        g_display->Show();
+        if (SettingOn("fullscreen")) g_display->SetFullscreen(true);
+    }
+#endif
+    end(made);
+}
+
 bool OpenWindow(const wchar_t* title, int width, int height) {
 #ifdef PS2HOST_VULKAN
     std::string narrow;
@@ -337,6 +358,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
     // A scripted run (--virtual-time) takes only its own presses: not those
     // of a controller in use on the PC (PS2HOST_REAL_PADS=1: it reads them).
     ps2gpu::UseControllers(!VirtualClock() || std::getenv("PS2HOST_REAL_PADS") != nullptr);
+    ps2gpu::OpenHidden(bool(g_start_screen));       // (shown by EndStartScreen)
     std::string error, why_not;
     const char* api = "Vulkan";
     if (want != "d3d11" && want != "sdl") g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
@@ -364,7 +386,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         g_display->SetVrr(SettingOn("vrr"));
         g_display->SetGpuBoost(SettingOn("gpu_boost", true));      // (the GPU's clocks kept up)
         g_display->SetKeepRefresh(KeepRefresh(Setting("frame_rate", "60") == "display"));
-        if (SettingOn("fullscreen")) g_display->SetFullscreen(true);
+        if (SettingOn("fullscreen") && !g_start_screen) g_display->SetFullscreen(true);
         ApplyCursorArt();
         g_display->SetPresentObserver([](std::uint64_t due_ns, std::uint64_t shown_ns, bool dropped) {
             // Shown on the display's own thread (its lane named so); dropped
@@ -1214,7 +1236,10 @@ void PictureText(std::vector<u32>& picture, const char* text, int y, int scale, 
    screen is up while the renderer itself is made too (`preparing`, on
    another thread: the window answering, not "not responding"), and stays
    until all are made - two minutes at most: a pipeline made in the middle
-   of the game froze it for seconds. */
+   of the game froze it for seconds.
+   With a first start's own window up (SetStartScreen) that one shows the
+   progress, this one hidden and nothing drawn in it; after five minutes the
+   game's window opens all the same and this screen goes on from there. */
 void WaitForGpuPipelines(const std::atomic<bool>* preparing) {
 #ifdef PS2HOST_VULKAN
     auto still_preparing = [&] { return preparing && preparing->load(); };
@@ -1244,6 +1269,17 @@ void WaitForGpuPipelines(const std::atomic<bool>* preparing) {
             std::fprintf(stderr, "[window] first start: %zu of %zu GPU pipelines made after %.0f s\n", made, total,
                          std::chrono::duration<double>(now - began).count());
             std::fflush(stderr);
+        }
+        if (g_start_screen) {
+            const int start_s = std::getenv("PS2HOST_PIPELINE_WAIT_S") ? limit_s : 300;
+            if (start_s <= 0 || now - began < std::chrono::seconds(start_s)) {
+                g_answered_ns.store(NowNs(), std::memory_order_relaxed);
+                g_display->Pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            std::fprintf(stderr, "[window] first start: not built after %d s; the game's window opens\n", start_s);
+            EndStartScreen(false);
         }
         if (limit_s > 0 && !still_preparing() && now - began >= std::chrono::seconds(limit_s) && now - began >= hold) {
             std::fprintf(stderr, "[window] first start: the game goes on after %d s, %zu of %zu GPU pipelines made "
@@ -1281,6 +1317,12 @@ void WaitForGpuPipelines(const std::atomic<bool>* preparing) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(shown ? 30 : 5));
+    }
+    if (g_start_screen) {
+        std::fprintf(stderr, "[window] first start: %zu GPU pipelines made in %.1f s behind the first start's window\n",
+                     total, std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+        // (None at all is a renderer that could not be made: not a game built.)
+        EndStartScreen(total > 0 && made == total);
     }
     if (shown && made == total)
         std::fprintf(stderr, "[window] first start: %zu GPU pipelines made in %.1f s behind the loading screen\n", total,

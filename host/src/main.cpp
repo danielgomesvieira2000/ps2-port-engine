@@ -37,6 +37,7 @@
 
 #include "ps2host/crash_report.h"
 #include "ps2host/disc.h"
+#include "ps2host/first_start.h"
 #include "ps2host/host.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
@@ -86,14 +87,16 @@ std::filesystem::path g_here;      // ...beside the game, with the player's file
 /* Whether `path` is an image of the game's disc: the executable it boots is
    the one the port was translated from (game.json's) - or of its second
    disc, another game's the port plays parts of (game.json's "second_disc"). */
-bool IsGameDisc(const std::string& path, const char* executable = PS2HOST_GAME_EXECUTABLE) {
-    ps2host::Disc disc;
-    if (!disc.Open(path)) return false;
+std::string BootExecutable(ps2host::Disc& disc) {
     std::string boot = disc.BootPath();
     const std::size_t semicolon = boot.find(';');
     if (semicolon != std::string::npos) boot.resize(semicolon);
     while (!boot.empty() && (boot[0] == '\\' || boot[0] == '/')) boot.erase(0, 1);
-    return _stricmp(boot.c_str(), executable) == 0;
+    return boot;
+}
+bool IsGameDisc(const std::string& path, const char* executable = PS2HOST_GAME_EXECUTABLE) {
+    ps2host::Disc disc;
+    return disc.Open(path) && _stricmp(BootExecutable(disc).c_str(), executable) == 0;
 }
 
 #ifdef __ANDROID__
@@ -295,6 +298,96 @@ std::string ChooseDisc(const char* key, const std::string& name, const char* exe
 }
 #endif
 
+#ifdef PS2HOST_FIRST_START
+/* An image of the disc booting `executable` lying in `folder`, "" for none. */
+std::string DiscIn(const std::filesystem::path& folder, const char* executable) {
+    std::error_code missing;
+    for (std::filesystem::directory_iterator at(folder, missing), end; !missing && at != end; at.increment(missing)) {
+        std::wstring ext = at->path().extension().wstring();
+        for (wchar_t& ch : ext) ch = wchar_t(towlower(ch));
+        if (ext != L".iso" && ext != L".bin" && ext != L".cue") continue;
+        try {
+            const std::string path = at->path().string();
+            if (IsGameDisc(path, executable)) return path;
+        } catch (const std::system_error&) {}       // (a name the code page has not: a Windows before the manifest's)
+    }
+    return {};
+}
+
+/* The two discs by the first start's window (ps2host/first_start.h): both
+   rows until it has been gone through once, then only one whose image is
+   gone. `disc`: the game's image. False: the player left. */
+bool FirstStartDiscs(const std::filesystem::path& here, std::string* disc) {
+    // The setting: "done" once the pipelines were all made behind the window;
+    // "discs" when that failed or took too long - the discs known, the rest
+    // PREPARING GRAPHICS' from then on: no window again either way.
+    constexpr const char* kDone = "first_start";
+    struct Known { const char *name, *key, *executable; };
+    static const Known kDiscs[2] = {{PS2HOST_FIRST_START_SECOND, "disc2", PS2HOST_SECOND_EXECUTABLE},
+                                    {PS2HOST_FIRST_START_DISC, "disc", PS2HOST_GAME_EXECUTABLE}};
+    const bool done = !ps2host::Setting(kDone).empty();
+    std::string paths[2];
+    for (int i = 0; i < 2; ++i) {
+        const std::string kept = ps2host::Setting(kDiscs[i].key);
+        if (IsGameDisc(kept, kDiscs[i].executable)) paths[i] = kept;
+        else if (!kept.empty() && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, kept.data(), int(kept.size()), nullptr, 0) == 0) {
+            // Kept before the program's strings were UTF-8: in the system's code page.
+            DWORD page = 1252;
+            GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                            reinterpret_cast<wchar_t*>(&page), sizeof page / sizeof(wchar_t));
+            std::wstring wide(kept.size(), L'\0');
+            wide.resize(std::size_t(MultiByteToWideChar(page, 0, kept.data(), int(kept.size()), wide.data(), int(wide.size()))));
+            const std::string path = std::filesystem::path(wide).u8string();
+            if (IsGameDisc(path, kDiscs[i].executable)) paths[i] = path;
+        }
+    }
+    const auto beside = [](int i, const std::string& path) {
+        return DiscIn(std::filesystem::path(path).parent_path(), kDiscs[i].executable);
+    };
+    for (int i = 0; i < 2; ++i)
+        if (paths[i].empty()) paths[i] = DiscIn(here, kDiscs[i].executable);
+    for (int i = 0; i < 2; ++i)
+        if (paths[i].empty() && !paths[1 - i].empty()) paths[i] = beside(i, paths[1 - i]);
+    const auto keep = [](int i, const std::string& path) {
+        if (path != ps2host::Setting(kDiscs[i].key)) ps2host::SetSetting(kDiscs[i].key, path);
+    };
+    if (!done || paths[0].empty() || paths[1].empty()) {
+        ps2host::StartWindow window;
+        window.title = PS2HOST_FIRST_START;
+        window.build = !done;
+        for (int i = 0; i < 2; ++i) window.discs.push_back({kDiscs[i].name, paths[i], !done || paths[i].empty()});
+        window.which = [](const std::string& path) {
+            ps2host::Disc image;
+            if (!image.Open(path)) return ps2host::kNoDisc;
+            const std::string boot = BootExecutable(image);
+            for (int i = 0; i < 2; ++i)
+                if (_stricmp(boot.c_str(), kDiscs[i].executable) == 0) return i;
+            return boot.empty() ? ps2host::kNoDisc : ps2host::kOtherDisc;
+        };
+        window.beside = beside;
+        window.keep = keep;
+        switch (ps2host::FirstStart(window)) {
+            case ps2host::FirstStartEnd::kQuit: return false;
+            case ps2host::FirstStartEnd::kChosen:
+                for (int i = 0; i < 2; ++i) paths[i] = window.discs[std::size_t(i)].path;
+                if (window.build)
+                    ps2host::SetStartScreen([](bool made) {
+                        ps2host::SetSetting(kDone, made ? "done" : "discs");
+                        ps2host::CloseFirstStart();
+                    });
+                break;
+            case ps2host::FirstStartEnd::kNone:         // (no window to be had: the dialogs alone)
+                *disc = ChooseDisc("disc", PS2HOST_GAME_NAME, PS2HOST_GAME_EXECUTABLE, {here});
+                return !disc->empty() && !ChooseDisc("disc2", PS2HOST_SECOND_NAME, PS2HOST_SECOND_EXECUTABLE,
+                                                     {here, std::filesystem::path(*disc).parent_path()}).empty();
+        }
+    }
+    for (int i = 0; i < 2; ++i) keep(i, paths[i]);
+    *disc = paths[1];
+    return true;
+}
+#endif
+
 /* Started without arguments - from Explorer, a shortcut - the port plays its
    game from the player's own disc image: the one chosen before (kept in the
    PC settings, beside the executable), or asked for and checked to be the
@@ -314,9 +407,14 @@ std::vector<std::string> PlayArguments(const char* self) {
     const std::filesystem::path here = PlayerFolder(program);
 #endif
     ps2host::LoadSettings((here / "pc_settings.ini").string());     // where --memcard puts them
+#ifdef PS2HOST_FIRST_START
+    std::string disc;
+    if (!FirstStartDiscs(here, &disc)) return {};
+#else
     const std::string disc = ChooseDisc("disc", PS2HOST_GAME_NAME, PS2HOST_GAME_EXECUTABLE, {here});
     if (disc.empty()) return {};
-#ifdef PS2HOST_SECOND_EXECUTABLE
+#endif
+#if defined(PS2HOST_SECOND_EXECUTABLE) && !defined(PS2HOST_FIRST_START)
     // The port plays parts of another game: its disc is needed as well.
     if (ChooseDisc("disc2", PS2HOST_SECOND_NAME, PS2HOST_SECOND_EXECUTABLE,
                    {here, std::filesystem::path(disc).parent_path()}).empty()) return {};

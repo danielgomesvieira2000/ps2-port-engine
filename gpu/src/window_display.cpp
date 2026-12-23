@@ -237,6 +237,11 @@ bool SDLCALL WindowMessages(void*, MSG* m) {
 
 }  // namespace
 
+namespace {
+bool g_open_hidden = false;
+}  // namespace
+void OpenHidden(bool hidden) { g_open_hidden = hidden; }
+
 bool SdlWindowDisplay::OpenWindow(const char* title, int width, int height, SDL_WindowFlags graphics) {
 #ifdef __ANDROID__
     // A phone's game: on its side either way, the Back button the game's
@@ -279,7 +284,7 @@ bool SdlWindowDisplay::OpenWindow(const char* title, int width, int height, SDL_
     // The whole screen, its bars hidden.
     window_ = SDL_CreateWindow(title, width, height, graphics | SDL_WINDOW_FULLSCREEN);
 #else
-    window_ = SDL_CreateWindow(title, width, height, graphics | SDL_WINDOW_RESIZABLE);
+    window_ = SDL_CreateWindow(title, width, height, graphics | SDL_WINDOW_RESIZABLE | (g_open_hidden ? SDL_WINDOW_HIDDEN : 0));
 #endif
     if (!window_) {
         error_ = std::string("SDL_CreateWindow: ") + SDL_GetError();
@@ -335,6 +340,12 @@ const SDL_DisplayMode* EvenMode(SDL_Window* window) {
     if (best) chosen = *best;
     SDL_free(modes);
     return best ? &chosen : nullptr;
+}
+
+void SdlWindowDisplay::Show() {
+    if (!window_ || !(SDL_GetWindowFlags(window_) & SDL_WINDOW_HIDDEN)) return;
+    SDL_ShowWindow(window_);
+    SDL_RaiseWindow(window_);
 }
 
 void SdlWindowDisplay::SetFullscreen(bool on) {

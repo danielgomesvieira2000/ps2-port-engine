@@ -40,6 +40,7 @@ public:
     ~SdlWindowDisplay() override;
     bool Pump() override;
     void SetFullscreen(bool on) override;
+    void Show() override;
     bool Fullscreen() const override;
     bool TakeCapture() override {
         const bool asked = capture_;

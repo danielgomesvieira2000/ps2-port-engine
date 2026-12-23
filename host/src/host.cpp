@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "ps2host/disc.h"
+#include "ps2host/first_start.h"
 #include "ps2host/gs.h"
 #include "ps2host/gs_blend.h"
 #include "ps2host/iop_census.h"
@@ -956,6 +957,7 @@ int Run(const Options& options) {
         if (!StartGpuRenderer(&error, mode, options.gpu_show))
             std::fprintf(stderr, "%s: %s\n", options.gpu ? "--gpu" : "--gpu-shadow", error.c_str());
     }
+    EndStartScreen(false);          // (a first start's window still up: no GPU renderer to build for)
     bool sound = false;
     if (options.audio) {
         sound = OpenAudio();
