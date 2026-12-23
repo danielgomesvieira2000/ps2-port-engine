@@ -703,7 +703,7 @@ constexpr s64 kIdleSliceIterations = 256;
 // pictures a second its 256 turns a wake were a third of the EE's time).
 constexpr s64 kRealtimeIdleSliceIterations = 16;
 // One thread: blanks kept before a loop is taken for one that waits for them: a second. (A loop that
-// works - a file expanded - takes up to a third of one, by the virtual clock.)
+// works - a file expanded - took more than a tenth and less than one, by the virtual clock.)
 constexpr u32 kKeptBlanks = 60;
 
 // lifted::loop_head_hook: a spent budget is either this host's request to
