@@ -164,6 +164,23 @@ def ended_before(words, base: int, address: int) -> bool:
                for a in (at - 4, at) if a >= base)
 
 
+def goes_on_at(words, base: int, outer: int, address: int, limit: int, called: bool = True) -> bool:
+    """True when the function starting at `outer` goes on at `address`, which something names as a function: the
+    code before it has not ended (asked only when something calls it, `called`: a word that looks like a pointer
+    is no sign of its own), it is a branch's delay slot, or a branch of the function leads past it, to before
+    `limit` (the next certain function). File #2's single.bin: 0x00812400 after a `b` over it, 0x00814F70 in the delay
+    slot of one, 0x00822004 with the function's branches to 0x00822014 past it."""
+    def at(a):
+        return DISASM.decode(words[(a - base) // 4], a)
+    if called and not ended_before(words, base, address):
+        return True
+    branches = lambda ins: ins.is_branch or ins.mnemonic == "b"
+    if branches(at(address - 4)):
+        return True
+    return any(branches(ins) and ins.target is not None and address < ins.target < limit
+               for ins in map(at, range(outer, address, 4)))
+
+
 def entries_inside(image: bytes, base: int, functions, named, is_prologue) -> list:
     """[(outer start, entry)] for each address in `named` (pointed to, built in
     code, jumped to) that lies inside a known function ((start, end) pairs) and

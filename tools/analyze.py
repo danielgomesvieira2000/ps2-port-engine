@@ -185,19 +185,27 @@ def build_database(elf_path: str, verbose: bool = True, keep=()) -> dict:
         # middle of a function of this one. Resident Evil Outbreak File #2's
         # game.bin had three such (0x005B5FF0 is a function of the demo's), each
         # cutting a function in two. Such an address has no caller in the overlay
-        # itself, nothing before it has ended and it opens no stack frame.
+        # itself, opens no stack frame, and the function before it goes on there
+        # (gaps.goes_on_at). So has a switch's case whose table the analysis could
+        # not read, known by the table's word alone: single.bin's 0x0081AA18.
         shared = [f["addr"] for f in functions
-                  if overlay.in_code(keep, f["addr"]) and f["callers"]
+                  if overlay.in_code(keep, f["addr"])
+                  and (f["callers"] or "pointer" in f["confidence"])
                   and not any(overlay.in_code(keep, c) for c in f["callers"])
-                  and not analyzer._is_prologue(f["addr"])
-                  and not gaps.ended_before(words, section.addr, f["addr"])]
+                  and not analyzer._is_prologue(f["addr"])]
         for addr in sorted(shared, reverse=True):
             outer = by_address[max(a for a in by_address if a < addr)]
-            if outer["end"] != addr:
+            if not overlay.in_code(keep, outer["addr"]):
+                continue                          # the overlay's first function: what is before it is another image's
+            limit = min([a for a in by_address if a > addr and a not in shared], default=section.addr + len(data))
+            if not gaps.goes_on_at(words, section.addr, outer["addr"], addr, limit,
+                                   called=bool(by_address[addr]["callers"])):
                 continue
-            outer.update(describe(outer["addr"], by_address[addr]["end"], outer["confidence"]))
+            # A piece further on (the function's `end` is before it) comes back as a chunk.
+            if outer["end"] == addr:
+                outer.update(describe(outer["addr"], by_address[addr]["end"], outer["confidence"]))
             del by_address[addr]
-            log("  0x%08X: another overlay's function, here inside 0x%08X" % (addr, outer["addr"]))
+            log("  0x%08X: not a function, here inside 0x%08X" % (addr, outer["addr"]))
         functions = [by_address[a] for a in sorted(by_address)]
     # Each function's out-of-line pieces (analysis.py `chunks`): translated with
     # it, so a branch to one stays inside the function.

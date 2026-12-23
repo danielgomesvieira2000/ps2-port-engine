@@ -172,6 +172,19 @@ class Reads(unittest.TestCase):
         self.assertEqual(sorted(reads), [4, 5, 6, 7, 9])
         self.assertTrue(whole)
 
+    def test_a_list_walked_by_a_loop(self):
+        reads, _wrote, whole, _stores = self.summary(
+            0x10000004,             # b +4, to the loop's test
+            0x00001025,             # move $v0, $0
+            0x84830002,             # lh $v1, 2($a0)
+            0x24420001,             # addiu $v0, $v0, 1
+            0x2484000E,             # addiu $a0, $a0, 14
+            0x0045182A,             # slt $v1, $v0, $a1
+            0x1460FFFB, 0,          # bne $v1, $0, -5
+            0x03E00008, 0)[0]
+        self.assertEqual(sorted(reads), [2, 3])     # the first round's
+        self.assertFalse(whole)
+
     def test_what_it_wrote_first_is_its_own(self):
         reads, wrote, whole, _stores = self.summary(0xAC800000, 0x8C820000, 0x03E00008, 0x8C830004)[0]
         self.assertEqual((sorted(reads), sorted(wrote), whole), ([4, 5, 6, 7], [0, 1, 2, 3], True))

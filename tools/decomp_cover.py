@@ -1342,13 +1342,15 @@ class PassedReads:
             old = states.get(address)
             if old is not None:
                 held, sp, wrote = state
+                # Moved on by a loop: what it reads from its second round on is not followed.
+                partial.update(v[0] for k, v in old[0].items() if k in held and held[k][0] == v[0] and held[k] != v)
                 state = ({k: v for k, v in old[0].items() if held.get(k) == v},
                          old[1] if old[1] == sp else None,
                          tuple(a & b for a, b in zip(old[2], wrote)))
                 if state == old:
                     return
             states[address] = state
-            todo.append((address, None))
+            todo.append((address, state))
 
         def step(ins, state):
             """One instruction that is no jump."""
@@ -1425,8 +1427,7 @@ class PassedReads:
 
         states[entry] = todo[0][1]
         while todo:
-            address, _ = todo.pop()
-            state = states[address]
+            address, state = todo.pop(0)    # the shortest way first: a loop's first round before what its end leaves
             steps += 1
             ins = self._decode(address) if steps < self.MOST else None
             if ins is None:
@@ -1447,7 +1448,7 @@ class PassedReads:
             elif ins.is_branch:
                 go(ins.target, after)
                 go(address + 8, state if ins.is_likely else after)
-            elif ins.mnemonic == "j":
+            elif ins.mnemonic in ("j", "b"):
                 # Out of the function (a tail call) or on in it: followed all the same.
                 go(ins.target, after)
             else:                                                   # a computed jump
@@ -1492,7 +1493,8 @@ def check_file(game, path: str, args) -> dict:
     for address, mask in decomp.overlay_reliance(game).items():
         arity.relied[address] = arity.relied.get(address, 0) | mask & facts["kept"].get(address, 0)
     returns = {a: decomp.RETURNS[r] for a, _l, r in entries if a in plain}
-    constants = table_words(image, section.addr, functions, database["regions"])
+    constants = {**table_words(image, section.addr, functions, database["regions"]),
+                 **decomp.walked_tables(game, image, section.addr, functions)}
     pools = {f["addr"]: decomp.constant_pool(image, section.addr, f) for f in functions}
     machine = Machine.from_elf(elf)
     decomp.load_images(machine, game)
@@ -1539,7 +1541,7 @@ def check_file(game, path: str, args) -> dict:
 # Outcomes are kept under this and under what the examination uses of the other
 # tools (the harness's text, the facts about a function's callees), not under any
 # tool's bytes. Change it with every edit that can change an outcome.
-COVER_VERSION = "3 the VU0 registers"
+COVER_VERSION = "4 what is read through a list's pointer"
 
 
 def callee_facts(game, sources) -> dict:

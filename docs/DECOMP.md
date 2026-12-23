@@ -42,6 +42,13 @@ DECOMP(0x00138F50, D_00138F50, "SoundBank_Step", void)
 The last argument says what it returns - `void`, `int` ($v0's low word),
 `int64`, `float` ($f0) or `pair` ($v0 and $v1) - which is what is compared.
 
+**Overlays that share addresses.** Two overlays loaded at the same place have
+functions at the same addresses. Their entries (`D_XXXXXXXX`) then have one
+name: declare the second one's `static void D_XXXXXXXX(lifted::Context& c);`
+ahead of it, or the port does not link. And what installs them must look them
+up by overlay AND address, never by address alone (File #2's
+port/decomp_overlay.h gives every entry its overlay's name).
+
 ## What "decompiled" means: two checks
 
 `engine/tools/decomp.py --game games/<name>` checks every function, and only
@@ -119,7 +126,10 @@ function that passed when it should not have:
   of a comparison, a constant of the function's, a bit of one) until the other side
   is reached or the budget ends. The decompiled form is compared on every steered
   case, with the bytes behind the pointers into the function's own frame that it
-  hands to a callee, and a difference is made as small as it goes. A difference is
+  hands to a callee, and a difference is made as small as it goes. (Which bytes a
+  callee reads is found from its code; of a list only the first entry's. The usual
+  check compares the pointer alone: a drawing file wants the cover, or a wrong
+  coordinate in a sprite built in the frame passes.) A difference is
   a question, not a verdict: the case may be nothing the game ever has there (those
   with structures on top of each other, or a callee writing what it never does, are
   marked); a branch never reached is one too, as some are contradictions the
@@ -218,6 +228,13 @@ The original and the decompiled form run on them, with the real callees, and
 are compared as in every other case; the verdict then says
 `[inputs of its own]`. It is the weaker check of the two: it covers only the
 shapes of input someone thought of, so it is for functions that have no other.
+
+**Tables a function walks.** The native check has the same trouble with a
+function that walks a fixed table to its end mark: on hashed memory its lifted
+form never ends ("untestable natively"). `decomp/interpreter.json` can name the
+table - `"tables": [{"function": "0x..", "address": "0x..", "size": "0x..",
+"why": ".."}]` - and the check's memory then holds the image's words there, as it
+holds the jump tables. The arguments and all other memory stay random.
 
 ## Code that ran on VU0
 

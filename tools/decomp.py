@@ -376,7 +376,9 @@ def against_original_on(give, func, machine, library, returns: int) -> str:
         rng = random.Random(func["addr"] * 1000 + number)
         given, laid = give(rng, base)
         args = tuple(testmem.arguments(rng))
-        args = tuple(given[i] & 0xFFFFFFFF if i < len(given) and given[i] is not None else args[i]
+        # The integers sign-extended, as every word operation of the game leaves them; the floats' bits as they are.
+        args = tuple(args[i] if i >= len(given) or given[i] is None else
+                     given[i] & 0xFFFFFFFF if i >= 8 else (given[i] + 0x80000000 & 0xFFFFFFFF) - 0x80000000
                      for i in range(len(args)))
         inside = [(a, b) for a, b in laid if base <= a and a + len(b) <= base + size]
         outside = [(a, memory.read(a, len(b)), b) for a, b in laid if (a, b) not in inside]
@@ -1047,6 +1049,22 @@ def jump_table_words(image: bytes, base: int, functions, regions) -> dict:
             continue
         found[address] = word
     return found
+
+
+def walked_tables(game, image: bytes, base: int, functions) -> dict:
+    """{address: word} of the tables these functions walk to their end mark, as
+    decomp/interpreter.json names them: {"tables": [{"function": "0x..",
+    "address": "0x..", "size": "0x..", "why": ".."}]}. On random words they
+    never end; the native check shows them the image's, as it does jump tables."""
+    path = game.path(os.path.join("decomp", "interpreter.json"))
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        named = json.load(handle).get("tables", ())
+    addresses = {f["addr"] for f in functions}
+    return {a: int.from_bytes(image[a - base:a - base + 4], "little")
+            for t in named if int(t["function"], 0) in addresses
+            for a in range(int(t["address"], 0), int(t["address"], 0) + int(t["size"], 0), 4)}
 
 
 def exact_parameters(database, image: bytes, base: int, kept=None):
@@ -1832,7 +1850,8 @@ def main(argv=None) -> int:
     native = {}
     testable = {a: returns[a] for a in returns if a in plain}
     if testable:
-        constants = jump_table_words(image, section.addr, functions, database["regions"])
+        constants = {**jump_table_words(image, section.addr, functions, database["regions"]),
+                     **walked_tables(game, image, section.addr, functions)}
         with_tables = {f["addr"] for f in functions
                        if jump_table_words(image, section.addr, [f], database["regions"])}
         native = against_lifted(plain, [t for _p, t, _e in sources], testable, arity,

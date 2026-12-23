@@ -77,6 +77,26 @@ class TestRecover(unittest.TestCase):
         self.assertIn((0x1008, 0x1014, "pointer"),
                       gaps.recover(image + code(0x1008), 0x1000, [(0x1000, 0x1008)]))
 
+    def test_a_function_goes_on_past_a_branch_over_an_address(self):
+        b = lambda words: (4 << 26) | (words & 0xFFFF)      # beq $zero, $zero
+        over = [b(4), NOP, b(4), NOP, NOP, NOP, NOP, JR_RA, NOP]           # 0x1000: b 0x1014; 0x1008: b 0x101C
+        self.assertTrue(gaps.goes_on_at(over, 0x1000, 0x1000, 0x1010, 0x1024))
+        self.assertTrue(gaps.goes_on_at(over, 0x1000, 0x1000, 0x1010, 0x1024, called=False))
+        self.assertFalse(gaps.goes_on_at(over, 0x1000, 0x1000, 0x1010, 0x1014, called=False))   # the next function is nearer
+
+    def test_a_delay_slot_is_inside_its_function(self):
+        self.assertTrue(gaps.goes_on_at([NOP, (4 << 26) | 0xFFFE, NOP, JR_RA, NOP], 0x1000, 0x1000, 0x1008, 0x1014, called=False))
+
+    def test_a_function_after_a_return_is_its_own(self):
+        words = [NOP, JR_RA, NOP, 1 << 16, JR_RA, NOP]
+        self.assertFalse(gaps.goes_on_at(words, 0x1000, 0x1000, 0x100C, 0x1018))
+        self.assertFalse(gaps.goes_on_at(words, 0x1000, 0x1000, 0x100C, 0x1018, called=False))
+
+    def test_only_a_called_address_is_inside_where_nothing_has_ended(self):
+        words = [NOP, 1 << 16, 1 << 16, JR_RA, NOP]
+        self.assertTrue(gaps.goes_on_at(words, 0x1000, 0x1000, 0x1008, 0x1014))
+        self.assertFalse(gaps.goes_on_at(words, 0x1000, 0x1000, 0x1008, 0x1014, called=False))
+
     def test_whether_the_code_before_an_address_has_ended(self):
         # What another overlay's address looks like in this one: code runs into it.
         import struct as st
