@@ -85,11 +85,49 @@ public:
         if (reader_) reader_->Release();
     }
 
+    /* With the PC's hardware decoders, if they give a picture: some are found
+       and set up, and then fail at the first (motion JPEG's, which wants a
+       Direct3D device). Without them then. */
     bool Open(const std::string& path, std::string* error) {
+        if (OpenWith(path, true, error) && (!video_ || FirstVideo())) return true;
+        if (reader_) reader_->Release();
+        reader_ = nullptr;
+        video_ = audio_ = video_done_ = false;
+        width_ = height_ = audio_rate_ = channels_ = 0;
+        if (!OpenWith(path, false, error)) return false;
+        if (video_ && !FirstVideo()) {
+            *error = "the system's decoder gives no picture of it";
+            return false;
+        }
+        return true;
+    }
+
+    int Width() const override { return int(width_); }
+    int Height() const override { return int(height_); }
+    double FrameRate() const override { return rate_; }
+    bool HasVideo() const override { return video_; }
+    bool HasAudio() const override { return audio_; }
+    const char* Decoder() const override { return "the system (Media Foundation)"; }
+
+    bool NextVideo(std::vector<std::uint32_t>* bgra, double* seconds) override {
+        if (first_ready_) {
+            first_ready_ = false;
+            *bgra = std::move(first_);
+            *seconds = first_seconds_;
+            return true;
+        }
+        return ReadVideo(bgra, seconds);
+    }
+
+private:
+    /* The first picture, kept for the first NextVideo. */
+    bool FirstVideo() { return first_ready_ = ReadVideo(&first_, &first_seconds_); }
+
+    bool OpenWith(const std::string& path, bool hardware, std::string* error) {
         Com<IMFAttributes> attributes;
         MFCreateAttributes(&attributes, 3);
         attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-        attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware);
         if (FAILED(MFCreateSourceReaderFromURL(Wide(path).c_str(), attributes.p, &reader_))) {
             *error = "the system cannot open it (no decoder for its format?)";
             return false;
@@ -144,14 +182,7 @@ public:
         return true;
     }
 
-    int Width() const override { return int(width_); }
-    int Height() const override { return int(height_); }
-    double FrameRate() const override { return rate_; }
-    bool HasVideo() const override { return video_; }
-    bool HasAudio() const override { return audio_; }
-    const char* Decoder() const override { return "the system (Media Foundation)"; }
-
-    bool NextVideo(std::vector<std::uint32_t>* bgra, double* seconds) override {
+    bool ReadVideo(std::vector<std::uint32_t>* bgra, double* seconds) {
         while (video_ && !video_done_) {
             DWORD flags = 0;
             LONGLONG time = 0;
@@ -184,6 +215,7 @@ public:
         return false;
     }
 
+public:
     std::size_t ReadAudio(std::vector<short>* out, std::size_t frames) override {
         std::size_t given = 0;
         while (given < frames) {
@@ -247,6 +279,9 @@ private:
     }
 
     IMFSourceReader* reader_ = nullptr;
+    std::vector<std::uint32_t> first_;
+    double first_seconds_ = 0;
+    bool first_ready_ = false;
     bool video_ = false, audio_ = false, video_done_ = false, audio_done_ = false;
     UINT32 width_ = 0, height_ = 0, audio_rate_ = 0, channels_ = 0;
     LONG stride_ = 0;
