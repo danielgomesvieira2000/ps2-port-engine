@@ -821,7 +821,7 @@ Spu2::u32 Spu2::Mix(u64 first_sample, u32 count, const std::function<void(u32 co
             // other sample, on the pair's first input; its output held for
             // the pair.
             static const bool no_reverb = std::getenv("PS2HOST_SPU_NO_REVERB") != nullptr;   // to hear without it
-            if ((c.attr & 4) && !no_reverb) {
+            if ((c.attr & 4) && !no_reverb && !(off_effect_idle_ && c.effect_mode == 0)) {
                 // In at 48 kHz; every other sample a step of the reverb on the
                 // input filtered down; out its steps filtered up (a zero
                 // between each: twice the filter's gain).
