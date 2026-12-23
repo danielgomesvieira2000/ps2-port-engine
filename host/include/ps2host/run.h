@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <functional>
 #include <vector>
@@ -306,6 +307,20 @@ struct Vif1Chain {
    is sent: a game's display list kept, or replaced by another (a high frame
    rate's pictures between its steps). Empty: none (the default). */
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter);
+/* Each VIF1 or GIF transfer as it is walked (on the EE's thread), before any
+   filter: `words` null as it starts, then each run - a tag's two words, its
+   data - with the address it was read from; null again, `count` ~0, as it
+   has ended, with where MADR is left. To count or to compare. */
+void SetDmaWatch(std::function<void(u32 channel, const u32* words, u32 count, u32 from)> watch);
+/* A VIF1 or GIF transfer the port draws itself: asked as each starts (on the
+   EE's thread). True: nothing of it is walked. `draw` runs where the
+   transfer's words would have been taken (VIF1's worker, in order), and
+   `regs` are the channel's registers as the walk would have left them. */
+struct DmaRegisters { u32 chcr, madr, qwc, tadr; };
+/* The GIF's own transfer's words (scene_2d.h's Own), from a `draw` as above:
+   held back where the console's path 3 would be masked. */
+void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner);
+void SetDmaTaker(std::function<bool(u32 channel, DmaRegisters& regs, std::function<void()>* draw)> taker);
 /* Real time: vertical blanks `factor` times as often as the display's (1:
    as they come) - for stretches the game only waits through, a loading
    screen counting frames while it loads (a game's hook turns it on and

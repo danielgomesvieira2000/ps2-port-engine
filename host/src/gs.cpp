@@ -207,6 +207,10 @@ void Gs::Native(const u32* words, u32 count) {
         std::fwrite(words, 4, count, record_);
     }
     hold_next_ = false;
+    if (count && (words[0] & scene::kPayloadRegisters)) {
+        for (u32 i = 1; i + 3 <= count; i += 3) WriteRegister(words[i], u64(words[i + 1]) | u64(words[i + 2]) << 32);
+        return;
+    }
     if (!on_native || count < 5) return;
     const u64 tag_prim = u64(words[3]) | u64(words[4]) << 32;
     // (flag 4: no packet follows - the PRIM its tag would set, set here, as the tag's PRE would)
