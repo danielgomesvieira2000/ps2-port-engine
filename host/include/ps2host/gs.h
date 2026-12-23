@@ -21,8 +21,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
+#include <new>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -41,6 +44,25 @@ enum Psm : u32 {
     PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A,
     PSMT8 = 0x13, PSMT4 = 0x14, PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C,
     PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A,
+};
+
+/* Zeroes from the system, not written one by one: memory no one touches is
+   never there (a port that draws all its pictures natively needs none). */
+template <class T>
+struct Untouched {
+    using value_type = T;
+    Untouched() = default;
+    template <class U> Untouched(const Untouched<U>&) {}
+    T* allocate(std::size_t n) {
+        void* p = std::calloc(n, sizeof(T));
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t) { std::free(p); }
+    template <class U> void construct(U*) {}
+    template <class U, class V> void construct(U* p, V&& v) { ::new (static_cast<void*>(p)) U(std::forward<V>(v)); }
+    template <class U> bool operator==(const Untouched<U>&) const { return true; }
+    template <class U> bool operator!=(const Untouched<U>&) const { return false; }
 };
 
 /* Local memory: 4 MB, addressed by (base pointer in 256-byte blocks, buffer
@@ -63,7 +85,7 @@ public:
     static u32 AddressReference(u32 bp, u32 bw, u32 x, u32 y, u32 psm, u32* nibble);
 
 private:
-    std::vector<u8> bytes_;
+    std::vector<u8, Untouched<u8>> bytes_;
 };
 
 struct Vertex {
@@ -132,6 +154,15 @@ struct GifState {
     u32 tag_path = 0, tag_source = 0;           //   (PS2HOST_GS_CENSUS: GsCensus)
     u64 tags[4] = {}, image_qwords = 0;
     std::array<u64, 256> register_writes{};
+};
+
+/* PS2HOST_FRAME_CENSUS=1: what is still written to and read from this GS, whatever sent it, said every 600 frames:
+   registers by address - by a native payload, by a GIF packet -, privileged ones, the reads of what is displayed,
+   local memory's accesses by kind. */
+struct UseCensus {
+    u64 payload[128] = {}, packet[128] = {}, privileged = 0, natives = 0, displayed = 0, picture = 0, words = 0;
+    u64 memory_read = 0, memory_written = 0, cluts = 0;
+    u32 in_native = 0;
 };
 
 class Gs {
@@ -252,6 +283,26 @@ public:
     std::function<void()> on_held_end;
     /* The payload's words 3-4: the tag's PRIM (~0: none - PRIM as it is). Recorded ('N') as it comes. */
     void Native(const u32* words, u32 count);
+    /* A picture's own state (scene_2d.h, FrameSetUp): from a payload that begins it (kPayloadOwnState) what the native
+       draws are drawn in is this, their payloads' writes come here, and no register is written or read; until a GIF
+       packet comes, whose registers these then are (counted). PS2HOST_FRAME_CHECK=1: kept beside the registers, the
+       two compared at every native draw. */
+    struct DrawState {
+        Context ctx[2];
+        u64 prim = 0, prmode = 0, prmodecont = 1, texa = 0, fogcol = 0, pabe = 0, dthe = 0, colclamp = 1;
+        u32 vertex[4] = {};             // the last one of a packet's own: RGBA, S, T, Q; its UV
+        u32 uv = 0;
+        bool has_vertex = false, has_palette = false;
+    };
+    /* What the display shows, said by the game's port: the picture's place, size and format; its size on the screen;
+       a field at a time. Until a privileged register is written. */
+    struct Shown {
+        u32 fbp = 0, fbw = 0, psm = 0, x = 0, y = 0, width = 0, height = 0, repeat = 1, field = 0, check = 0;
+    };
+    /* Its pixels (as Picture gives them) from where the second renderer has them, not by way of local memory; false: it
+       has none. */
+    std::function<bool(const Shown&, std::vector<u32>*)> on_picture;
+    u64 states_taken = 0, states_given_back = 0;        // (pictures begun with their own state; the registers' again)
     /* BeginRecord's, after the registers: what a recording needs of its own that the stream does not carry - the
        native draws' meshes uploaded before it began ('M' records: the bridge's). */
     std::function<void(std::FILE*)> on_record_begin;
@@ -294,6 +345,10 @@ public:
     /* A pixel of a frame buffer as RGBA, whatever its format (alpha 0x80 for
        24-bit formats). */
     u32 FramePixel(u32 fbp, u32 fbw, u32 psm, u32 x, u32 y) const;
+
+    mutable UseCensus census;
+    static bool Counting();
+    void SayCensus(u64 frame);
 
     /* Changes whenever an image transfer or a local copy writes local memory. */
     u64 uploads() const { return uploads_; }
@@ -368,6 +423,14 @@ public:
 private:
     void LocalToLocal();
 
+    DrawState state_;
+    bool own_ = false, own_check_ = false;
+    Shown shown_;
+    bool own_shown_ = false;
+    void Set(u32 address, u64 value);
+    void GiveBack();                            // the registers, as the state and the display have it
+    void SetShown(const Shown& s);
+    void CompareState(const NativeCall& call);
     std::FILE* record_ = nullptr;               // BeginRecord's stream
     GsPicture* keep_ = nullptr;                 // KeepInput's
     void Keep(int path, const u32* words, u32 count);
@@ -417,6 +480,10 @@ inline Gs& TheGs() {
 }
 
 }  // namespace gs
+
+/* What the display shows from here on, in turn with the draws (a port's flip: no privileged register written). */
+void ShowPicture(const gs::Gs::Shown& shown);
+
 }  // namespace ps2host
 
 #endif  /* PS2HOST_GS_H */

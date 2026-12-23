@@ -713,6 +713,7 @@ void FrameDone(u64 frame) {
     // dumps - sees it with all of the frame's packets taken.
     JoinVif1();
     SyncGs();
+    gs::TheGs().SayCensus(frame);
     if (capturing) FinishCapture(frame);
     if (g_dump_frame >= 0 && (long long)frame == g_dump_frame) {
         gs::Gs& g = gs::TheGs();

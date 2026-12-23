@@ -82,6 +82,7 @@ struct Gs::Saved {
 };
 
 std::shared_ptr<Gs::Saved> Gs::Save() const {
+    if (own_ || own_shown_) const_cast<Gs*>(this)->GiveBack();
     auto s = std::make_shared<Saved>();
     s->ctx[0] = ctx_[0];
     s->ctx[1] = ctx_[1];
@@ -97,6 +98,7 @@ std::shared_ptr<Gs::Saved> Gs::Save() const {
 }
 
 void Gs::Restore(const Saved& s) {
+    GiveBack();
     ctx_[0] = s.ctx[0];
     ctx_[1] = s.ctx[1];
     prim_ = s.prim; prmode_ = s.prmode; prmodecont_ = s.prmodecont; texclut_ = s.texclut; texa_ = s.texa;
@@ -116,11 +118,15 @@ void Gs::FreshDecode() {
 
 // ---------------------------------------------------------------- GIF
 
-void Gs::Word(int path, u32 word) { GifDecode<Gs>::Word(gif, *this, path, word); }
+void Gs::Word(int path, u32 word) {
+    if (own_ || own_shown_ || own_check_) GiveBack();
+    GifDecode<Gs>::Word(gif, *this, path, word);
+}
 
 void Gs::BeginRecord(std::FILE* out) {
     record_ = nullptr;
     if (!out) return;
+    GiveBack();
     std::fwrite("GSRP1", 1, 5, out);
     std::fwrite(memory.data(), 1, 4u << 20, out);
     auto reg = [&](u32 address, u64 value) {
@@ -188,6 +194,8 @@ void Gs::EndRecord() {
 }
 
 void Gs::Words(int path, const u32* words, u32 count, u32 from) {
+    census.words += count;
+    if (own_ || own_shown_ || own_check_) GiveBack();
     if (hold_next_ && path == 1) {
         // (the packet a native draw stood for: through as ever, drawing nothing)
         hold_next_ = false;
@@ -200,14 +208,68 @@ void Gs::Words(int path, const u32* words, u32 count, u32 from) {
     GifDecode<Gs>::Words(gif, *this, path, words, count, from);
 }
 
+bool Gs::Counting() {
+    static const bool on = std::getenv("PS2HOST_FRAME_CENSUS") != nullptr;
+    return on;
+}
+
+void Gs::SayCensus(u64 frame) {
+    static u64 said = 0;
+    if (!Counting() || frame / 600 == said) return;
+    said = frame / 600;
+    static UseCensus before;
+    std::string s;
+    char one[64];
+    const auto list = [&](const char* who, const u64* now, const u64* then) {
+        s += who;
+        for (int i = 0; i < 128; ++i)
+            if (now[i] != then[i]) std::snprintf(one, sizeof one, " %02X:%llu", i, (unsigned long long)(now[i] - then[i])), s += one;
+    };
+    list("; registers by payloads", census.payload, before.payload);
+    list("; by packets", census.packet, before.packet);
+    std::fprintf(stderr, "[gs use] frames to %llu: %llu natives, %llu words of GIF, %llu privileged writes, what is displayed asked %llu times, "
+                 "pictures out of memory %llu; own state begun %llu times, the registers' again %llu; memory: %llu reads, %llu writes, %llu CLUTs%s\n", (unsigned long long)frame,
+                 (unsigned long long)(census.natives - before.natives), (unsigned long long)(census.words - before.words),
+                 (unsigned long long)(census.privileged - before.privileged), (unsigned long long)(census.displayed - before.displayed),
+                 (unsigned long long)(census.picture - before.picture),
+                 (unsigned long long)states_taken, (unsigned long long)states_given_back, (unsigned long long)(census.memory_read - before.memory_read),
+                 (unsigned long long)(census.memory_written - before.memory_written), (unsigned long long)(census.cluts - before.cluts), s.c_str());
+    before = census;
+}
+
 void Gs::Native(const u32* words, u32 count) {
+    struct In {
+        u32& in;
+        explicit In(u32& i) : in(i) { ++in; }
+        ~In() { --in; }
+    } in(census.in_native);
+    ++census.natives;
     if (record_) {
         std::fputc('N', record_);
         std::fwrite(&count, 4, 1, record_);
         std::fwrite(words, 4, count, record_);
     }
     hold_next_ = false;
+    if (count && (words[0] & scene::kPayloadShown)) {
+        Shown s;
+        if (count >= 1 + sizeof s / 4) std::memcpy(&s, words + 1, sizeof s), SetShown(s);
+        return;
+    }
     if (count && (words[0] & scene::kPayloadRegisters)) {
+        const bool check = scene::FrameChecked();
+        if ((words[0] & scene::kPayloadOwnState) || (check && !own_check_ && !own_)) {
+            if (!own_ && !own_check_) {
+                state_.ctx[0] = ctx_[0], state_.ctx[1] = ctx_[1];
+                state_.prim = prim_, state_.prmode = prmode_, state_.prmodecont = prmodecont_, state_.texa = texa_;
+                state_.fogcol = fogcol_, state_.pabe = pabe_, state_.dthe = dthe_, state_.colclamp = colclamp_;
+                state_.has_vertex = state_.has_palette = false;
+                ++states_taken;
+            }
+            (check ? own_check_ : own_) = true;
+        }
+        if (own_ || own_check_)
+            for (u32 i = 1; i + 3 <= count; i += 3) Set(words[i], u64(words[i + 1]) | u64(words[i + 2]) << 32);
+        if (own_) return;
         for (u32 i = 1; i + 3 <= count; i += 3) WriteRegister(words[i], u64(words[i + 1]) | u64(words[i + 2]) << 32);
         return;
     }
@@ -215,6 +277,25 @@ void Gs::Native(const u32* words, u32 count) {
     const u64 tag_prim = u64(words[3]) | u64(words[4]) << 32;
     // (flag 4: no packet follows - the PRIM its tag would set, set here, as the tag's PRE would)
     const bool no_packet = (words[0] & 4) != 0;
+    if (own_ && !no_packet) GiveBack();             // (its packet follows)
+    if (own_ || own_check_) {
+        if (no_packet && tag_prim != ~0ull) state_.prim = tag_prim;
+        if ((words[0] & scene::kPayload2D) && count >= scene::k2DHead + scene::kVertexWords) {
+            const u32* last = words + count - scene::kVertexWords;
+            std::memcpy(state_.vertex, last + 2, sizeof state_.vertex), state_.uv = last[6], state_.has_vertex = true;
+        }
+    }
+    if (own_) {
+        const DrawState& d = state_;
+        u64 prim = (d.prmodecont & 1) ? d.prim : ((d.prim & 7) | (d.prmode & ~7ull));
+        if (tag_prim != ~0ull) prim = (d.prmodecont & 1) ? tag_prim : ((tag_prim & 7) | (d.prmode & ~7ull));
+        const Context& c = d.ctx[(prim >> 9) & 1];
+        const u32 y = Bits(c.xyoffset, 32, 16);
+        static const bool half = std::getenv("PS2HOST_HALF_OFFSET") != nullptr;
+        on_native(NativeCall{prim, &c, d.texa, d.fogcol, (d.pabe & 1) != 0, words, count, Bits(c.xyoffset, 0, 16),
+                             FieldMode() && !half ? y & ~15u : y});
+        return;
+    }
     if (no_packet && tag_prim != ~0ull) WriteRegister(0x00, tag_prim);
     // (a 2D packet's, scene_2d.h: its last vertex's colour and coordinates too, as the packet would leave them -
     // the next packet may set none of its own)
@@ -233,16 +314,125 @@ void Gs::Native(const u32* words, u32 count) {
     const bool field_mode = Bits(gif.smode2, 0, 1) && Bits(gif.smode2, 1, 1);
     const u32 ofx = Bits(xyoffset, 0, 16);
     const u32 ofy = field_mode && !half_offset ? Bits(xyoffset, 32, 16) & ~15u : Bits(xyoffset, 32, 16);
+    if (own_check_) CompareState(NativeCall{prim, &ctx_[(prim >> 9) & 1], texa_, fogcol_, (pabe_ & 1) != 0, words, count, ofx, ofy});
     if (on_native(NativeCall{prim, &ctx_[(prim >> 9) & 1], texa_, fogcol_, (pabe_ & 1) != 0, words, count, ofx, ofy}) &&
         !no_packet)
         hold_next_ = true;
 }
 
-void Gs::Qword(int path, u64 low, u64 high) { GifDecode<Gs>::Qword(gif, *this, path, low, high); }
+/* The native draws' own state: what they are drawn in alone (no palette read, no transfer). */
+void Gs::Set(u32 address, u64 value) {
+    DrawState& d = state_;
+    Context& c = d.ctx[address & 1];            // (0x06/7, 0x08/9, 0x14/5, 0x16/7, 0x18/9, 0x34-7, 0x40-3, 0x4A-F)
+    switch (address) {
+        case 0x00: d.prim = value; break;
+        case 0x01: case 0x02: case 0x03: case 0x44: break;          // (a vertex's own, and no native draw's)
+        case 0x06: case 0x07: c.tex0 = value; d.has_palette |= address == 0x06; break;
+        case 0x08: case 0x09: c.clamp = value; break;
+        case 0x14: case 0x15: c.tex1 = value; break;
+        case 0x18: case 0x19: c.xyoffset = value; break;
+        case 0x1A: d.prmodecont = value; break;
+        case 0x1B: d.prmode = value; break;
+        case 0x34: case 0x35: c.miptbp1 = value; break;
+        case 0x36: case 0x37: c.miptbp2 = value; break;
+        case 0x3B: d.texa = value; break;
+        case 0x3D: d.fogcol = value; break;
+        case 0x40: case 0x41: c.scissor = value; break;
+        case 0x42: case 0x43: c.alpha = value; break;
+        case 0x45: d.dthe = value; break;
+        case 0x46: d.colclamp = value; break;
+        case 0x47: case 0x48: d.ctx[address - 0x47].test = value; break;
+        case 0x49: d.pabe = value; break;
+        case 0x4A: case 0x4B: c.fba = value; break;
+        case 0x4C: case 0x4D: c.frame = value; break;
+        case 0x4E: case 0x4F: c.zbuf = value; break;
+        default:
+            if (own_check_) break;              // (Apply's, beside it)
+            if (address >= 0x70 && address <= 0x7D) effect_params_[address - 0x70] = value;
+            else if (address == 0x7E && on_effect) on_effect(value, effect_params_);
+            break;
+    }
+}
+
+void Gs::GiveBack() {
+    if (own_shown_) {
+        own_shown_ = false;
+        pmode_ = 2;
+        dispfb_[1] = u64(shown_.fbp) | u64(shown_.fbw) << 9 | u64(shown_.psm) << 15 | u64(shown_.x) << 32 | u64(shown_.y) << 43;
+        display_[1] = u64(shown_.repeat - 1) << 23 | u64(shown_.width * shown_.repeat - 1) << 32 | u64(shown_.height - 1) << 44;
+        smode2_ = gif.smode2 = shown_.field ? 3 : 1;
+    }
+    own_check_ = false;
+    if (!own_) return;
+    own_ = false;
+    ++states_given_back;
+    const DrawState d = state_;
+    ctx_[0] = d.ctx[0], ctx_[1] = d.ctx[1];
+    prim_ = gif.prim = d.prim, prmode_ = gif.prmode = d.prmode, prmodecont_ = gif.prmodecont = d.prmodecont;
+    texa_ = d.texa, fogcol_ = d.fogcol, pabe_ = d.pabe, dthe_ = d.dthe, colclamp_ = d.colclamp;
+    gif.xyoffset[0] = d.ctx[0].xyoffset, gif.xyoffset[1] = d.ctx[1].xyoffset;
+    queued_ = strip_ = 0;
+    if (d.has_vertex) {
+        gif.rgbaq = u64(d.vertex[0]) | u64(d.vertex[3]) << 32;
+        gif.st = u64(d.vertex[1]) | u64(d.vertex[2]) << 32;
+        gif.uv = d.uv;
+    }
+    if (d.has_palette) LoadClut(ctx_[0].tex0);
+    ++register_writes_;
+}
+
+void Gs::SetShown(const Shown& s) {
+    if (!s.check) {
+        shown_ = s;
+        own_shown_ = true;
+        return;
+    }
+    // PS2HOST_FRAME_CHECK=1: against the registers, written before it.
+    static u64 same = 0, wrong = 0;
+    const int circuit = Bits(pmode_, 1, 1) ? 1 : 0;
+    const u64 fb = dispfb_[circuit], disp = display_[circuit];
+    const u32 repeat = Bits(disp, 23, 4) + 1;
+    const u32 theirs[9] = {Bits(fb, 0, 9), Bits(fb, 9, 6), Bits(fb, 15, 5), Bits(fb, 32, 11), Bits(fb, 43, 11),
+                           (Bits(disp, 32, 12) + 1) / repeat, (Bits(disp, 44, 11) + 1) / (Bits(disp, 27, 2) + 1), repeat,
+                           Bits(smode2_, 0, 1) && Bits(smode2_, 1, 1) ? 1u : 0u};
+    if (std::memcmp(theirs, &s, sizeof theirs) == 0) ++same;
+    else if (++wrong <= 10)
+        std::fprintf(stderr, "[frame] DIFFERENT: shown %X/%u/%02X %ux%u, the registers' %X/%u/%02X %ux%u\n", s.fbp, s.fbw, s.psm, s.width,
+                     s.height, theirs[0], theirs[1], theirs[2], theirs[5], theirs[6]);
+    if ((same + wrong) % 1000 == 0)
+        std::fprintf(stderr, "[frame] flips: %llu as the registers, %llu DIFFERENT\n", (unsigned long long)same, (unsigned long long)wrong);
+}
+
+/* PS2HOST_FRAME_CHECK=1: a native draw's context, the state's and the registers'. */
+void Gs::CompareState(const NativeCall& call) {
+    static u64 same = 0, wrong = 0;
+    const DrawState& d = state_;
+    const Context &a = d.ctx[(call.prim >> 9) & 1], &b = *call.context;
+    const u64 ours[] = {a.tex0, a.tex1, a.clamp, a.xyoffset, a.scissor, a.alpha, a.test, a.fba, a.frame, a.zbuf, a.miptbp1, a.miptbp2, d.texa, d.fogcol, d.pabe & 1};
+    const u64 theirs[] = {b.tex0, b.tex1, b.clamp, b.xyoffset, b.scissor, b.alpha, b.test, b.fba, b.frame, b.zbuf, b.miptbp1, b.miptbp2, call.texa, call.fogcol, call.pabe ? 1u : 0u};
+    const bool alike = std::memcmp(ours, theirs, sizeof ours) == 0;
+    if (!alike && ++wrong <= 10) {
+        std::fprintf(stderr, "[frame] DIFFERENT: a draw's state, ours and the registers':");
+        for (std::size_t i = 0; i < std::size(ours); ++i)
+            if (ours[i] != theirs[i]) std::fprintf(stderr, " %zu %llX/%llX", i, (unsigned long long)ours[i], (unsigned long long)theirs[i]);
+        std::fprintf(stderr, "\n");
+    }
+    same += alike;
+    if ((same + wrong) % 100000 == 0)
+        std::fprintf(stderr, "[frame] draws' state: %llu as the registers, %llu DIFFERENT\n", (unsigned long long)same, (unsigned long long)wrong);
+}
+
+void Gs::Qword(int path, u64 low, u64 high) {
+    if (own_ || own_shown_ || own_check_) GiveBack();
+    GifDecode<Gs>::Qword(gif, *this, path, low, high);
+}
 
 // ---------------------------------------------------------------- registers
 
-void Gs::WriteRegister(u32 address, u64 value) { GifDecode<Gs>::Register(gif, *this, address, value); }
+void Gs::WriteRegister(u32 address, u64 value) {
+    if (own_) GiveBack();
+    GifDecode<Gs>::Register(gif, *this, address, value);
+}
 
 /* A vertex the decoding made (GifDecode::Register): queued, and the
    primitive drawn once there are enough (Kick). */
@@ -258,6 +448,7 @@ void Gs::PushVertex(const Vertex& v, bool draw) {
 
 /* The registers the GS keeps (every one but those only the decoding reads). */
 void Gs::Apply(u32 address, u64 value) {
+    ++(census.in_native ? census.payload : census.packet)[address & 127];
     ++register_writes_;
     switch (address) {
         case 0x00: prim_ = value; queued_ = 0; strip_ = 0; break;
@@ -451,7 +642,7 @@ void Gs::LoadClut(u64 tex0) {
     if (cld == 3 || cld == 5) cbp1_ = cbp;
     if (!load) return;
     Finish();                                   // the CLUT may have been drawn
-    ++clut_loads_;
+    ++clut_loads_, ++census.cluts;
     if (on_clut_load && on_clut_load(tex0, texa_)) return;
     if (on_memory) on_memory(cbp, cbp + 8, false);
     auto clut = std::make_shared<std::array<u32, 256>>(*clut_);
@@ -541,6 +732,8 @@ void Gs::LoadClut(u64 tex0) {
 void Gs::SetPrivileged(u32 address, u64 value) { GifDecode<Gs>::Privileged(gif, *this, address, value); }
 
 void Gs::ApplyPrivileged(u32 address, u64 value) {
+    if (own_shown_) GiveBack();
+    ++census.privileged;
     switch (address & 0xFFFF) {
         case 0x0000: pmode_ = value; break;
         case 0x0020: smode2_ = value; break;
@@ -554,6 +747,7 @@ void Gs::ApplyPrivileged(u32 address, u64 value) {
 }
 
 void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) const {
+    ++(write ? census.memory_written : census.memory_read);
     if (!on_memory) return;
     last_transfer = TouchSeen{bp, bw, psm, x, y, w, h, write};
     (void)x;
@@ -598,7 +792,28 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
 }
 
 bool Gs::Picture(std::vector<u32>* pixels, u32* width, u32* height) const {
+    ++census.picture;
     Finish();
+    if (own_shown_ && on_picture && on_picture(shown_, pixels)) {
+        *width = shown_.width;
+        *height = shown_.height;
+        return true;
+    }
+    if (own_shown_) {
+        const Shown& s = shown_;
+        const u32 lines = ShownLines(), repeat = s.height / std::max(lines, 1u);
+        Touch(s.fbp * 32, s.fbw, s.psm, s.x, s.y, s.width, lines, false);
+        pixels->assign(std::size_t(s.width) * s.height, 0);
+        for (u32 y = 0; y < s.height; ++y)
+            for (u32 x = 0; x < s.width; ++x) {
+                u32 c = memory.Read(s.fbp * 32, s.fbw, s.x + x, s.y + y / std::max(repeat, 1u), s.psm);
+                if (s.psm == PSMCT16 || s.psm == PSMCT16S) c = From16(c, 0);
+                (*pixels)[std::size_t(y) * s.width + x] = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);
+            }
+        *width = s.width;
+        *height = s.height;
+        return true;
+    }
     // The read circuit shown: 2 if enabled, else 1.
     int circuit = Bits(pmode_, 1, 1) ? 1 : Bits(pmode_, 0, 1) ? 0 : -1;
     if (circuit < 0) {
@@ -629,6 +844,7 @@ bool Gs::Picture(std::vector<u32>* pixels, u32* width, u32* height) const {
 }
 
 u32 Gs::ShownLines() const {
+    if (own_shown_) return shown_.field ? shown_.height / 2 : shown_.height;
     const int circuit = Bits(pmode_, 1, 1) || (!Bits(pmode_, 0, 1) && dispfb_[1]) ? 1 : 0;
     const u64 disp = display_[circuit];
     u32 h = (Bits(disp, 44, 11) + 1) / (Bits(disp, 27, 2) + 1);
@@ -637,7 +853,10 @@ u32 Gs::ShownLines() const {
     return field ? h / 2 : h;
 }
 
-bool Gs::FieldMode() const { return Bits(smode2_, 0, 1) && Bits(smode2_, 1, 1); }
+bool Gs::FieldMode() const {
+    if (own_shown_) return shown_.field != 0;
+    return Bits(smode2_, 0, 1) && Bits(smode2_, 1, 1);
+}
 
 bool Gs::WriteBmp(const std::string& path) const {
     std::vector<u32> pixels;
