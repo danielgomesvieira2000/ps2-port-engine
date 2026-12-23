@@ -134,6 +134,15 @@ struct GifState {
     std::array<u64, 256> register_writes{};
 };
 
+/* PS2HOST_FRAME_CENSUS=1: what is still written to and read from this GS, whatever sent it, said every 600 frames:
+   registers by address - by a native payload, by a GIF packet -, privileged ones, the reads of what is displayed,
+   local memory's accesses by kind. */
+struct UseCensus {
+    u64 payload[128] = {}, packet[128] = {}, privileged = 0, natives = 0, displayed = 0, picture = 0, words = 0;
+    u64 memory_read = 0, memory_written = 0, cluts = 0;
+    u32 in_native = 0;
+};
+
 class Gs {
 public:
     Memory memory;
@@ -294,6 +303,10 @@ public:
     /* A pixel of a frame buffer as RGBA, whatever its format (alpha 0x80 for
        24-bit formats). */
     u32 FramePixel(u32 fbp, u32 fbw, u32 psm, u32 x, u32 y) const;
+
+    mutable UseCensus census;
+    static bool Counting();
+    void SayCensus(u64 frame);
 
     /* Changes whenever an image transfer or a local copy writes local memory. */
     u64 uploads() const { return uploads_; }

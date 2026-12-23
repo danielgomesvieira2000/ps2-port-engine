@@ -188,6 +188,7 @@ void Gs::EndRecord() {
 }
 
 void Gs::Words(int path, const u32* words, u32 count, u32 from) {
+    census.words += count;
     if (hold_next_ && path == 1) {
         // (the packet a native draw stood for: through as ever, drawing nothing)
         hold_next_ = false;
@@ -200,7 +201,41 @@ void Gs::Words(int path, const u32* words, u32 count, u32 from) {
     GifDecode<Gs>::Words(gif, *this, path, words, count, from);
 }
 
+bool Gs::Counting() {
+    static const bool on = std::getenv("PS2HOST_FRAME_CENSUS") != nullptr;
+    return on;
+}
+
+void Gs::SayCensus(u64 frame) {
+    static u64 said = 0;
+    if (!Counting() || frame / 600 == said) return;
+    said = frame / 600;
+    static UseCensus before;
+    std::string s;
+    char one[64];
+    const auto list = [&](const char* who, const u64* now, const u64* then) {
+        s += who;
+        for (int i = 0; i < 128; ++i)
+            if (now[i] != then[i]) std::snprintf(one, sizeof one, " %02X:%llu", i, (unsigned long long)(now[i] - then[i])), s += one;
+    };
+    list("; registers by payloads", census.payload, before.payload);
+    list("; by packets", census.packet, before.packet);
+    std::fprintf(stderr, "[gs use] frames to %llu: %llu natives, %llu words of GIF, %llu privileged writes, what is displayed asked %llu times, "
+                 "pictures out of memory %llu; memory: %llu reads, %llu writes, %llu CLUTs%s\n", (unsigned long long)frame,
+                 (unsigned long long)(census.natives - before.natives), (unsigned long long)(census.words - before.words),
+                 (unsigned long long)(census.privileged - before.privileged), (unsigned long long)(census.displayed - before.displayed),
+                 (unsigned long long)(census.picture - before.picture), (unsigned long long)(census.memory_read - before.memory_read),
+                 (unsigned long long)(census.memory_written - before.memory_written), (unsigned long long)(census.cluts - before.cluts), s.c_str());
+    before = census;
+}
+
 void Gs::Native(const u32* words, u32 count) {
+    struct In {
+        u32& in;
+        explicit In(u32& i) : in(i) { ++in; }
+        ~In() { --in; }
+    } in(census.in_native);
+    ++census.natives;
     if (record_) {
         std::fputc('N', record_);
         std::fwrite(&count, 4, 1, record_);
@@ -258,6 +293,7 @@ void Gs::PushVertex(const Vertex& v, bool draw) {
 
 /* The registers the GS keeps (every one but those only the decoding reads). */
 void Gs::Apply(u32 address, u64 value) {
+    ++(census.in_native ? census.payload : census.packet)[address & 127];
     ++register_writes_;
     switch (address) {
         case 0x00: prim_ = value; queued_ = 0; strip_ = 0; break;
@@ -445,7 +481,7 @@ void Gs::LoadClut(u64 tex0) {
     if (cld == 3 || cld == 5) cbp1_ = cbp;
     if (!load) return;
     Finish();                                   // the CLUT may have been drawn
-    ++clut_loads_;
+    ++clut_loads_, ++census.cluts;
     if (on_clut_load && on_clut_load(tex0, texa_)) return;
     if (on_memory) on_memory(cbp, cbp + 8, false);
     auto clut = std::make_shared<std::array<u32, 256>>(*clut_);
@@ -535,6 +571,7 @@ void Gs::LoadClut(u64 tex0) {
 void Gs::SetPrivileged(u32 address, u64 value) { GifDecode<Gs>::Privileged(gif, *this, address, value); }
 
 void Gs::ApplyPrivileged(u32 address, u64 value) {
+    ++census.privileged;
     switch (address & 0xFFFF) {
         case 0x0000: pmode_ = value; break;
         case 0x0020: smode2_ = value; break;
@@ -548,6 +585,7 @@ void Gs::ApplyPrivileged(u32 address, u64 value) {
 }
 
 void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) const {
+    ++(write ? census.memory_written : census.memory_read);
     if (!on_memory) return;
     last_transfer = TouchSeen{bp, bw, psm, x, y, w, h, write};
     (void)x;
@@ -592,6 +630,7 @@ void Gs::Touch(u32 bp, u32 bw, u32 psm, u32 x, u32 y, u32 w, u32 h, bool write) 
 }
 
 bool Gs::Picture(std::vector<u32>* pixels, u32* width, u32* height) const {
+    ++census.picture;
     Finish();
     // The read circuit shown: 2 if enabled, else 1.
     int circuit = Bits(pmode_, 1, 1) ? 1 : Bits(pmode_, 0, 1) ? 0 : -1;
