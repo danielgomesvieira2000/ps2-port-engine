@@ -286,7 +286,28 @@ u32 MovingNumber(const Material& material, bool late) {
     return number;
 }
 
-void DirectWords(const u32* words, u32 count, u32 from, int path) {
+namespace {
+
+/* Packets of register writes alone (A+D, whole) as those writes. */
+void Registers(const u32* words, u32 count) {
+    static thread_local std::vector<u32> out;
+    out.assign(1, kPayloadRegisters);
+    for (u32 at = 0; at + 4 <= count;) {
+        const u32 nloop = words[at] & 0x7FFF, flg = (words[at + 1] >> 26) & 3;
+        at += 4;
+        if (flg < 2)
+            for (u32 i = 0; i < nloop && at + 4 * i + 4 <= count; ++i) {
+                const u32* p = words + at + 4 * i;
+                const u32 to = p[2] & 0xFF;
+                if (to < 0x50 || to > 0x53) out.insert(out.end(), {to, p[0], p[1]});
+            }
+        at += 4 * nloop;
+    }
+    if (out.size() > 1) GsNative(out.data(), u32(out.size()));
+}
+
+void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
+    const auto rest = [own, path](const u32* w, u32 n, u32 at) { own ? Registers(w, n) : GsWords(path, w, n, at); };
     static const bool native = std::getenv("PS2HOST_EFFECTS_NATIVE") != nullptr;
     const bool on = (g_count.load(std::memory_order_acquire) != 0 || native) && GsNativeDraws();
     // (a packet going on from the DIRECT before - an upload's pixels: words, not tags)
@@ -320,7 +341,7 @@ void DirectWords(const u32* words, u32 count, u32 from, int path) {
             u64 prim = 0;
             u32 n = 0;
             if (Vertices(packet, low, regs, nloop, nreg, flg, &prim, payload + k2DHead, kMost, &n)) {
-                if (at > sent) GsWords(path, words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
+                if (at > sent) rest(words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
                 payload[0] = kPayload2D | kPayloadMaterial | 4 | (numbered->late ? kPayloadLate : 0);
                 payload[1] = payload[2] = 0;
                 payload[3] = u32(prim), payload[4] = 0;
@@ -337,14 +358,16 @@ void DirectWords(const u32* words, u32 count, u32 from, int path) {
                    (before = SetUp(packet + 4, nloop)) < nloop &&
                    Pass(packet + 4 + 4 * before, nloop - before, &pass, &last)) {
             pass[1] = number;
-            if (at > sent) GsWords(path, words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
+            if (at > sent) rest(words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
             if (before) {                                       // (the offset and the like, set ahead of its draws)
                 const u32 tag[4] = {0x8000 | before, 0x10000000, 0xE, 0};
-                GsWords(path, tag, 4);
-                GsWords(path, packet + 4, 4 * before);
+                static thread_local std::vector<u32> ahead;
+                ahead.assign(tag, tag + 4);
+                ahead.insert(ahead.end(), packet + 4, packet + 4 + 4 * before);
+                rest(ahead.data(), u32(ahead.size()), ~0u);
             }
             GsNative(pass.data(), u32(pass.size()));
-            GsWords(path, last.data(), u32(last.size()));
+            rest(last.data(), u32(last.size()), ~0u);
             sent = at + size;
             if (Logged()) Count(kNative);
         } else if (Logged() && Draws(packet, regs, nloop, nreg, flg)) {
@@ -352,7 +375,47 @@ void DirectWords(const u32* words, u32 count, u32 from, int path) {
         }
         at += size;
     }
-    if (sent < count) GsWords(path, words + sent, count - sent, from == ~0u ? from : from + 4 * sent);
+    if (sent < count) rest(words + sent, count - sent, from == ~0u ? from : from + 4 * sent);
+}
+
+}  // namespace
+
+void DirectWords(const u32* words, u32 count, u32 from, int path) { Direct(words, count, from, path, false); }
+void OwnWords(const u32* words, u32 count, u32 from, int path) { Direct(words, count, from, path, true); }
+
+bool Own(const u32* words, u32 count, bool images) {
+    if (!GsNativeDraws()) return false;
+    static thread_local std::vector<u32> pass, last;
+    static thread_local u32 vertices[512 * kVertexWords];
+    u32 at = 0;
+    while (at + 4 <= count) {
+        const u32* packet = words + at;
+        const u64 low = Low(packet), regs = Low(packet + 2);
+        const u32 nloop = u32(low & 0x7FFF), flg = u32(low >> 58) & 3, nreg = u32(low >> 60) ? u32(low >> 60) : 16;
+        const u32 quads = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop, size = 4 * (1 + quads);
+        if (size > count - at) return false;
+        const u32 number = u32(low >> 16) & 0xFFFF, magic = u32(low >> 32) & 0x3FFF;
+        if (flg >= 2) {
+            if (!images) return false;
+        } else if (magic == kTagMagic && number && g_numbered[number].load(std::memory_order_acquire)) {
+            u64 prim = 0;
+            u32 n = 0;
+            if (!Vertices(packet, low, regs, nloop, nreg, flg, &prim, vertices, 512, &n)) return false;
+        } else if (flg != 0 || nreg != 1 || (regs & 15) != 0xE || ((low >> 46) & 1)) {
+            if (nloop) return false;
+        } else {
+            u32 before = 0;
+            const bool is_pass = magic == kPassMagic && (before = SetUp(packet + 4, nloop)) < nloop &&
+                                 Pass(packet + 4 + 4 * before, nloop - before, &pass, &last);
+            for (u32 i = 0; i < nloop && !is_pass; ++i) {
+                const u32 to = packet[4 + 4 * i + 2] & 0xFF;
+                if (to == 0x04 || to == 0x05 || to == 0x0C || to == 0x0D || to >= 0x54) return false;
+                if (to >= 0x50 && !images) return false;
+            }
+        }
+        at += size;
+    }
+    return at == count;
 }
 
 }  // namespace ps2host::scene

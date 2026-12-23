@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <functional>
 #include <vector>
@@ -297,6 +298,9 @@ void SetDmaWatch(std::function<void(u32 channel, const u32* words, u32 count, u3
    transfer's words would have been taken (VIF1's worker, in order), and
    `regs` are the channel's registers as the walk would have left them. */
 struct DmaRegisters { u32 chcr, madr, qwc, tadr; };
+/* The GIF's own transfer's words (scene_2d.h's Own), from a `draw` as above:
+   held back where the console's path 3 would be masked. */
+void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner);
 void SetDmaTaker(std::function<bool(u32 channel, DmaRegisters& regs, std::function<void()>* draw)> taker);
 /* Real time: vertical blanks `factor` times as often as the display's (1:
    as they come) - for stretches the game only waits through, a loading

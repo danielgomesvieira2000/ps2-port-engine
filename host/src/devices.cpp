@@ -418,6 +418,11 @@ constexpr u32 kVif1Fifo = 0x10005000u;
 
 }  // namespace
 
+void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner) {
+    if (g_path3_masked || !g_path3_held.empty()) Path3Kept(words, count, from, std::move(owner));
+    else scene::OwnWords(words, count, from, 3);
+}
+
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter) { g_vif1_filter = std::move(filter); }
 void SetDmaWatch(std::function<void(u32, const u32*, u32, u32)> watch) { g_dma_watch = std::move(watch); }
 void SetDmaTaker(std::function<bool(u32, DmaRegisters&, std::function<void()>*)> taker) { g_dma_taker = std::move(taker); }
