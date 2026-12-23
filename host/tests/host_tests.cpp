@@ -635,6 +635,16 @@ void TexturePackNamesAsPcsx2() {
     const std::uint64_t tex0 = 0x100 | 2ull << 14 | 0x14ull << 20 | 6ull << 26 | 6ull << 30 | 3ull << 56;
     const texture_pack::Name name = texture_pack::NameOf(memory, tex0, 0, 0, clut);
     Check(name.Text() == "c7671cbbc91ae787-c31b5682050eba5e-00001994", "a 4-bit texture's PCSX2 name");
+    // The same from the image itself, as a game has it before its upload.
+    std::uint8_t texels[64 * 64 / 2] = {};
+    for (std::uint32_t i = 0; i < 64 * 64; ++i)
+        texels[i / 2] |= memory.Read(0x100, 2, i % 64, i / 64, 0x14) << (4 * (i & 1));
+    texture_pack::GameImage game;
+    game.psm = 0x14, game.log2_width = game.log2_height = 6;
+    game.texels = texels, game.bytes = sizeof texels, game.colours = clut + 3 * 16;
+    Check(texture_pack::NameOf(game) == name, "a 4-bit texture's PCSX2 name from the game's own image");
+    game.bytes -= 1;
+    Check(texture_pack::NameOf(game).bits == 0, "no name for an image cut short");
     // A pack's files by name, in a folder of their own: the forms PCSX2 reads.
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "ps2host_texture_pack_test";
