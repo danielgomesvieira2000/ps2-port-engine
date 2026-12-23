@@ -145,6 +145,9 @@ struct Scheduler {
     bool in_interrupt = false;
     lifted::Context interrupt_context = NewContext();
     u32 pending_dmac = 0;                   // channels whose interrupt waits
+    bool one_thread = false;                // SetOneThread
+    u32 kept_blanks = 0;                    // blanks the port has not taken yet
+    void (*lost)(lifted::Context& c, u32 address) = nullptr;
     u32 dmac_missed = 0;                    // channels that ended while their interrupt was off
     bool realtime = false;                  // a vblank timer runs (unlimited budget)
     // --virtual-time: the scheduler keeps the clock. A thread runs a slice of
@@ -184,6 +187,7 @@ Thread* Find(u32 id) {
 void GiveWay() {
     Scheduler& s = S();
     if (s.in_interrupt || !s.current) return;     // handlers never block
+    if (s.one_thread) SetOneThread(false, "the game's thread waits for another");
     SwitchToFiber(s.host_fiber);
 }
 
@@ -327,10 +331,22 @@ bool DeliverFrame() {
     }
     FrameDone(s.frames);
     bool ran = false;
+    if (s.one_thread) {
+        ++s.kept_blanks;
+        return false;
+    }
     for (u32 cause : {kVblankStart, kVblankEnd})
         if (s.intc_mask & (1u << cause)) ran |= RunHandlers(s.handlers, cause);
     ran |= DeliverAlarms();
     return ran;
+}
+
+/* One thread left: what was kept meanwhile, as interrupts. */
+void DeliverKept() {
+    Scheduler& s = S();
+    for (; s.kept_blanks; --s.kept_blanks)
+        for (u32 cause : {kVblankStart, kVblankEnd})
+            if (s.intc_mask & (1u << cause)) RunHandlers(s.handlers, cause);
 }
 
 void DeliverPendingDmac() {
@@ -686,6 +702,9 @@ constexpr s64 kIdleSliceIterations = 256;
 // woke it (Burnout 3's packet wait calls a function each turn: at 144
 // pictures a second its 256 turns a wake were a third of the EE's time).
 constexpr s64 kRealtimeIdleSliceIterations = 16;
+// One thread: blanks kept before a loop is taken for one that waits for them: a second. (A loop that
+// works - a file expanded - takes up to a third of one, by the virtual clock.)
+constexpr u32 kKeptBlanks = 60;
 
 // lifted::loop_head_hook: a spent budget is either this host's request to
 // deliver interrupts, or the end of the run.
@@ -694,7 +713,7 @@ void LoopHead(lifted::Context& c, u32 address) {
     c.attention = 0;                    // taken: what asked for it is looked at below
     if (StopRequested() || s.in_interrupt || !s.current || &c != &s.current->context)
         throw lifted::Abort{address, 2};
-    const bool idle = s.virtual_time && IdleLoops().count(address) != 0;
+    const bool idle = s.virtual_time && (IdleLoops().count(address) != 0 || (s.one_thread && !address));
     // Real time in an idle loop (a game's wait for an interrupt - Burnout 3's
     // for its next picture's vertical blank, 60% of the EE's time in its
     // menus): wait for one asleep, and come back soon (a small budget). The
@@ -743,7 +762,13 @@ void LoopHead(lifted::Context& c, u32 address) {
     // In real time the timer may have spent the budget since the blank and
     // timers were looked at: its spend kept (VblankTimer).
     if (s.realtime && (s.vblank_due.load() || s.timer_due.load())) c.budget = 0;
+    if (!s.one_thread && s.kept_blanks) DeliverKept();
     if (frame) DeliverFrame();
+    if (s.one_thread) {
+        // (nothing to interrupt with, no other thread to run)
+        if (s.kept_blanks > kKeptBlanks && s.lost) s.lost(c, address);
+        return;
+    }
     if (timers) {
         DeliverTimers();
         DeliverAlarms();
@@ -760,6 +785,46 @@ void LoopHead(lifted::Context& c, u32 address) {
 }
 
 }  // namespace
+
+void SetOneThread(bool on, const char* why) {
+    Scheduler& s = S();
+    static bool left = false;
+    if (on == s.one_thread || (on && left)) return;
+    if (!on) left = true;
+    s.one_thread = on;
+    std::fprintf(stderr, "[one thread] %s: %s (frame %llu)\n", on ? "on" : "off, interrupts and threads as the console's", why,
+                 static_cast<unsigned long long>(s.frames));
+    if (!on) RequestDelivery();
+}
+
+s32 SemaphoreCount(u32 id) {
+    const auto found = S().semaphores.find(id);
+    return found == S().semaphores.end() ? -1 : found->second.count;
+}
+
+void SetSemaphoreCount(u32 id, s32 count) {
+    const auto found = S().semaphores.find(id);
+    if (found != S().semaphores.end()) found->second.count = count;
+}
+
+bool OneThread() { return S().one_thread; }
+
+bool TakeBlank() {
+    Scheduler& s = S();
+    if (!s.one_thread || !s.kept_blanks) return false;
+    --s.kept_blanks;
+    return true;
+}
+
+bool TakeDmaEnd(u32 channel) {
+    Scheduler& s = S();
+    const u32 bit = 1u << channel;
+    if (!s.one_thread || !(s.pending_dmac & bit)) return false;
+    s.pending_dmac &= ~bit;
+    return true;
+}
+
+void SetOneThreadLost(void (*lost)(lifted::Context& c, u32 address)) { S().lost = lost; }
 
 void AddIdleLoop(u32 address) { IdleLoops().insert(address); }
 
@@ -788,6 +853,7 @@ void WaitForBlank(lifted::Context& c) {
         c.budget = 0;
         lifted::Tick(c, 0);                 // LoopHead: one slice in virtual time, what is due delivered
     }
+    if (S().one_thread && S().virtual_time) c.budget = kSliceIterations;    // (it went straight to the blank)
 }
 
 InterruptWait::InterruptWait() { g_interrupt_waits.fetch_add(1, std::memory_order_relaxed); }
@@ -849,6 +915,7 @@ void ClearIntcStat(u32 bits) { g_intc_stat.fetch_and(~bits, std::memory_order_re
 
 void PostDmac(u32 channel) {
     S().pending_dmac |= 1u << channel;
+    if (S().one_thread) return;             // (the port asks: TakeDmaEnd)
     RequestDelivery();
 }
 
@@ -1193,6 +1260,7 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
             return true;
         }
         case 0x20: {                                 // CreateThread(param*)
+            if (s.one_thread) SetOneThread(false, "the program makes a thread");
             auto t = std::make_unique<Thread>();
             t->id = s.next_thread++;
             // struct ThreadParam { status, func, stack, stackSize, gpReg, initPriority }

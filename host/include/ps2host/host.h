@@ -67,6 +67,10 @@ void CodeChanged();
    Overrides take precedence over translated functions; registering twice
    replaces the earlier one. */
 void Override(u32 address, GuestFunction function, const char* name);
+/* What runs for the executable's function at `address` as registered so far (an
+   override's, else its translation; null: no such function): for a port that
+   wraps it. */
+GuestFunction FunctionAt(u32 address);
 /* As Override, for the function at `address` of the overlay named `overlay`
    (its OverlayEntry's name) alone: overlays loaded at the same address have
    different code there, and while another one is in, its own translation

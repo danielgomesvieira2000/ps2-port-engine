@@ -105,6 +105,7 @@ void QueueEnd(const std::vector<u8>& request, u32 answered, u32 server,
     const u64 due = iop.next_delay_ns ? ClockNs() + iop.next_delay_ns : 0;
     iop.next_delay_ns = 0;
     iop.replies.push_back({std::move(packet), due});
+    if (OneThread()) SetOneThread(false, "an answer from a module on the IOP");
     RequestDelivery();
 }
 
@@ -323,6 +324,7 @@ void QueueRpcEnd(const std::vector<u8>& request, u32 server, u32 buffer, u32 cbu
 
 void QueueIopPacket(std::vector<u8> packet) {
     I().replies.push_back({std::move(packet), 0});
+    if (OneThread()) SetOneThread(false, "an answer from a module on the IOP");
     RequestDelivery();
 }
 
