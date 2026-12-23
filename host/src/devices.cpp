@@ -275,6 +275,7 @@ std::shared_ptr<ChainCopy> NewChainCopy() {
 // The words copied for VIF1's worker (Walk), for the frames line.
 u64 g_chain_words = 0;
 std::function<void(Vif1Chain&)> g_vif1_filter;     // SetVif1ChainFilter
+std::function<void(u32, const u32*, u32, u32)> g_dma_watch;     // SetDmaWatch
 
 // Walks a started transfer and leaves the registers as it would; returns a
 // note (when `describe`: a transfer is noted only the first time).
@@ -315,6 +316,13 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
             chain.words.insert(chain.words.end(), words, words + count);
             chain.runs.emplace_back(count, from);
         };
+    if (g_dma_watch && (ch.base == 0x10009000u || ch.base == 0x1000A000u)) {
+        g_dma_watch(ch.base, nullptr, state.qwc, state.qwc ? state.madr : state.tadr);
+        sink = [sink, base = ch.base](const u32* words, u32 count, u32 from) {
+            g_dma_watch(base, words, count, from);
+            sink(words, count, from);
+        };
+    }
     char text[160] = "";
     try {
         Timed timed(Section::Dma);      // (VU1 and the GS, which it drives, timed apart)
@@ -391,6 +399,7 @@ constexpr u32 kVif1Fifo = 0x10005000u;
 }  // namespace
 
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter) { g_vif1_filter = std::move(filter); }
+void SetDmaWatch(std::function<void(u32, const u32*, u32, u32)> watch) { g_dma_watch = std::move(watch); }
 
 namespace {
 std::string g_frames_dir;

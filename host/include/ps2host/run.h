@@ -287,6 +287,10 @@ struct Vif1Chain {
    is sent: a game's display list kept, or replaced by another (a high frame
    rate's pictures between its steps). Empty: none (the default). */
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter);
+/* Each VIF1 or GIF transfer as it is walked (on the EE's thread), before any
+   filter: `words` null as it starts, then each run - a tag's two words, its
+   data - with the address it was read from. To count or to compare. */
+void SetDmaWatch(std::function<void(u32 channel, const u32* words, u32 count, u32 from)> watch);
 /* Real time: vertical blanks `factor` times as often as the display's (1:
    as they come) - for stretches the game only waits through, a loading
    screen counting frames while it loads (a game's hook turns it on and
