@@ -4,9 +4,11 @@
 
 #include "ps2host/scene_draw.h"
 
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 
+#include "ps2host/run.h"
 #include "ps2host/texture_pack.h"
 
 namespace ps2host::scene {
@@ -19,6 +21,7 @@ struct Held {
 };
 std::unordered_map<std::uint64_t, Held> g_images;
 std::uint64_t g_uses = 0, g_bytes = 0;
+std::deque<std::shared_ptr<const Image>> g_moving;      // (a moving picture's last: kMoving)
 constexpr std::uint64_t kIdleBytes = std::uint64_t(128) << 20;
 
 /* The images nothing but this table holds, the least recently used first,
@@ -39,6 +42,20 @@ void Trim() {
 
 void PutImage(std::shared_ptr<const Image> image) {
     if (!image || !image->key) return;
+    if (image->moving) {
+        bool full;
+        {
+            std::lock_guard<std::mutex> hold(g_lock);
+            g_moving.push_back(std::move(image));
+            full = g_moving.size() > kMovingMost;
+        }
+        if (!full) return;
+        // (all that was sent is drawn after this, and what was not drawn by then never will be)
+        SyncGs();
+        std::lock_guard<std::mutex> hold(g_lock);
+        while (g_moving.size() > kMoving) g_moving.pop_front();
+        return;
+    }
     std::lock_guard<std::mutex> hold(g_lock);
     Held& h = g_images[image->key];
     h.used = ++g_uses;
@@ -48,10 +65,22 @@ void PutImage(std::shared_ptr<const Image> image) {
     Trim();
 }
 
+void MovingDrawn(std::uint64_t key) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    std::size_t at = 0;
+    while (at < g_moving.size() && g_moving[at]->key != key) ++at;
+    if (at == g_moving.size()) return;
+    for (; at && g_moving.size() > kMoving; --at) g_moving.pop_front();
+}
+
 std::shared_ptr<const Image> FindImage(std::uint64_t key) {
     std::lock_guard<std::mutex> hold(g_lock);
     auto found = g_images.find(key);
-    if (found == g_images.end()) return nullptr;
+    if (found == g_images.end()) {
+        for (const auto& image : g_moving)
+            if (image->key == key) return image;
+        return nullptr;
+    }
     found->second.used = ++g_uses;
     return found->second.image;
 }

@@ -195,6 +195,11 @@ struct Extent {
 /* Local memory's 512 pages (8 KB, 32 blocks each), as a set. */
 using Pages = std::bitset<512>;
 
+/* A pass's own buffer (scene_2d.h): an image at a place past local memory's end, so that nothing of memory, and no
+   other image, is ever over it: never loaded, never written back. */
+constexpr u32 kOwnFbp = 512, kOwnBegin = kOwnFbp * 32;
+u32 g_own_buffer = ~0u;             // the FBP that stands for it, in the pass being drawn
+
 /* A GPU image standing for a region of local memory (--gpu). */
 struct Owned {
     u32 fbp = 0, fbw = 1, psm = 0;  // FBP (ZBP) in 2048-word units, FBW, PSM
@@ -349,6 +354,8 @@ struct Bridge {
     };
     std::unordered_map<u64, SceneTexture> scene_textures;
     std::list<u64> scene_lru;       // most recent first
+    std::deque<std::pair<u64, u64>> scene_moving;   // a moving picture's last (its image's key, the renderer's): kMovingDrawn
+    u64 scene_moving_uploads = 0;
     u64 scene_bytes = 0, scene_uploads = 0;
     u64 serial = 0;                 // counts GPU draws, so a texture knows if one went over it
     // Bumped when an image starts holding drawing memory lacks, or reaches
@@ -563,6 +570,7 @@ void WriteBack(Bridge& b, Owned& o) {
     ColumnsOf(o, o.dirty_pages, o.x1, &first_col, &end_col);
     o.dirty_pages.reset();
     o.rect_dirty = false;
+    if (o.begin >= kOwnBegin) o.dirty_begin = ~0u, o.dirty_end = 0;
     if (o.dirty_end <= o.dirty_begin) return;
     // Only the rows drawn into since the last write-back: the image's other
     // rows may be stale - another image drew over them since, and memory has
@@ -726,6 +734,12 @@ Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 heig
     }
     if (!o.stale && o.checked == b.newer_epoch) return o;
     ++g_mutations;
+    if (o.begin >= kOwnBegin) {
+        o.stale = o.stale_beyond = false;
+        o.stale_pages.reset();
+        o.checked = b.newer_epoch;
+        return o;
+    }
     // Another image's drawing over these blocks reaches this one through memory.
     for (auto& [key, other] : b.owned)
         if (&other != &o && other.gpu_newer && other.dirty_begin < o.end && o.begin < other.dirty_end) {
@@ -1250,6 +1264,43 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     return renderer_key;
 }
 
+/* A moving picture's next image (scene::Image::moving), in the oldest one's place: kMovingDrawn of them at any time.
+   One of its own size goes as a replacement does - its texels its own, over the material's. */
+u64 MovingTexture(Bridge& b, const scene::Image& image) {
+    const u32 height = u32(image.rgba.size() / image.width);
+    u64 key;
+    if (b.scene_moving.size() < scene::kMovingDrawn) {
+        key = b.next_texture++;
+    } else {
+        key = b.scene_moving.front().second;
+        b.scene_moving.pop_front();
+    }
+    ++g_mutations;
+    b.renderer->ReleaseTexture(key);
+    // (a replacement's id: the packs' count from 1, a port's from its contents)
+    const u64 own = 0x4D4F564945000000ull | (b.scene_moving_uploads++ % scene::kMovingDrawn);
+    if (image.own_size) {
+        const u32 none = 0x80000000u;
+        b.renderer->UploadTexture(key, &none, 1, 1);
+        if (b.renderer->UploadReplacement(own, 0, image.width, height, 1, reinterpret_cast<const std::uint8_t*>(image.rgba.data()),
+                                          image.rgba.size() * 4))
+            b.renderer->UseReplacement(key, own);
+    } else {
+        b.renderer->UploadTexture(key, image.rgba.data(), image.width, height);
+    }
+    b.scene_moving.emplace_back(image.key, key);
+    scene::MovingDrawn(image.key);
+    return key;
+}
+
+/* An image SceneTextureFor will find. */
+bool SceneImageKnown(const Bridge& b, u64 image_key) {
+    if (b.scene_textures.count(image_key)) return true;
+    for (const auto& [moving, renderer_key] : b.scene_moving)
+        if (moving == image_key) return true;
+    return scene::FindImage(image_key) != nullptr;
+}
+
 /* The renderer's texture for an image of the game's own (a scene::Material's),
    uploaded the first time it is drawn - with `auto_levels` levels made from it
    where it has none (mipgen.comp's: the four texels above averaged, the colour
@@ -1261,8 +1312,11 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
         b.scene_lru.splice(b.scene_lru.begin(), b.scene_lru, found->second.lru);
         return found->second.renderer_key;
     }
+    for (const auto& [moving, renderer_key] : b.scene_moving)
+        if (moving == image_key) return renderer_key;
     const std::shared_ptr<const scene::Image> image = scene::FindImage(image_key);
     if (!image || !image->width || image->rgba.size() % image->width) return 0;
+    if (image->moving) return MovingTexture(b, *image);
     std::vector<u32> made;
     const std::vector<u32>* pixels = &image->rgba;
     if (auto_levels > 1 && image->levels == 1) {
@@ -2053,7 +2107,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             return;
         if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) == 0) return;    // ZTST NEVER: every pixel fails
     }
-    if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && Shuffle(s, call, c, frame_psm))
+    if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && g_own_buffer == ~0u && Shuffle(s, call, c, frame_psm))
         return;
     const u32 rows = std::max(1u, y1);
     // The registers of the primitive before, and nothing changed since: its
@@ -2130,6 +2184,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     timed.emplace(Section::GpuBridge);
     ps2gpu::GsDrawState state;
     state.fbp = Bits(c.frame, 0, 9);
+    if (state.fbp == g_own_buffer) state.fbp = kOwnFbp;
     state.fbw = std::max(1u, Bits(c.frame, 16, 6));
     state.psm = frame_psm;
     state.fbmsk = u32(c.frame >> 32);
@@ -2233,6 +2288,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             const u32 tex_fbw = Bits(c.tex0, 14, 6);
             for (u32 psm : candidates) {
                 u32 tex_fbp = tbp_blocks / 32;
+                if (tex_fbp == g_own_buffer) tex_fbp = kOwnFbp;
                 // Inside another target (Containing): that one, its rows lower.
                 if (s.primary && !s.owned.count(std::make_tuple(tex_fbp, tex_fbw, psm, false))) {
                     u32 offset = 0;
@@ -2863,7 +2919,7 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
         }
         CheckMaterial(s, call, checked);
     }
-    const bool own = !textured || s.scene_textures.count(material.image) || scene::FindImage(material.image);
+    const bool own = !textured || SceneImageKnown(s, material.image);
     static u64 without = 0;
     if (!own && ++without % 1000 == 1)
         std::fprintf(stderr, "[gpu] %llu 2D draws whose image is not known: the GS's texture drawn\n", (unsigned long long)without);
@@ -2887,6 +2943,10 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
    what the packet says in place. */
 bool DrawPass(const gs::Gs::NativeCall& call) {
     u32 at = scene::kPassHead;
+    struct Own {                        // (its registers name a place in memory: no draw before or after is this state's)
+        explicit Own(u32 word) { if (word) g_own_buffer = word - 1, ++g_mutations; }
+        ~Own() { if (g_own_buffer != ~0u) g_own_buffer = ~0u, ++g_mutations; }
+    } own(call.words[1]);
     static u64 generation = 0;
     static gs::Context context;
     for (u32 d = 0; d < call.words[5]; ++d) {

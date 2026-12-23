@@ -765,6 +765,7 @@ void Report(const Options& options, const std::string& outcome) {
     VuNativeReport();
     const std::string samples = SampleReport(std::getenv("PS2HOST_SAMPLE_TOP") ? std::atoi(std::getenv("PS2HOST_SAMPLE_TOP")) : 30);
     if (!samples.empty()) std::printf("%s", samples.c_str());
+    gs::SayCensus();
     if (!GpuShadowSummary().empty()) std::printf("%s\n", GpuShadowSummary().c_str());
     std::printf("kernel services used:\n");
     std::map<s32, u64> services = stats.syscalls;

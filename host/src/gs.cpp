@@ -296,6 +296,7 @@ void Gs::Apply(u32 address, u64 value) {
             trx_x_ = 0;
             trx_y_ = 0;
             trx_active_ = trxdir_ == 0;
+            if (trx_active_) CensusUpload(gif, bitbltbuf_, trxreg_);
             if (trace)
                 std::fprintf(trace_out, "[gs] transfer dir %u: src %X/%u psm %02X (%u,%u) -> dst %X/%u psm %02X (%u,%u), %ux%u\n",
                              unsigned(trxdir_), Bits(bitbltbuf_, 0, 14), Bits(bitbltbuf_, 16, 6), Bits(bitbltbuf_, 24, 6),
