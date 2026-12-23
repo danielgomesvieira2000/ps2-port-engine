@@ -158,6 +158,9 @@ void InstallMcserv();
 /* Signal an EE semaphore from the host (the IOP finishing a request); the
    running thread is not preempted. */
 void SignalSemaphore(u32 id);
+/* A semaphore's count (-1: there is none), for a port that takes it itself. */
+s32 SemaphoreCount(u32 id);
+void SetSemaphoreCount(u32 id, s32 count);
 /* Run the DMA-completion handlers registered for a channel, as its interrupt. */
 void RaiseDmac(u32 channel);
 /* A channel's transfer has completed: its interrupt is delivered at the running
@@ -872,6 +875,21 @@ void RaiseIntc(u32 cause);
    interrupts delivered meanwhile and who may run are the loop's (a scripted
    run counts the same); in real time the EE sleeps. Not from an interrupt. */
 void WaitForBlank(lifted::Context& c);
+/* One thread: a port whose game has no thread left but its own, and calls
+   the handlers of its interrupts itself, where it waits. While it is on, a
+   vertical blank and a DMA transfer's end interrupt nothing: they are kept,
+   for the port to take (TakeBlank, TakeDmaEnd) and call what they are for,
+   and a loop head only lets the time pass and the host do its part of a
+   frame. Turned off - by the port, or by the host when the program makes a
+   thread or a packet from the IOP comes - the interrupts are as ever, those
+   kept delivered first; it does not come on again. */
+void SetOneThread(bool on, const char* why);
+bool OneThread();
+bool TakeBlank();
+bool TakeDmaEnd(u32 channel);
+/* What to do at a loop head with many blanks kept (over kKeptBlanks): a loop
+   that waits where the port has no word (its address is given). */
+void SetOneThreadLost(void (*lost)(lifted::Context& c, u32 address));
 u32 IntcStat();
 void ClearIntcStat(u32 bits);
 /* Sound (audio.cpp): opened with --audio; the SPU2 hands it 16-bit stereo

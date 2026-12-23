@@ -537,6 +537,15 @@ void Override(u32 address, GuestFunction function, const char* name) {
     for (CachedCall& line : g_call_cache) line = CachedCall{};
 }
 
+GuestFunction FunctionAt(u32 address) {
+    const auto mine = g_overrides.find(address);
+    if (mine != g_overrides.end()) return mine->second.function;
+    const FunctionEntry* end = g_table + g_count;
+    const FunctionEntry* at = std::lower_bound(
+        g_table, end, address, [](const FunctionEntry& e, u32 a) { return e.address < a; });
+    return at != end && at->address == address ? at->function : nullptr;
+}
+
 bool Overridden(u32 address) { return g_overrides.count(address) != 0; }
 
 bool OverriddenInOverlay(const char* overlay, u32 address) {
