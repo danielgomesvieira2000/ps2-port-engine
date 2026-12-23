@@ -855,6 +855,11 @@ void AdvanceClock(u64 ns);
 void RaiseIntc(u32 cause);
 /* INTC_STAT: the causes raised (a frame's vertical blanks, RaiseIntc's), and
    clearing those written as 1 (threads.cpp). */
+/* The calling guest thread waits for the next vertical blank: what a loop that
+   polls INTC_STAT for it does, without the polls. The time that passes, the
+   interrupts delivered meanwhile and who may run are the loop's (a scripted
+   run counts the same); in real time the EE sleeps. Not from an interrupt. */
+void WaitForBlank(lifted::Context& c);
 u32 IntcStat();
 void ClearIntcStat(u32 bits);
 /* Sound (audio.cpp): opened with --audio; the SPU2 hands it 16-bit stereo

@@ -781,6 +781,15 @@ void WaitForGuestEvent() {
     if (s.vblank_due || s.timer_due) SpendBudget(s.current->context);
 }
 
+void WaitForBlank(lifted::Context& c) {
+    const u64 from = S().frames;
+    while (S().frames == from) {
+        WaitForGuestEvent();
+        c.budget = 0;
+        lifted::Tick(c, 0);                 // LoopHead: one slice in virtual time, what is due delivered
+    }
+}
+
 InterruptWait::InterruptWait() { g_interrupt_waits.fetch_add(1, std::memory_order_relaxed); }
 InterruptWait::~InterruptWait() { g_interrupt_waits.fetch_sub(1, std::memory_order_relaxed); }
 
