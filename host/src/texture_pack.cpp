@@ -17,6 +17,7 @@
 #include <deque>
 #include <filesystem>
 #include <list>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -785,6 +786,30 @@ Name NameOf(const gs::Memory& memory, u64 tex0, u64 clamp, u64 texa, const u32* 
     return name;
 }
 
+Name NameOf(const GameImage& image) {
+    const u32 psm = image.psm, w = 1u << image.log2_width, h = 1u << image.log2_height;
+    const u32 bits = psm == kCT32 || psm == kCT24 ? 32 : psm == kCT16 || psm == kCT16S ? 16 : psm == kT8 ? 8 : psm == kT4 ? 4 : 0;
+    if (!bits || image.log2_width > 10 || image.log2_height > 10 || !image.texels || (bits <= 8 && !image.colours) ||
+        image.bytes < std::size_t(w) * h * bits / 8)
+        return {};
+    // Put into a GS memory of its own, at 0, as wide as the game's own upload: the name reads its blocks as they lie there.
+    static thread_local gs::Memory memory;
+    const u32 bw = std::max(1u, w / 64);
+    std::vector<u32> row(w);
+    for (u32 y = 0; y < h; ++y) {
+        const u8* from = image.texels + std::size_t(y) * w * bits / 8;
+        for (u32 x = 0; x < w; ++x) {
+            if (bits == 32) std::memcpy(&row[x], from + 4 * x, 4);
+            else if (bits == 16) row[x] = u32(from[2 * x]) | u32(from[2 * x + 1]) << 8;
+            else if (bits == 8) row[x] = from[x];
+            else row[x] = (from[x / 2] >> (4 * (x & 1))) & 15;
+        }
+        memory.WriteRun(0, bw, 0, y, psm, row.data(), w);
+    }
+    const u64 tex0 = u64(bw) << 14 | u64(psm) << 20 | u64(image.log2_width) << 26 | u64(image.log2_height) << 30;
+    return NameOf(memory, tex0, image.clamp, image.texa, image.colours);
+}
+
 namespace {
 
 // ------------------------------------------------------------------ overrides
@@ -896,7 +921,18 @@ std::shared_ptr<const Image> Find(const Name& name, bool* pending) {
     }
     if (g_count == 0 || !g_enabled) return nullptr;
     Pack& pack = ThePack();
-    std::lock_guard<std::mutex> hold(pack.lock);
+    // PS2HOST_TEXTURE_PACK_WAIT=1 (a test's): a file waited for, so that two runs draw it from the same picture on.
+    static const bool wait = std::getenv("PS2HOST_TEXTURE_PACK_WAIT") != nullptr;
+    std::unique_lock<std::mutex> hold(pack.lock);
+    while (wait && !pack.kept.count(name) && !pack.failed.count(name) && pack.files.count(name)) {
+        if (pack.queued.insert(name).second) {
+            pack.queue.push_back(name);
+            pack.wake.notify_one();
+        }
+        hold.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        hold.lock();
+    }
     auto kept = pack.kept.find(name);
     if (kept != pack.kept.end()) {
         pack.lru.splice(pack.lru.begin(), pack.lru, kept->second.lru);
