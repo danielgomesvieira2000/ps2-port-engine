@@ -25,6 +25,7 @@
 #include "ps2host/disc.h"
 #include "ps2host/gs.h"
 #include "ps2host/gs_blend.h"
+#include "ps2host/iop_census.h"
 #include "ps2host/iop_vm.h"
 #include "ps2host/vif.h"
 #include "ps2host/vu.h"
@@ -736,6 +737,7 @@ void Report(const Options& options, const std::string& outcome) {
             std::printf("  %s\n", Describe(thread[i]).c_str());
     }
     std::printf("threads:\n%s%s", ThreadReport().c_str(), iop::Report().c_str());
+    iop_census::Report();
     if (!options.dump_ram.empty()) {
         if (std::FILE* f = std::fopen(options.dump_ram.c_str(), "wb")) {
             std::fwrite(GuestMemory().rdram(), 1, 32u << 20, f);

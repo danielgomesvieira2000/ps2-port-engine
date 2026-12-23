@@ -34,6 +34,7 @@
 
 #include "ps2host/disc.h"
 #include "ps2host/host.h"
+#include "ps2host/iop_census.h"
 #include "ps2host/iop_vm.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
@@ -150,6 +151,7 @@ std::vector<u8> LoadFile(u32 procedure, const std::vector<u8>& data) {
         const std::string path(begin, strnlen(begin, 252));
         const s32 id = next_id++;
         Loaded().push_back({NameFromPath(path), id});
+        iop_census::Count("modules loaded", path + (iop::RunsModule(path) ? " (interpreted)" : ""));
         if (iop::RunsModule(path)) return RunFromDisc(id, path, data);
         Note("module " + path, "IOP: module " + path + " loaded as " + std::to_string(id) +
                                    " (its services are the host's)");
@@ -172,6 +174,7 @@ std::vector<u8> LoadFile(u32 procedure, const std::vector<u8>& data) {
         }
         const s32 id = next_id++;
         Loaded().push_back({Lower(name), id});
+        iop_census::Count("modules loaded", name + (iop::RunsModule(name) ? " (interpreted)" : ""));
         if (iop::RunsModule(name)) {
             std::vector<u8> args;
             if (arg_length > 0 && data.size() >= 0x104 + std::size_t(arg_length))
@@ -230,5 +233,7 @@ void UseIopImage(const std::string& path) {
 }
 
 const char* IopRelease() { return g_version; }
+
+void NameIopModule(const std::string& name) { Loaded().push_back({Lower(name), 0x1000 + s32(Loaded().size())}); }
 
 }  // namespace ps2host

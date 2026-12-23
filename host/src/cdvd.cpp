@@ -138,7 +138,9 @@ std::vector<u8> CdInit(u32 /*procedure*/, const std::vector<u8>& /*data*/) { ret
 // Fast (FastDisc): an SSD's - the image is read in the time the RPC takes.
 // PS2HOST_DISC_SPEED=n: the drive n times as fast, for measuring what the
 // drive's time costs a loading screen.
-u64 ReadTimeNs(std::size_t bytes) {
+}  // namespace
+
+u64 DiscReadNs(std::size_t bytes) {
     constexpr u64 kSeekNs = 2000000, kBytesPerSecond = 3686400;
     static const double speed = [] {
         const char* text = std::getenv("PS2HOST_DISC_SPEED");
@@ -148,7 +150,7 @@ u64 ReadTimeNs(std::size_t bytes) {
     return u64(double(kSeekNs + u64(bytes) * 1000000000ull / kBytesPerSecond) / speed);
 }
 
-
+namespace {
 
 std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
     Memory& m = GuestMemory();
@@ -168,7 +170,7 @@ std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
             m.WriteBytes(buffer, bytes.data(), bytes.size());
             if (ends)
                 for (u32 k = 0; k < 16; ++k) m.Write(ends + k, 0, 1);
-            DelayRpcReply(ReadTimeNs(bytes.size()));
+            DelayRpcReply(DiscReadNs(bytes.size()));
             return Word(1);
         }
         case 13: {
@@ -187,7 +189,7 @@ std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
             Note("cd read iop " + std::to_string(lsn), text);
             if (!ok) return Word(0);
             m.WriteBytes(kIopRamBase + buffer, bytes.data(), size);
-            DelayRpcReply(ReadTimeNs(size));
+            DelayRpcReply(DiscReadNs(size));
             return Word(1);
         }
         case 14:
