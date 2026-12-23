@@ -111,18 +111,18 @@ bool g_path3_masked = false;
 void Path3(const u32* words, u32 count, u32 from) {
     // Behind what is still held, even unmasked: the GIF keeps PATH3 in order.
     if (g_path3_masked || !g_path3_held.empty()) g_path3_held.Push(words, count);
-    else GsWords(3, words, count, from);
+    else scene::DirectWords(words, count, from, 3);
 }
 
 /* The same from words `owner` keeps (VIF1's worker's copy): held, not copied. */
 void Path3Kept(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner) {
     if (g_path3_masked || !g_path3_held.empty()) g_path3_held.Push(words, count, std::move(owner));
-    else GsWords(3, words, count, from);
+    else scene::DirectWords(words, count, from, 3);
 }
 
 void ReleasePath3(bool all) {
     g_path3_held.ReleaseBlock(all, [](const u32* words, std::size_t count) {
-        GsWords(3, words, u32(count));
+        scene::DirectWords(words, u32(count), ~0u, 3);
     });
 }
 

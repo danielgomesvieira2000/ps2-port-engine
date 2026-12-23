@@ -34,6 +34,8 @@ constexpr std::uint32_t k2DHead = 5 + kMaterialWords + 1, kVertexWords = 7;
 /* The number of a material, the same material the same number; 0: no more to
    be had (65,535 of them) - leave the packet as it is. Any thread. */
 std::uint32_t MaterialNumber(const Material& material, bool late);
+/* What a number means; false: nothing. */
+bool MaterialOf(std::uint32_t number, Material* material);
 /* The same for a material whose image is another each time (Image::moving): one
    of kMoving numbers kept for these, taken in turn - what the number meant
    kMoving calls ago is forgotten. The EE's thread. */
@@ -74,8 +76,9 @@ constexpr std::uint64_t TagAsPass(std::uint64_t low, std::uint32_t own_buffer = 
     return (low & ~kTagBits) | kPassMagic << 32 | std::uint64_t(own_buffer & 0xFFFF) << 16;
 }
 
-/* A DIRECT's words on their way to the GS's path 2: the packets with a
-   material sent as native draws in their places, the rest as they are. */
-void DirectWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from);
+/* A DIRECT's words on their way to the GS's path 2 - or a GIF DMA's to its
+   path 3: the packets with a material sent as native draws in their places,
+   the rest as they are. */
+void DirectWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from, int path = 2);
 
 }  // namespace ps2host::scene
