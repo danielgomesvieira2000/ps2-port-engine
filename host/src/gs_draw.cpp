@@ -303,14 +303,37 @@ void Gs::Finish() const { const_cast<Gs*>(this)->FinishJobs(); }
    the packet came from), by its primitive and its state - primitives, packets
    and pixels (the box, within the scissor). Said every 600 pictures from
    PS2HOST_GS_CENSUS_FROM on. */
-static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex* v, u32 n, u64 uploaded) {
-    struct Row {
-        u64 prims = 0, packets = 0, last = ~0ull, first_frame = 0, last_frame = 0;
-        double pixels = 0;
-        std::set<u32> textures;
-    };
-    using Key = std::tuple<u32, u32, u32, u64, u64, u64, u64, u32>;
-    static std::map<Key, Row> rows;
+namespace {
+struct CensusRow {
+    u64 prims = 0, packets = 0, last = ~0ull, first_frame = 0, last_frame = 0;
+    double pixels = 0;
+    std::set<u32> textures;
+};
+using CensusKey = std::tuple<u32, u32, u32, u64, u64, u64, u64, u32>;
+std::map<CensusKey, CensusRow> g_census;
+}  // namespace
+
+void SayCensus() {
+    static const bool census = std::getenv("PS2HOST_GS_CENSUS") != nullptr;
+    if (!census) return;
+    const Gs& g = TheGs();
+    std::fprintf(stderr, "[census] === picture %llu\n", (unsigned long long)FrameNumber());
+    std::fprintf(stderr, "[census] sent into local memory: %llu quadwords; packets' tags: path 1 %llu, path 2 %llu, path 3 %llu\n",
+                 (unsigned long long)g.uploads(), (unsigned long long)g.gif.tags[1], (unsigned long long)g.gif.tags[2],
+                 (unsigned long long)g.gif.tags[3]);
+    for (const auto& [k, row] : g_census) {
+        const auto& [path, by, p, frame, alpha, test, zmsk, psm] = k;
+        std::fprintf(stderr, "[census] path %u who %08X prim %03X frame %llX alpha %llX test %llX zmsk %u psm %u: %llu packets, %llu "
+                     "prims, %.0f px, pictures %llu-%llu, textures", unsigned(path), unsigned(by), unsigned(p), (unsigned long long)frame,
+                     (unsigned long long)alpha, (unsigned long long)test, unsigned(zmsk), unsigned(psm), (unsigned long long)row.packets,
+                     (unsigned long long)row.prims, row.pixels, (unsigned long long)row.first_frame, (unsigned long long)row.last_frame);
+        int shown = 0;
+        for (u32 t : row.textures) if (++shown <= 6) std::fprintf(stderr, " %X", unsigned(t));
+        std::fprintf(stderr, " (%zu)\n", row.textures.size());
+    }
+}
+
+static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex* v, u32 n) {
     static u64 from = [] { const char* e = std::getenv("PS2HOST_GS_CENSUS_FROM"); return e ? u64(std::atoll(e)) : 0ull; }();
     static u64 said = 0;
     const u64 now = FrameNumber();
@@ -319,7 +342,7 @@ static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex
     const u32 who = gif.tag_path == 1 ? gif.tag_source
                     : magic == 0x1555 ? 0xF0000000u | (u32(gif.tag >> 16) & 0xFFFF) : gif.tag_source & ~0xFFFFu;
     const u32 tex = (prim >> 4) & 1 ? Bits(c.tex0, 0, 14) : 0;
-    Row& r = rows[Key{gif.tag_path, who, u32(prim & 0x7FF), c.frame, (prim >> 6) & 1 ? c.alpha : 0, c.test,
+    CensusRow& r = g_census[CensusKey{gif.tag_path, who, u32(prim & 0x7FF), c.frame, (prim >> 6) & 1 ? c.alpha : 0, c.test,
                       Bits(c.zbuf, 32, 1), (prim >> 4) & 1 ? Bits(c.tex0, 20, 6) : 99u}];
     if (!r.prims) r.first_frame = now;
     r.last_frame = now;
@@ -338,26 +361,9 @@ static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex
     const u32 type = u32(prim & 7);
     if (x1 > x0 && y1 > y0) r.pixels += double(x1 - x0) * (y1 - y0) * (type >= 3 && type <= 5 ? 0.5 : 1.0);
     if (!said) said = now;
-    static const auto say = [](u64 now, u64 uploaded) {
-    std::fprintf(stderr, "[census] === picture %llu\n", (unsigned long long)now);
-    std::fprintf(stderr, "[census] sent into local memory: %llu quadwords\n", (unsigned long long)uploaded);
-    for (const auto& [k, row] : rows) {
-        const auto& [path, by, p, frame, alpha, test, zmsk, psm] = k;
-        std::fprintf(stderr, "[census] path %u who %08X prim %03X frame %llX alpha %llX test %llX zmsk %u psm %u: %llu packets, %llu "
-                     "prims, %.0f px, pictures %llu-%llu, textures", unsigned(path), unsigned(by), unsigned(p), (unsigned long long)frame,
-                     (unsigned long long)alpha, (unsigned long long)test, unsigned(zmsk), unsigned(psm), (unsigned long long)row.packets,
-                     (unsigned long long)row.prims, row.pixels, (unsigned long long)row.first_frame, (unsigned long long)row.last_frame);
-        int shown = 0;
-        for (u32 t : row.textures) if (++shown <= 6) std::fprintf(stderr, " %X", unsigned(t));
-        std::fprintf(stderr, " (%zu)\n", row.textures.size());
-    }
-    };
-    // (and once more as the program ends: a picture nothing is left in says nothing)
-    static const int at_end = std::atexit([] { say(FrameNumber(), TheGs().uploads()); });
-    (void)at_end;
     if (now < said + 600) return;
     said = now;
-    say(now, uploaded);
+    SayCensus();
 }
 
 void Gs::Draw() {
@@ -370,7 +376,7 @@ void Gs::Draw() {
         return;
     }
     static const bool census = std::getenv("PS2HOST_GS_CENSUS") != nullptr;
-    if (census) Census(Prim(), Ctx(), gif, queue_, queued_, uploads_);
+    if (census) Census(Prim(), Ctx(), gif, queue_, queued_);
     if (rasterize) timed.emplace(Section::GsDraw);
     // The software rasteriser's state; without it (--gpu), made only if the
     // texture is decoded from it - a few thousand of 73 million primitives.

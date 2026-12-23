@@ -406,6 +406,9 @@ namespace detail {
 extern Gs* g_the_gs;
 Gs& MakeGs();
 }  // namespace detail
+/* PS2HOST_GS_CENSUS=1: what the GS still draws from packets, said now (a run's end; and every 600 pictures). */
+void SayCensus();
+
 inline Gs& TheGs() {
     Gs* gs = detail::g_the_gs;
     return gs ? *gs : detail::MakeGs();
