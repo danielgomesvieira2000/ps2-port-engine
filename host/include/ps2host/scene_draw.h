@@ -13,6 +13,8 @@
 #include <memory>
 #include <vector>
 
+#include "ps2host/texture_pack.h"
+
 namespace ps2host::scene {
 
 /* An image as it is sampled: RGBA (alpha as the GS has it: 0x80 is 1.0), its
@@ -25,7 +27,16 @@ struct Image {
     std::vector<std::uint32_t> rgba;        // width x (the levels' heights in all)
     bool moving = false;            // a movie's: one of a row of pictures, each drawn for a moment and then the next (kMoving)
     bool own_size = false;          // laid over the material's 2^n x 2^m texels whatever its own size (finer than they)
+    /* Its name in a texture pack (texture_pack.h: NameOf(GameImage)), if the port made one: drawn as the pack's
+       replacement, where it has one. Images of the same pixels with two names need two keys. bits 0: none. */
+    texture_pack::Name pack;
 };
+/* Whether images should have their pack names: a pack is there, on or off, or something else to replace them. */
+bool ImagesWantNames();
+/* `image`'s name made from the game's own bytes, if ImagesWantNames - after its key, before PutImage: the key gets the
+   bytes' too, as a pack names the bytes and not the pixels. (Its palette as the game stores it: `palette`, or null.)
+   An image it cannot name keeps bits 0, and the game's own look. */
+void NameImage(Image* image, const texture_pack::GameImage& game, const std::uint8_t* palette, std::size_t palette_bytes);
 /* How many of a moving picture's last images are kept, here and by the
    renderer: a list drawn again between two steps names one of the last few.
    One the renderer has not come to yet is kept whatever its age (a first
