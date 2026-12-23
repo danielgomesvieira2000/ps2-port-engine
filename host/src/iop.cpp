@@ -135,6 +135,45 @@ std::string ServerName(u32 sid) {
     return Hex(sid) + (*name ? std::string(" ") + name : std::string());
 }
 
+// Where a server of the host's pretends to live, given one when first bound.
+u32 ServerAddress(u32 sid) {
+    Iop& iop = I();
+    u32& server = iop.servers[sid];
+    if (!server) server = kServerBase + 0x400 * u32(iop.servers.size());
+    return server;
+}
+
+// A call to a server of the host's: what it returns written to the EE.
+void Answer(const char* counted, u32 server, u32 procedure, const std::vector<u8>& data, u32 receive, u32 receive_size) {
+    Iop& iop = I();
+    u32 sid = 0;
+    for (const auto& [id, address] : iop.servers)
+        if (address == server) sid = id;
+    if (iop_census::On())
+        iop_census::Count(counted, ServerName(sid) + " procedure " + Hex(procedure), data.size() + receive_size);
+    std::vector<u8> reply;
+    auto implemented = Servers().find(sid);
+    if (implemented != Servers().end()) {
+        reply = implemented->second(procedure, data);
+    } else {
+        // Who called: the library function behind the RPC, for naming it.
+        std::string callers;
+        const std::vector<u32>& calls = CurrentCalls();
+        for (std::size_t i = calls.size() > 4 ? calls.size() - 4 : 0; i < calls.size(); ++i)
+            callers += " " + Hex(calls[i]);
+        Note("call " + Hex(sid) + " " + std::to_string(procedure),
+             "SIF: call to IOP server " + Hex(sid) + ", procedure " +
+             std::to_string(procedure) + ", " + std::to_string(data.size()) +
+             " bytes sent (no host implementation: answered with zeros); from" + callers);
+    }
+    Memory& m = GuestMemory();
+    if (receive && receive_size) {
+        std::vector<u8> answer(receive_size, 0);
+        std::memcpy(answer.data(), reply.data(), std::min<std::size_t>(reply.size(), receive_size));
+        m.WriteBytes(receive, answer.data(), answer.size());
+    }
+}
+
 void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
     Iop& iop = I();
     const u32 command = Word(packet, 8);
@@ -174,8 +213,7 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
                 QueueEnd(packet, kRpcBind, vm_server, buffer, cbuffer);
                 return;
             }
-            u32& server = iop.servers[sid];
-            if (!server) server = kServerBase + 0x400 * u32(iop.servers.size());
+            const u32 server = ServerAddress(sid);
             Note("bind " + Hex(sid), "SIF: bound to IOP server " + Hex(sid) +
                  (Servers().count(sid) ? "" : " (no host implementation yet)"));
             QueueEnd(packet, kRpcBind, server, server + 0x100, server + 0x200);
@@ -192,32 +230,7 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
                 iop::RpcCall(server, procedure, Word(packet, 36), receive, receive_size, packet);
                 return;
             }
-            u32 sid = 0;
-            for (const auto& [id, address] : iop.servers)
-                if (address == server) sid = id;
-            if (iop_census::On())
-                iop_census::Count("RPC calls", ServerName(sid) + " procedure " + Hex(procedure), data.size() + receive_size);
-            std::vector<u8> reply;
-            auto implemented = Servers().find(sid);
-            if (implemented != Servers().end()) {
-                reply = implemented->second(procedure, data);
-            } else {
-                // Who called: the library function behind the RPC, for naming it.
-                std::string callers;
-                const std::vector<u32>& calls = CurrentCalls();
-                for (std::size_t i = calls.size() > 4 ? calls.size() - 4 : 0; i < calls.size(); ++i)
-                    callers += " " + Hex(calls[i]);
-                Note("call " + Hex(sid) + " " + std::to_string(procedure),
-                     "SIF: call to IOP server " + Hex(sid) + ", procedure " +
-                     std::to_string(procedure) + ", " + std::to_string(data.size()) +
-                     " bytes sent (no host implementation: answered with zeros); from" + callers);
-            }
-            Memory& m = GuestMemory();
-            if (receive && receive_size) {
-                std::vector<u8> answer(receive_size, 0);
-                std::memcpy(answer.data(), reply.data(), std::min<std::size_t>(reply.size(), receive_size));
-                m.WriteBytes(receive, answer.data(), answer.size());
-            }
+            Answer("RPC calls", server, procedure, data, receive, receive_size);
             QueueEnd(packet, kRpcCall, server, server + 0x100, server + 0x200);
             return;
         }
@@ -241,6 +254,18 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
 }  // namespace
 
 void RegisterRpcServer(u32 sid, RpcServer server) { Servers()[sid] = std::move(server); }
+
+u32 BoundRpcServer(u32 sid) {
+    u32 server = 0, buffer = 0, cbuffer = 0;
+    if (iop::RpcServer(sid, &server, &buffer, &cbuffer)) return 0;
+    if (iop_census::On()) iop_census::Count("servers bound without the SIF", ServerName(sid));
+    return ServerAddress(sid);
+}
+
+void AnswerRpc(u32 server, u32 procedure, const std::vector<u8>& data, u32 receive, u32 receive_size) {
+    Answer("calls answered without the SIF", server, procedure, data, receive, receive_size);
+    I().next_delay_ns = 0;
+}
 
 // SifSetDma: the transfers the EE queues for the IOP. A command packet is the
 // one that starts with a header naming a SIF command; a transfer before it in
