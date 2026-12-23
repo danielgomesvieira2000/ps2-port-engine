@@ -226,7 +226,9 @@ def generate(game) -> str:
                     if f["size"] and f["addr"] not in set(addresses)]
     out = game.path(os.path.join(game.build, "port", "generated"))
     os.makedirs(out, exist_ok=True)
+    # What runs found: this folder's own, and the game's kept list, which a fresh clone has too.
     pairs = discovered_pairs(game.path(os.path.join(game.build, "port", "discovered.txt")))
+    pairs |= discovered_pairs(game.path(os.path.join("config", "discovered.txt")))
     # Code found in an overlay's range is the overlay's to translate.
     ranges = [r for relative in game.overlays
               for r in game_config.load(game.path(relative)).code_ranges]

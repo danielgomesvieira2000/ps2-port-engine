@@ -84,15 +84,16 @@ std::filesystem::path g_here;      // ...beside the game, with the player's file
 
 #ifdef PS2HOST_GAME_EXECUTABLE
 /* Whether `path` is an image of the game's disc: the executable it boots is
-   the one the port was translated from (game.json's). */
-bool IsGameDisc(const std::string& path) {
+   the one the port was translated from (game.json's) - or of its second
+   disc, another game's the port plays parts of (game.json's "second_disc"). */
+bool IsGameDisc(const std::string& path, const char* executable = PS2HOST_GAME_EXECUTABLE) {
     ps2host::Disc disc;
     if (!disc.Open(path)) return false;
     std::string boot = disc.BootPath();
     const std::size_t semicolon = boot.find(';');
     if (semicolon != std::string::npos) boot.resize(semicolon);
     while (!boot.empty() && (boot[0] == '\\' || boot[0] == '/')) boot.erase(0, 1);
-    return _stricmp(boot.c_str(), PS2HOST_GAME_EXECUTABLE) == 0;
+    return _stricmp(boot.c_str(), executable) == 0;
 }
 
 #ifdef __ANDROID__
@@ -127,22 +128,23 @@ std::string PickDisc(const std::string& rejected) {
 }
 #elif defined(_WIN32)
 /* The player's disc image, from a file dialog; "" if they cancel. */
-std::string PickDisc() {
+std::string PickDisc(const std::string& name) {
     char file[MAX_PATH] = {};
+    const std::string title = "Choose your " + name + " disc image";
     OPENFILENAMEA dialog = {};
     dialog.lStructSize = sizeof dialog;
     dialog.lpstrFilter = "Disc images (*.iso; *.cue; *.bin)\0*.iso;*.cue;*.bin\0All files (*.*)\0*.*\0";
     dialog.lpstrFile = file;
     dialog.nMaxFile = MAX_PATH;
-    dialog.lpstrTitle = "Choose your " PS2HOST_GAME_NAME " disc image";
+    dialog.lpstrTitle = title.c_str();
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
     return GetOpenFileNameA(&dialog) ? std::string(file) : std::string();
 }
 #elif defined(__linux__)
 /* The player's disc image, from the desktop's file dialog (zenity, GNOME's
    and most desktops'; kdialog, KDE's); "" if they cancel or there is none. */
-std::string PickDisc() {
-    const std::string title = "Choose your " PS2HOST_GAME_NAME " disc image";
+std::string PickDisc(const std::string& name) {
+    const std::string title = "Choose your " + name + " disc image";
     const std::string commands[] = {
         "zenity --file-selection --title=\"" + title + "\" --file-filter=\"Disc images | *.iso *.ISO *.cue *.CUE *.bin *.BIN\" 2>/dev/null",
         "kdialog --getopenfilename \"$HOME\" \"*.iso *.cue *.bin|Disc images\" --title \"" + title + "\" 2>/dev/null",
@@ -159,10 +161,9 @@ std::string PickDisc() {
         while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
         return path;
     }
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, PS2HOST_GAME_NAME,
-                             "Put an image of your " PS2HOST_GAME_NAME " disc (.iso, or .cue with its .bin) in the "
-                             "folder beside this program, or start it with --disc <image>.",
-                             nullptr);
+    const std::string text = "Put an image of your " + name + " disc (.iso, or .cue with its .bin) in the "
+                             "folder beside this program, or start it with --disc <image>.";
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, PS2HOST_GAME_NAME, text.c_str(), nullptr);
     return {};
 }
 
@@ -250,6 +251,50 @@ std::vector<std::string> AndroidPlayArguments(const char* self, const std::strin
 }
 #endif
 
+#if defined(PS2HOST_GAME_EXECUTABLE) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
+/* A disc image the settings name under `key`; none yet, or gone: one lying in
+   `folders`, taken without asking; else asked for until it is the right one,
+   or "" when the player gives up. */
+std::string ChooseDisc(const char* key, const std::string& name, const char* executable,
+                       const std::vector<std::filesystem::path>& folders) {
+    std::string disc = ps2host::Setting(key);
+    std::error_code missing;
+    bool found = IsGameDisc(disc, executable);
+    for (const std::filesystem::path& folder : folders) {
+        if (found) break;
+        for (const auto& entry : std::filesystem::directory_iterator(folder, missing)) {
+            std::string ext = entry.path().extension().string();
+            for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
+            if ((ext == ".iso" || ext == ".bin" || ext == ".cue") && IsGameDisc(entry.path().string(), executable)) {
+                disc = entry.path().string();
+                found = true;
+                break;
+            }
+        }
+    }
+    while (!found) {
+#ifdef _WIN32
+        const bool there = !disc.empty() && GetFileAttributesA(disc.c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+        const bool there = !disc.empty() && std::filesystem::exists(disc, missing);
+#endif
+        if (there) {
+            const std::string text = "This is not an image of the " + name + " disc (" + executable + "):\n\n" + disc;
+#ifdef _WIN32
+            MessageBoxA(nullptr, text.c_str(), PS2HOST_GAME_NAME, MB_OK | MB_ICONWARNING);
+#else
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, PS2HOST_GAME_NAME, text.c_str(), nullptr);
+#endif
+        }
+        disc = PickDisc(name);
+        if (disc.empty()) return {};
+        found = IsGameDisc(disc, executable);
+    }
+    if (disc != ps2host::Setting(key)) ps2host::SetSetting(key, disc);
+    return disc;
+}
+#endif
+
 /* Started without arguments - from Explorer, a shortcut - the port plays its
    game from the player's own disc image: the one chosen before (kept in the
    PC settings, beside the executable), or asked for and checked to be the
@@ -269,40 +314,13 @@ std::vector<std::string> PlayArguments(const char* self) {
     const std::filesystem::path here = PlayerFolder(program);
 #endif
     ps2host::LoadSettings((here / "pc_settings.ini").string());     // where --memcard puts them
-    std::string disc = ps2host::Setting("disc");
-    // None chosen yet, or gone: an image of the game's disc beside the
-    // executable is taken without asking.
-    if (!IsGameDisc(disc)) {
-        std::error_code missing;
-        for (const auto& entry : std::filesystem::directory_iterator(here, missing)) {
-            std::string ext = entry.path().extension().string();
-            for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
-            if ((ext == ".iso" || ext == ".bin" || ext == ".cue") && IsGameDisc(entry.path().string())) {
-                disc = entry.path().string();
-                break;
-            }
-        }
-    }
-    while (!IsGameDisc(disc)) {
-#ifdef _WIN32
-        const bool there = !disc.empty() && GetFileAttributesA(disc.c_str()) != INVALID_FILE_ATTRIBUTES;
-#else
-        std::error_code missing;
-        const bool there = !disc.empty() && std::filesystem::exists(disc, missing);
+    const std::string disc = ChooseDisc("disc", PS2HOST_GAME_NAME, PS2HOST_GAME_EXECUTABLE, {here});
+    if (disc.empty()) return {};
+#ifdef PS2HOST_SECOND_EXECUTABLE
+    // The port plays parts of another game: its disc is needed as well.
+    if (ChooseDisc("disc2", PS2HOST_SECOND_NAME, PS2HOST_SECOND_EXECUTABLE,
+                   {here, std::filesystem::path(disc).parent_path()}).empty()) return {};
 #endif
-        if (there) {
-            const std::string text = "This is not an image of the " PS2HOST_GAME_NAME " disc "
-                                     "(" PS2HOST_GAME_EXECUTABLE "):\n\n" + disc;
-#ifdef _WIN32
-            MessageBoxA(nullptr, text.c_str(), PS2HOST_GAME_NAME, MB_OK | MB_ICONWARNING);
-#else
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, PS2HOST_GAME_NAME, text.c_str(), nullptr);
-#endif
-        }
-        disc = PickDisc();
-        if (disc.empty()) return {};
-    }
-    if (disc != ps2host::Setting("disc")) ps2host::SetSetting("disc", disc);
     // No terminal to read: what the run says goes to a log beside it. Opened
     // once, shared (fopen's would lock the file to one stream), and given to
     // both: their lines in the order they were written.

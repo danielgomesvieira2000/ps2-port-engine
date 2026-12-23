@@ -371,6 +371,14 @@ function(ps2_add_port target)
                                                      PS2HOST_GAME_VERSION="${game_version}"
                                                      PS2HOST_GAME_EXECUTABLE="${game_executable}"
                                                      PS2HOST_GAME_TARGET="${target}")
+        # Another game's disc the port plays parts of, needed at the start too
+        # ("second_disc": {"name", "executable"}).
+        string(JSON second_name ERROR_VARIABLE no_second GET ${game_json} second_disc name)
+        if(NOT no_second)
+            string(JSON second_executable GET ${game_json} second_disc executable)
+            target_compile_definitions(${target} PRIVATE PS2HOST_SECOND_NAME="${second_name}"
+                                                         PS2HOST_SECOND_EXECUTABLE="${second_executable}")
+        endif()
         if(WIN32)
             target_link_libraries(${target} PRIVATE comdlg32)
         endif()
