@@ -1245,6 +1245,7 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
         // polls its replies with an alarm that re-arms itself (iSetAlarm): taken
         // for a release, it returned 0 as the new alarm and the polling stopped.
         case 0xFC: case -0xFC: case -0xFE: {         // SetAlarm / iSetAlarm(time, callback, common)
+            if (s.one_thread) SetOneThread(false, "an alarm set");
             // time is in horizontal blanks: 262.5 a field, NTSC.
             const u32 time = a0 & 0xFFFF;
             std::lock_guard<std::mutex> hold(s.alarms_lock);
