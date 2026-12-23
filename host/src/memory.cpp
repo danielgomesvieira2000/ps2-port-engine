@@ -74,6 +74,7 @@ u8* Memory::Translate(u32 address, u32 size) {
         case kVuMemoryBase >> 24: return in(kVuMemoryBase, kVuMemorySize, vu_memory_);
         case kGsRegisterBase >> 24: return in(kGsRegisterBase, kGsRegisterSize, gs_registers_);
         case 0x1C: case 0x1D: return in(kIopRamBase, kIopRamSize, iop_ram_);
+        case kPortDataBase >> 24: return port_data_.empty() ? nullptr : in(kPortDataBase, kPortDataSize, port_data_);
         case 0x1F: return in(kBiosBase, kBiosSize, bios_);
         default: return nullptr;
     }

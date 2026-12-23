@@ -10,6 +10,8 @@
  *   GS registers 8 KB at 0x12000000, the GS's privileged registers
  *   IOP RAM      2 MB at 0x1C000000, the I/O processor's memory as the EE sees it
  *   BIOS         4 MB at 0x1FC00000, read-only and zero unless supplied
+ *   the port's   16 MB at 0x18000000, no part of the machine: data a port keeps
+ *                for code it brings of its own (MapPortData; nothing until then)
  *
  * Everything else faults. Register windows are plain memory by default; a
  * Device can claim a register to give reads and writes their hardware meaning
@@ -35,6 +37,7 @@ constexpr u32 kVuMemoryBase = 0x11000000u, kVuMemorySize = 64u << 10;
 constexpr u32 kGsRegisterBase = 0x12000000u, kGsRegisterSize = 8u << 10;
 constexpr u32 kIopRamBase = 0x1C000000u, kIopRamSize = 2u << 20;
 constexpr u32 kBiosBase = 0x1FC00000u, kBiosSize = 4u << 20;
+constexpr u32 kPortDataBase = 0x18000000u, kPortDataSize = 16u << 20;
 
 /* A guest access that hits no memory. */
 struct MemoryFault {
@@ -45,6 +48,9 @@ struct MemoryFault {
 class Memory {
 public:
     Memory();
+
+    /* The port's own window made (zeroes); once is enough. */
+    void MapPortData() { port_data_.resize(kPortDataSize); }
 
     /* Where `size` bytes at `address` live, or null if they span no memory. */
     u8* Translate(u32 address, u32 size);
@@ -83,7 +89,7 @@ public:
     std::map<u32, u64> RegisterCounts(bool written) const;
 
 private:
-    std::vector<u8> rdram_, scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_;
+    std::vector<u8> rdram_, scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_, port_data_;
     std::vector<ReadHook> read_hooks_;      /* per register word, both windows */
     std::vector<WriteHook> write_hooks_;
     std::vector<u64> read_counts_, write_counts_;   /* per register word, as the hooks */
