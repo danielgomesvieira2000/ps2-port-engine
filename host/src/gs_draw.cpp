@@ -311,6 +311,8 @@ struct CensusRow {
 };
 using CensusKey = std::tuple<u32, u32, u32, u64, u64, u64, u64, u32>;
 std::map<CensusKey, CensusRow> g_census;
+// The images sent into local memory: by path, the page they came from (1 MB), the block they go to and their format.
+std::map<std::tuple<u32, u32, u32, u32>, std::pair<u64, u64>> g_census_uploads;     // images, bytes
 }  // namespace
 
 void SayCensus() {
@@ -331,6 +333,21 @@ void SayCensus() {
         for (u32 t : row.textures) if (++shown <= 6) std::fprintf(stderr, " %X", unsigned(t));
         std::fprintf(stderr, " (%zu)\n", row.textures.size());
     }
+    for (const auto& [k, row] : g_census_uploads)
+        if (row.second >= 1 << 20)
+            std::fprintf(stderr, "[census] uploads path %u from %08X to blocks %04X psm %02X: %llu images, %llu KB\n", std::get<0>(k),
+                         std::get<1>(k), std::get<2>(k), std::get<3>(k), (unsigned long long)row.first, (unsigned long long)row.second >> 10);
+}
+
+void CensusUpload(const GifState& gif, u64 bitbltbuf, u64 trxreg) {
+    static const bool census = std::getenv("PS2HOST_GS_CENSUS") != nullptr;
+    if (!census) return;
+    const u32 psm = Bits(bitbltbuf, 56, 6);
+    const u32 bits = psm == PSMT8 || psm == PSMT8H ? 8 : psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH ? 4
+                     : psm == PSMCT24 ? 24 : psm == PSMCT16 || psm == PSMCT16S ? 16 : 32;
+    auto& row = g_census_uploads[{gif.tag_path, gif.tag_source & ~0xFFFFFu, Bits(bitbltbuf, 32, 14) & ~0x1FFu, psm}];
+    ++row.first;
+    row.second += u64(Bits(trxreg, 0, 12)) * Bits(trxreg, 32, 12) * bits / 8;
 }
 
 static void Census(u64 prim, const Context& c, const GifState& gif, const Vertex* v, u32 n) {

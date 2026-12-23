@@ -408,6 +408,8 @@ Gs& MakeGs();
 }  // namespace detail
 /* PS2HOST_GS_CENSUS=1: what the GS still draws from packets, said now (a run's end; and every 600 pictures). */
 void SayCensus();
+/* An image about to be sent into local memory (HOST to LOCAL), for that count. */
+void CensusUpload(const GifState& gif, u64 bitbltbuf, u64 trxreg);
 
 inline Gs& TheGs() {
     Gs* gs = detail::g_the_gs;
