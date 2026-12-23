@@ -8,6 +8,7 @@
  * a game is seen to reach them.
  */
 
+#include <array>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -72,30 +73,36 @@ std::vector<u8> SearchFile(u32 /*procedure*/, const std::vector<u8>& data) {
 
 u8 Bcd(int value) { return u8(((value / 10) << 4) | (value % 10)); }
 
+}  // namespace
+
+// With --virtual-time the clock starts at a fixed date and follows the virtual
+// clock: games seed their random choices from it (Burnout 3 its EA Trax
+// playlist), and a scripted run must repeat.
+std::array<u8, 8> DiscClock() {
+    std::tm local{};
+    if (VirtualClock()) {
+        const std::time_t start = 1094558400;   // 2004-09-07 12:00:00 UTC, Burnout 3's release
+        const std::time_t now = start + std::time_t(ClockNs() / 1000000000ull);
+        gmtime_s(&local, &now);
+    } else {
+        const std::time_t now = std::time(nullptr);
+        localtime_s(&local, &now);
+    }
+    return {0, Bcd(local.tm_sec), Bcd(local.tm_min), Bcd(local.tm_hour), 0,
+            Bcd(local.tm_mday), Bcd(local.tm_mon + 1), Bcd(local.tm_year % 100)};
+}
+
+namespace {
+
 // S-commands (server 0x80000593): the procedure is the command; each answers a
 // result word, 1 for success, and the command's data after it. Read from the
 // game's wrappers, each of which names its command and reply size.
 std::vector<u8> SCommand(u32 procedure, const std::vector<u8>& /*data*/) {
     switch (procedure) {
         case 0x01: {                                    // sceCdReadClock: result, sceCdCLOCK
-            // With --virtual-time the clock starts at a fixed date and follows
-            // the virtual clock: games seed their random choices from it
-            // (Burnout 3 its EA Trax playlist), and a scripted run must repeat.
-            std::tm local{};
-            if (VirtualClock()) {
-                const std::time_t start = 1094558400;   // 2004-09-07 12:00:00 UTC, Burnout 3's release
-                const std::time_t now = start + std::time_t(ClockNs() / 1000000000ull);
-                gmtime_s(&local, &now);
-            } else {
-                const std::time_t now = std::time(nullptr);
-                localtime_s(&local, &now);
-            }
             std::vector<u8> reply = Word(1);
-            // sceCdCLOCK { stat, second, minute, hour, pad, day, month, year }, BCD
-            const u8 clock[8] = {0, Bcd(local.tm_sec), Bcd(local.tm_min), Bcd(local.tm_hour), 0,
-                                 Bcd(local.tm_mday), Bcd(local.tm_mon + 1),
-                                 Bcd(local.tm_year % 100)};
-            reply.insert(reply.end(), clock, clock + 8);
+            const std::array<u8, 8> clock = DiscClock();
+            reply.insert(reply.end(), clock.begin(), clock.end());
             return reply;
         }
         case 0x03:                                      // sceCdGetDiskType
