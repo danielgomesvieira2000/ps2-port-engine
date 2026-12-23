@@ -168,6 +168,7 @@ void ApplySdkPatterns(u32 start, u32 end);
 /* Whether an override (the host's or the game's) replaces the function at
    `address`. */
 bool Overridden(u32 address);
+bool OverriddenInOverlay(const char* overlay, u32 address);
 
 /* The EE kernel: lifted::Syscall's implementation (kernel.cpp). */
 void KernelSyscall(lifted::Context& c);

@@ -537,6 +537,10 @@ void Override(u32 address, GuestFunction function, const char* name) {
 
 bool Overridden(u32 address) { return g_overrides.count(address) != 0; }
 
+bool OverriddenInOverlay(const char* overlay, u32 address) {
+    return g_overlay_overrides.count({overlay, address}) != 0;
+}
+
 void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function, const char* name) {
     g_overlay_overrides[{overlay, address}] = FunctionEntry{address, function, name, 0};
     for (CachedCall& line : g_call_cache) line = CachedCall{};
