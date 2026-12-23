@@ -234,4 +234,6 @@ void UseIopImage(const std::string& path) {
 
 const char* IopRelease() { return g_version; }
 
+void NameIopModule(const std::string& name) { Loaded().push_back({Lower(name), 0x1000 + s32(Loaded().size())}); }
+
 }  // namespace ps2host

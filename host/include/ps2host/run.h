@@ -148,6 +148,9 @@ const char* IopRelease();
 /* The IOP rebooted with a replacement image from the disc (IOPRPnnn.IMG):
    the releases of its modules - loadfile's answers its version check. */
 void UseIopImage(const std::string& path);
+/* A module a port loads nothing for, still found by its name
+   (sceSifSearchModuleByName). */
+void NameIopModule(const std::string& name);
 void InstallDbc();
 void InstallIopHeap();
 /* libmc's memory card server (mcserv.cpp) over --memcard's directory. */
