@@ -81,4 +81,16 @@ constexpr std::uint64_t TagAsPass(std::uint64_t low, std::uint32_t own_buffer = 
    the rest as they are. */
 void DirectWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from, int path = 2);
 
+/* The same with no word left to the GIF: a packet that writes registers alone
+   goes as those writes (kPayloadRegisters), set by the GS as they are.
+   Only for words Own says are such; an image among them is left out. */
+void OwnWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from, int path = 2);
+/* Whether every packet in the words is a native draw, a pass or register
+   writes, each whole. `images`: a transfer into the GS's memory may be there
+   too (what draws from it does not draw from there). */
+bool Own(const std::uint32_t* words, std::uint32_t count, bool images);
+/* Register writes: [0] the flag, then for each its address and its value's
+   two halves. */
+constexpr std::uint32_t kPayloadRegisters = 0x10000;
+
 }  // namespace ps2host::scene

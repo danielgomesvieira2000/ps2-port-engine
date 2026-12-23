@@ -275,6 +275,8 @@ std::shared_ptr<ChainCopy> NewChainCopy() {
 // The words copied for VIF1's worker (Walk), for the frames line.
 u64 g_chain_words = 0;
 std::function<void(Vif1Chain&)> g_vif1_filter;     // SetVif1ChainFilter
+std::function<void(u32, const u32*, u32, u32)> g_dma_watch;     // SetDmaWatch
+std::function<bool(u32, DmaRegisters&, std::function<void()>*)> g_dma_taker;     // SetDmaTaker
 
 // Walks a started transfer and leaves the registers as it would; returns a
 // note (when `describe`: a transfer is noted only the first time).
@@ -295,9 +297,17 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
     // With VIF1's worker, VIF1's and the GIF's words are copied as the chain
     // is walked and handed to it in a command (the transfer ends here, as on
     // the console its data is taken).
-    const bool queued = Vif1Async() && (ch.base == 0x10009000u || ch.base == 0x1000A000u);
-    auto copy = queued ? NewChainCopy() : nullptr;
-    if (queued)
+    const bool graphics = ch.base == 0x10009000u || ch.base == 0x1000A000u;
+    const bool queued = Vif1Async() && graphics;
+    std::function<void()> own;
+    bool taken = false;
+    if (g_dma_taker && graphics) {
+        DmaRegisters regs{state.chcr, state.madr, state.qwc, state.tadr};
+        taken = g_dma_taker(ch.base, regs, &own);
+        if (taken) state.chcr = regs.chcr, state.madr = regs.madr, state.qwc = regs.qwc, state.tadr = regs.tadr;
+    }
+    auto copy = queued && !taken ? NewChainCopy() : nullptr;
+    if (queued && !taken)
         sink = [copy](const u32* words, u32 count, u32 from) {
             copy->words.insert(copy->words.end(), words, words + count);
             copy->runs.emplace_back(count, from);
@@ -305,7 +315,7 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
         };
     // A VIF1 chain a filter takes (SetVif1ChainFilter): walked whole first,
     // filtered, then sent as the filter left it.
-    const bool filtered = g_vif1_filter && ch.base == 0x10009000u;
+    const bool filtered = g_vif1_filter && ch.base == 0x10009000u && !taken;
     static thread_local Vif1Chain chain;        // (its room kept: a scene's list is megabytes)
     chain.words.clear();
     chain.runs.clear();
@@ -315,12 +325,22 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
             chain.words.insert(chain.words.end(), words, words + count);
             chain.runs.emplace_back(count, from);
         };
+    if (g_dma_watch && graphics && !taken) {
+        g_dma_watch(ch.base, nullptr, state.qwc, state.qwc ? state.madr : state.tadr);
+        sink = [sink, base = ch.base](const u32* words, u32 count, u32 from) {
+            g_dma_watch(base, words, count, from);
+            sink(words, count, from);
+        };
+    }
     char text[160] = "";
     try {
         Timed timed(Section::Dma);      // (VU1 and the GS, which it drives, timed apart)
         // The GIF takes no chain tags (TTE): dma.h.
         const bool tags = ch.base != 0x1000A000u;
-        const DmaOutcome outcome = SendDmaBlocks(state, sink, 1u << 16, tags);
+        DmaOutcome outcome;
+        if (taken) outcome.ended = true;
+        else outcome = SendDmaBlocks(state, sink, 1u << 16, tags);
+        if (g_dma_watch && graphics && !taken) g_dma_watch(ch.base, nullptr, ~0u, state.madr);
         if (filtered) {
             g_vif1_filter(chain);
             if (queued && copy->words.empty()) {
@@ -360,7 +380,15 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
                 g_gif_shadow.value = (g_gif_shadow.value & ~kGifStatFqc) | (HeldInFifo(quadwords) << kGifStatFqcShift);
             }
         }
-        if (queued) {
+        if (taken) {
+            auto draw = [own = std::move(own), fifo, learn] {
+                if (own) own();
+                fifo();
+                learn();
+            };
+            if (queued) Vif1Run(std::move(draw));
+            else draw();
+        } else if (queued) {
             Vif1Run([copy, gif, fifo, learn] {
                 const u32* at = copy->words.data();
                 for (const auto& [count, from] : copy->runs) {
@@ -390,7 +418,14 @@ constexpr u32 kVif1Fifo = 0x10005000u;
 
 }  // namespace
 
+void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner) {
+    if (g_path3_masked || !g_path3_held.empty()) Path3Kept(words, count, from, std::move(owner));
+    else scene::OwnWords(words, count, from, 3);
+}
+
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter) { g_vif1_filter = std::move(filter); }
+void SetDmaWatch(std::function<void(u32, const u32*, u32, u32)> watch) { g_dma_watch = std::move(watch); }
+void SetDmaTaker(std::function<bool(u32, DmaRegisters&, std::function<void()>*)> taker) { g_dma_taker = std::move(taker); }
 
 namespace {
 std::string g_frames_dir;
