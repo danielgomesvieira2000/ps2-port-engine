@@ -289,8 +289,15 @@ struct Vif1Chain {
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter);
 /* Each VIF1 or GIF transfer as it is walked (on the EE's thread), before any
    filter: `words` null as it starts, then each run - a tag's two words, its
-   data - with the address it was read from. To count or to compare. */
+   data - with the address it was read from; null again, `count` ~0, as it
+   has ended, with where MADR is left. To count or to compare. */
 void SetDmaWatch(std::function<void(u32 channel, const u32* words, u32 count, u32 from)> watch);
+/* A VIF1 or GIF transfer the port draws itself: asked as each starts (on the
+   EE's thread). True: nothing of it is walked. `draw` runs where the
+   transfer's words would have been taken (VIF1's worker, in order), and
+   `regs` are the channel's registers as the walk would have left them. */
+struct DmaRegisters { u32 chcr, madr, qwc, tadr; };
+void SetDmaTaker(std::function<bool(u32 channel, DmaRegisters& regs, std::function<void()>* draw)> taker);
 /* Real time: vertical blanks `factor` times as often as the display's (1:
    as they come) - for stretches the game only waits through, a loading
    screen counting frames while it loads (a game's hook turns it on and
