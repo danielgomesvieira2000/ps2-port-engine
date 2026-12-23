@@ -22,6 +22,11 @@ const std::string& SettingsPath();
 /* A setting's value, or `fallback` when it has none. */
 std::string Setting(const std::string& key, const std::string& fallback = "");
 bool SettingOn(const std::string& key, bool fallback = false);
+/* Whether a player started the game (without arguments, or on Android) rather
+   than a tool: a setting's default may ask, so that a test never touches what
+   is the player's, such as a save beside the settings. */
+bool PlayersRun();
+void SetPlayersRun();
 /* Sets one and writes the file. */
 void SetSetting(const std::string& key, const std::string& value);
 void SetSettingOn(const std::string& key, bool on);
