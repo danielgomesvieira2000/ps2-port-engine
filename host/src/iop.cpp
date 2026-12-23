@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "ps2host/host.h"
+#include "ps2host/iop_census.h"
 #include "ps2host/iop_vm.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
@@ -112,9 +113,34 @@ std::string Hex(u32 value) {
     return text;
 }
 
+// An RPC server's number and, for the census, whose it is.
+std::string ServerName(u32 sid) {
+    const char* name = "";
+    switch (sid) {
+        case 0x80000001u: name = "files (fileio)"; break;
+        case 0x80000003u: name = "IOP memory (iopheap)"; break;
+        case 0x80000006u: name = "modules (loadfile)"; break;
+        case 0x80000592u: name = "the drive's start"; break;
+        case 0x80000593u: name = "the drive's S-commands"; break;
+        case 0x80000595u: name = "the drive's N-commands"; break;
+        case 0x80000597u: name = "the drive's file search"; break;
+        case 0x8000059Au: case 0x8000059Cu: name = "the drive's readiness"; break;
+        case 0x80000400u: name = "memory cards (mcserv)"; break;
+        case 0x80000211u: name = "a USB keyboard"; break;
+        case 0x80001300u: name = "controllers (dbcman)"; break;
+        case 0x90000200u: name = "CRI's sound driver"; break;
+        case 0x00000000u: name = "the game's sound driver"; break;
+        case 0x00000001u: name = "the game's sound driver, questions"; break;
+    }
+    return Hex(sid) + (*name ? std::string(" ") + name : std::string());
+}
+
 void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
     Iop& iop = I();
     const u32 command = Word(packet, 8);
+    if (iop_census::On() && command != kRpcBind && command != kRpcCall)
+        iop_census::Count("SIF commands", command == kSetSreg ? "a software register set" : command == kReset ? "the IOP restarted"
+                          : command == kChangeSaddr ? "the EE's receive buffer" : "command " + Hex(command));
     switch (command) {
         case kChangeSaddr:
             iop.receive_buffer = Word(packet, 16);
@@ -140,6 +166,7 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
         }
         case kRpcBind: {
             const u32 sid = Word(packet, 32);
+            if (iop_census::On()) iop_census::Count("RPC servers bound", ServerName(sid));
             u32 vm_server = 0, buffer = 0, cbuffer = 0;
             if (iop::RpcServer(sid, &vm_server, &buffer, &cbuffer)) {
                 Note("bind " + Hex(sid), "SIF: bound to IOP server " + Hex(sid) +
@@ -160,12 +187,16 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
             const u32 procedure = Word(packet, 32), receive = Word(packet, 40);
             const u32 receive_size = Word(packet, 44), server = Word(packet, 52);
             if (iop::OwnsServer(server)) {
+                if (iop_census::On())
+                    iop_census::Count("RPC calls to a module interpreted", "server " + Hex(server) + " procedure " + Hex(procedure), data.size());
                 iop::RpcCall(server, procedure, Word(packet, 36), receive, receive_size, packet);
                 return;
             }
             u32 sid = 0;
             for (const auto& [id, address] : iop.servers)
                 if (address == server) sid = id;
+            if (iop_census::On())
+                iop_census::Count("RPC calls", ServerName(sid) + " procedure " + Hex(procedure), data.size() + receive_size);
             std::vector<u8> reply;
             auto implemented = Servers().find(sid);
             if (implemented != Servers().end()) {
@@ -222,6 +253,7 @@ void SifDma(u32 transfers, u32 count) {
         const u32 t = transfers + 16 * i;
         const u32 src = u32(m.Read(t, 4)), dest = u32(m.Read(t + 4, 4));
         const u32 size = u32(m.Read(t + 8, 4));
+        if (iop_census::On()) iop_census::Count("SIF transfers", "from the EE", size);
         std::vector<u8> bytes = ReadGuest(src, size);
         const u32 command = Word(bytes, 8);
         // A command packet's header gives its own size; user commands (below
@@ -279,6 +311,7 @@ bool DeliverIopReply() {
     if (!IopReplyPending()) return false;
     std::vector<u8> packet = std::move(iop.replies.front().packet);
     iop.replies.pop_front();
+    if (iop_census::On()) iop_census::Count("SIF transfers", "to the EE, with an interrupt", packet.size());
     Memory& m = GuestMemory();
     m.WriteBytes(iop.receive_buffer, packet.data(), packet.size());
     RaiseDmac(kSif0Channel);

@@ -28,6 +28,7 @@
 #include <set>
 #include <thread>
 
+#include "ps2host/iop_census.h"
 #include "ps2host/iop_vm.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
@@ -453,6 +454,7 @@ void Run(u64 slice) {
         vm.current = best->id;
         vm.reschedule = false;
         bool stopped = false;
+        if (iop_census::On()) iop_census::Count("the IOP interpreter", "a thread run");
         const Outcome outcome = Execute(vm, best->c, kReturnFromCall, kQuantum, &stopped);
         if (best->c.pc == kRpcReturn) {                      // a server function returned
             const RpcRequest& done = best->serving;
