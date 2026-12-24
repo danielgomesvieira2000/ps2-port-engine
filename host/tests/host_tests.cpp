@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "ps2host/direct_call.h"
 #include "ps2host/disc.h"
 #include "ps2host/dma.h"
 #include "ps2host/gs.h"
@@ -2136,6 +2137,66 @@ void OverlaysRunWhatIsLoaded() {
     ps2host::RegisterOverlays(nullptr, 0);
 }
 
+// Calls by name (direct_call.h): each address its cell, filled at the first call, emptied when a port replaces
+// the function or other code is loaded there; the guest call stack as the dispatch keeps it.
+std::vector<u32> g_seen_calls;
+void SeesWhoCalled(lifted::Context&) { g_overlay_ran = 3; g_seen_calls = ps2host::CurrentCalls(); }
+void Throws(lifted::Context&) { throw lifted::Abort{0x00601000u, 1}; }
+void CallsWhatThrows(lifted::Context& c) { ps2host::CallByName<0x00601000u>(c); }
+
+void CallsByName() {
+    static const ps2host::FunctionEntry a[] = {{0x00500010u, OverlayA, "a", 16u}};
+    static const ps2host::FunctionEntry b[] = {{0x00500010u, OverlayB, "b", 16u}};
+    static const u32 a_checks[] = {1u, 2u, 3u, 4u}, b_checks[] = {5u, 6u, 7u, 8u};
+    static const ps2host::OverlayEntry overlays[] = {
+        {"a", 0x00500000u, 0x00500100u, a, 1, a_checks},
+        {"b", 0x00500000u, 0x00500100u, b, 1, b_checks},
+    };
+    ps2host::RegisterOverlays(overlays, 2);
+    ps2host::Memory& m = ps2host::GuestMemory();
+    lifted::Context c{};
+    const auto load = [&](const u32* code) {
+        for (int i = 0; i < 4; ++i) m.Write(0x00500010u + 4 * i, code[i], 4);
+        ps2host::CodeChanged();
+    };
+    load(a_checks);
+    ps2host::CallByName<0x00500010u>(c);
+    Check(g_overlay_ran == 1 && ps2host::CallCell<0x00500010u> == OverlayA, "calls by name: the first call fills the cell");
+    load(b_checks);
+    ps2host::CallByName<0x00500010u>(c);
+    Check(g_overlay_ran == 2, "calls by name: another overlay loaded there, its function runs");
+    ps2host::OverrideInOverlay("b", 0x00500010u, SeesWhoCalled, "a port's");
+    for (int i = 0; i < 2; ++i) {                   // the first by the dispatch, the second by the cell
+        g_seen_calls.clear();
+        ps2host::CallByName<0x00500010u>(c);
+        Check(g_overlay_ran == 3 && g_seen_calls == std::vector<u32>{0x00500010u}, "calls by name: a port's override, and who called");
+    }
+    ps2host::Override(0x00601000u, Throws, "throws");
+    ps2host::Override(0x00600000u, CallsWhatThrows, "calls what throws");
+    for (int i = 0; i < 2; ++i) {
+        ps2host::RunStats().stopped_in.clear();
+        bool stopped = false;
+        try {
+            ps2host::Dispatch(c, 0x00600000u);
+        } catch (const lifted::Abort&) {
+            stopped = true;
+        }
+        Check(stopped && ps2host::RunStats().stopped_in == std::vector<u32>{0x00600000u, 0x00601000u},
+              "calls by name: the stack where a run stopped, whole");
+        Check(ps2host::CurrentCalls().empty(), "calls by name: the stack empty again after it");
+    }
+    ps2host::RunStats().stopped_in.clear();
+    bool refused = false;
+    try {
+        ps2host::CallByName<0x00602000u>(c);
+    } catch (const ps2host::Unimplemented&) {
+        refused = true;
+    }
+    ps2host::g_call_top = const_cast<u32*>(ps2host::CurrentCalls().begin());
+    Check(refused, "calls by name: an address with no function is refused as the dispatch does");
+    ps2host::RegisterOverlays(nullptr, 0);
+}
+
 // The HUD's anchors: an element's key, its anchor from a setting or the
 // port's defaults (a key ending in '.' for every cell), and its placing.
 void HudAnchorsAndPlaces() {
@@ -2763,6 +2824,7 @@ int main(int argc, char** argv) {
     HudAnchorsAndPlaces();
     LibnetSendsDatagrams();
     OverlaysRunWhatIsLoaded();
+    CallsByName();
     MirrorsReachTheSameRam();
     LoadsExtendAsTheEeDoes();
     OutsideMemoryFaults();
