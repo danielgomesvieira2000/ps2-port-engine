@@ -583,6 +583,10 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height);
    is open the game gets no input (PcMenuOpen). */
 void UpdatePcMenu();
 bool PcMenuOpen();
+/* Whether there is such a panel, for a port that has every setting on pages of its own (PcChoices, AddPortOptions and
+   bindings::AddedPanelPages stay): off, neither its keys nor OpenPcMenu open it, and L3 + R3 are the game's. On unless a
+   port says so, at its start. */
+void SetPcMenu(bool on);
 /* The panel's picture (BGRA, width x height) in the window's middle - none:
    gone, the overlay's lines again; the window's size in pixels; the
    pointer for it (in the window's pixels, its own clicks, not the game's). */

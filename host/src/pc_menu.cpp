@@ -11,7 +11,8 @@
  * (AddPortOptions), each of its binding pages (bindings::AddPanelPage: a
  * context's keys or buttons, rebound - Enter, then the key; DEFAULTS), and,
  * for a port without controls of its own (no SetKeyboardMapper), KEYBOARD
- * (the DualShock 2's inputs and their keys, bindings.h's GameKeys).
+ * (the DualShock 2's inputs and their keys, bindings.h's GameKeys). A port
+ * with pages of its own for all of it leaves the panel out (SetPcMenu).
  *
  *   Up / Down             choose a row
  *   Left / Right          change it (Enter or Cross: change, open, bind)
@@ -53,6 +54,7 @@ namespace ps2host {
 namespace {
 
 bool g_open = false;
+bool g_offered = true;                   // (SetPcMenu)
 bool g_releasing = false;                // closed, the game's input held back until the keys are let go
 int g_tab = 0;                           // the tab shown (Tabs()' index)
 int g_row = 0;                           // its row chosen
@@ -951,8 +953,13 @@ void SetPcChoice(const std::string& key, int value) {
 
 bool PcMenuOpen() { return g_open || g_releasing; }
 
+void SetPcMenu(bool on) {
+    g_offered = on;
+    if (!on && g_open) Close();
+}
+
 void OpenPcMenu() {
-    if (g_open) return;
+    if (g_open || !g_offered) return;
     g_open = true;
     g_tab = g_row = g_scroll = 0;
     g_binding = -1;
@@ -978,6 +985,7 @@ void OpenPcMenu() {
 }
 
 void UpdatePcMenu() {
+    if (!g_offered) return;
     ++g_tick;
     static std::array<bool, kInputs> before{};
     const std::array<bool, kInputs> now = Held();

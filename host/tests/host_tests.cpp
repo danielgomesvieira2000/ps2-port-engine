@@ -1691,6 +1691,23 @@ void SaveFilesAreSharedByPrograms(const std::string& program) {
     std::filesystem::remove_all(folder, error);
 }
 
+/* The PC settings panel: F9 opens it, unless the port has left it out (SetPcMenu). */
+void PanelOpensUnlessLeftOut() {
+#ifdef _WIN32
+    Check(ps2host::ScriptKey("0x78", 0, ~0ull), "F9 held by a script");
+    ps2host::SetPcMenu(false);
+    ps2host::UpdatePcMenu();
+    Check(!ps2host::PcMenuOpen(), "the panel left out: F9 opens nothing");
+    ps2host::OpenPcMenu();
+    Check(!ps2host::PcMenuOpen(), "the panel left out: a menu's call opens nothing");
+    ps2host::SetPcMenu(true);
+    ps2host::UpdatePcMenu();
+    Check(ps2host::PcMenuOpen(), "F9 opens the panel");
+    ps2host::SetPcMenu(false);
+    Check(!ps2host::PcMenuOpen(), "the panel left out while it is open: closed");
+#endif
+}
+
 }  // namespace
 
 // A core's sound-data input (a block transfer's PCM): heard at its BVOL in the
@@ -2780,6 +2797,7 @@ int main(int argc, char** argv) {
     MixerPlaysAsTheSpu2();
     EchoHasNoGap();
     MixerTakesTheHostsInputs();
+    PanelOpensUnlessLeftOut();              // (the last: its key stays held)
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
