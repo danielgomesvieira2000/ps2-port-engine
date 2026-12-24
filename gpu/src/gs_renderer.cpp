@@ -458,6 +458,15 @@ bool ShaderBlend(const GsDrawState& s) {
                (s.a == BlendColour::Dest && s.b == BlendColour::Source && s.d == BlendColour::Source);
     return s.c == BlendAlpha::Fix && s.fix > 0x80;
 }
+/* Of ShaderBlend's, what a native mesh is drawn with all the same, in one batch from one copy of the target: the
+   layer by the target's alpha, Cs * (1 - Ad) + Cd * Ad - Outbreak File #2's wet ground, a mesh whose triangles do
+   not lie over each other. Declined, the CPU made its places: rounded to the GS's sixteenths of a pixel over a ground
+   the GPU had placed unrounded, unlit per pixel, and its triangles across the guard band wrapped round (streaks over
+   the ground, others in each picture: a hand test, 2026-12-24). */
+bool MeshShaderBlend(const GsDrawState& s) {
+    return !MaskedInShader(s) && s.blend && !Is16Bit(s.psm) && s.c == BlendAlpha::Dest && s.a == BlendColour::Dest &&
+           s.b == BlendColour::Source && s.d == BlendColour::Source;
+}
 constexpr std::uint32_t kShaderBlend = 1u << 15;
 // A native mesh draw's pipeline: gs_mesh.vert its vertex stage, no vertex input (the mesh in set 3).
 constexpr std::uint32_t kMeshVertices = 1u << 28;
@@ -619,7 +628,7 @@ public:
         const bool depth_written = state.depth && state.depth_write;
         const bool two_pass = state.alpha_test && state.atst != 1 &&
                               (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
-        return DrawsMeshes() && !feedback && !ShaderBlend(state) && !two_pass && !state.sprite;
+        return DrawsMeshes() && !feedback && (!ShaderBlend(state) || MeshShaderBlend(state)) && !two_pass && !state.sprite;
     }
     void UploadMesh(std::uint64_t key, const void* quads, std::size_t quad_count, const std::uint32_t* indices,
                     std::size_t index_count) override;
