@@ -725,6 +725,7 @@ void SetCaptureHook(void (*hook)(const std::string& dir)) { g_capture_hook = hoo
 
 void FrameDone(u64 frame) {
     FrameTimes(frame);
+    StepCost(frame);
     MusicBlank();
     timeline::Frame(frame);
     HeavyThreadsFrame();                // a phone's: the frame's work told to the system

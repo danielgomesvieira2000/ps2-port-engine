@@ -236,6 +236,8 @@ std::string GpuShadowSummary();
 void SetUntilFrame(u64 frame);
 /* --frame-times N: every N frames, a line with the frame rate over them. */
 void SetFrameTimes(unsigned every);
+/* PS2HOST_STEP_COST=FROM-TO: the EE thread's cycles and calls between two frames (each frame's end asks). */
+void StepCost(u64 frame);
 /* The GS on a thread of its own (gs_thread.cpp; --gs-inline keeps it on the
    EE's): what feeds the GS goes through these, in order; SyncGs waits until
    the GS has taken all of it, before anything reads the GS's state. */

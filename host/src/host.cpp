@@ -82,6 +82,29 @@ static u64 ThreadCycles() {
 #endif
 }
 
+/* PS2HOST_STEP_COST=FROM-TO: what the EE's thread took from frame FROM to TO:
+   its cycles (its waits are not in them), and the calls through the table
+   where they are counted (PS2HOST_CALL_COUNTS). */
+void StepCost(u64 frame) {
+    static u64 from = 0, to = 0, cycles = 0, calls = 0;
+    static const bool on = [] {
+        const char* text = std::getenv("PS2HOST_STEP_COST");
+        unsigned long long a = 0, b = 0;
+        if (!text || std::sscanf(text, "%llu-%llu", &a, &b) != 2) return false;
+        from = a, to = b;
+        return true;
+    }();
+    if (!on || (frame != from && frame != to)) return;
+    const u64 now = ThreadCycles();
+    u64 made = 0;
+    for (const auto& [address, count] : RunStats().calls) made += count;
+    if (frame == to)
+        std::fprintf(stderr, "[cost] frames %llu-%llu: %.3f M cycles a frame, %.0f calls counted a frame\n",
+                     static_cast<unsigned long long>(from), static_cast<unsigned long long>(to),
+                     double(now - cycles) / 1e6 / double(to - from), double(made - calls) / double(to - from));
+    cycles = now, calls = made;
+}
+
 int GsReplay(const std::string& file, const std::string& out) {
     std::FILE* f = std::fopen(file.c_str(), "rb");
     if (!f) {
@@ -984,7 +1007,9 @@ int Run(const Options& options) {
         SetFrameDumps(options.frames_dir, options.frames_every, options.frames_limit, u64(options.frames_from));
     g_watch = options.watch;
     g_watching = !g_watch.empty();
-    g_count_calls = (options.virtual_time && !options.real_time_from) || std::getenv("PS2HOST_CALL_COUNTS") != nullptr;
+    // (PS2HOST_CALL_COUNTS=0: a scripted run without them, as a player's)
+    const char* counts = std::getenv("PS2HOST_CALL_COUNTS");
+    g_count_calls = counts ? std::strcmp(counts, "0") != 0 : options.virtual_time && !options.real_time_from;
     InstallDevices();
     InstallIopServers();
     if (!options.gs_inline) StartGsThread();
