@@ -91,6 +91,14 @@ struct PanelPage {
     void (*changed)() = nullptr;
 };
 void AddPanelPage(const PanelPage& page);
+/* The pages added, for a port that shows them in a page of its own too; a page's bindings as they are now, one of them
+   changed (as the panel does: an input that had it gets the other's), and all of them as they were at first. */
+const std::vector<PanelPage>& AddedPanelPages();
+Table PanelTable(const PanelPage& page);
+void BindPanel(const PanelPage& page, int input, int physical);
+void ResetPanel(const PanelPage& page);
+/* A key's name as the player's keyboard labels it (an AZERTY's W where a QWERTY has Z); "NONE" for none. */
+std::string KeyLabel(int vk);
 
 }  // namespace bindings
 }  // namespace ps2host

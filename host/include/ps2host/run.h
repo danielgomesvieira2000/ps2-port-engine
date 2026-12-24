@@ -592,6 +592,16 @@ bool TakePanelMouse(PanelMouseState* state);
 struct PcSetting { std::string label, value, help; };
 std::vector<PcSetting> PcSettings();
 void StepPcSetting(int index, int step);
+/* The same settings with all their values at once, for a page of a port's own: each by its key in the settings
+   ("frame_rate"), its values as the panel says them, which it has now and which one is usual. SetPcChoice makes another
+   the setting: applied and saved. */
+struct PcChoice {
+    std::string key;
+    std::vector<std::string> values;
+    int now = 0, usual = 0;
+};
+std::vector<PcChoice> PcChoices();
+void SetPcChoice(const std::string& key, int value);
 /* The panel opened from a game's own menu (a port's PC SETTINGS entry). */
 void OpenPcMenu();
 /* A port's own settings, in the panel too: a page for each `page` named,
@@ -812,7 +822,7 @@ void SetControllerFilter(void (*filter)(HostPadState* pad));
    Circle Cross Square) - a game whose player chooses them. Read with
    HostKeyDown while WindowFocused. */
 void SetKeyboardMapper(u16 (*mapper)());
-/* --mouse FRAME:X,Y[,L|R|U|D]: the mouse at (X, Y) of the picture (0 to 1)
+/* --mouse FRAME:X,Y[,L|R|U|D|H]: the mouse at (X, Y) of the picture (0 to 1)
    from that frame - and its left or right button clicked, or the wheel
    turned up or down, then. With any, the window's own mouse is not read. */
 bool ScriptMouse(const std::string& spec);
