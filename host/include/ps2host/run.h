@@ -280,6 +280,11 @@ bool GsSplit();
    thread once the frame's packets are taken, so the EE need not wait for
    them. False when there is no handler: the EE syncs and does it itself. */
 void SetGsFrameHandler(std::function<void(u64)> handler);
+/* Whether the run was started with --gpu: known before a game registers its
+   overrides (main.cpp), so it can choose what draws. */
+void SetDrawsWithGpu(bool on);
+bool DrawsWithGpu();
+
 /* A game's choice (default off; real time, --gpu): a frame's picture is
    taken at its blank's end, not its start - when the GS stream has moved
    past the displayed buffer (the first draw to another, or the next frame's

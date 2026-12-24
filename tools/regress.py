@@ -55,6 +55,7 @@ def main(argv=None) -> int:
     parser.add_argument("--update", action="store_true", help="record this run's pictures as expected")
     parser.add_argument("--keep", help="keep the pictures in this directory")
     parser.add_argument("--exe", help="the port's executable to run (default: the one port.py builds)")
+    parser.add_argument("--native", action="store_true", help="the game as a player has it, not the way it was recorded")
     parser.add_argument("--log", metavar="FILE", help="the run's whole log (stderr) to FILE")
     parser.add_argument("--frame-times", type=int, default=0, metavar="N",
                         help="print the wall-clock frame rate every N frames (the run's --frame-times)")
@@ -88,6 +89,10 @@ def main(argv=None) -> int:
         command.append("--vu-fast")
     if args.frame_times:
         command += ["--frame-times", str(args.frame_times)]
+    # The recorded pictures are the console's way's: a game that is native by
+    # default is asked for that (--native: as it starts for a player).
+    if not args.native:
+        os.environ.setdefault("PS2HOST_EMULATION", "1")
     started = time.time()
     result = subprocess.run(command, capture_output=True, text=True, errors="replace")
     elapsed = time.time() - started

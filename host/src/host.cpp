@@ -554,6 +554,10 @@ std::vector<std::function<void()>>& SettingsWork() {
     return work;
 }
 }  // namespace
+static bool g_draws_with_gpu = false;
+void SetDrawsWithGpu(bool on) { g_draws_with_gpu = on; }
+bool DrawsWithGpu() { return g_draws_with_gpu; }
+
 void AfterSettings(std::function<void()> work) { SettingsWork().push_back(std::move(work)); }
 
 bool Overridden(u32 address) { return g_overrides.count(address) != 0; }
