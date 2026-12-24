@@ -822,7 +822,7 @@ void SetControllerFilter(void (*filter)(HostPadState* pad));
    Circle Cross Square) - a game whose player chooses them. Read with
    HostKeyDown while WindowFocused. */
 void SetKeyboardMapper(u16 (*mapper)());
-/* --mouse FRAME:X,Y[,L|R|U|D]: the mouse at (X, Y) of the picture (0 to 1)
+/* --mouse FRAME:X,Y[,L|R|U|D|H]: the mouse at (X, Y) of the picture (0 to 1)
    from that frame - and its left or right button clicked, or the wheel
    turned up or down, then. With any, the window's own mouse is not read. */
 bool ScriptMouse(const std::string& spec);

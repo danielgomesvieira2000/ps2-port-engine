@@ -824,7 +824,7 @@ namespace {
 struct MouseStep {
     u64 frame;
     float x, y;
-    char action;            // 'L', 'R', 'U', 'D' or 0
+    char action;            // 'L', 'R', 'U', 'D', 'H' (the left button still held) or 0
 };
 std::vector<MouseStep>& MouseScript() {
     static std::vector<MouseStep> steps;
@@ -835,7 +835,7 @@ std::vector<MouseStep>& MouseScript() {
 bool ScriptMouse(const std::string& spec) {
     MouseStep step{};
     char action[2] = {};
-    const int n = std::sscanf(spec.c_str(), "%llu:%f,%f,%1[LRUD]", reinterpret_cast<unsigned long long*>(&step.frame),
+    const int n = std::sscanf(spec.c_str(), "%llu:%f,%f,%1[LRUDH]", reinterpret_cast<unsigned long long*>(&step.frame),
                               &step.x, &step.y, action);
     if (n < 3) return false;
     step.action = action[0];
@@ -856,6 +856,7 @@ bool ScriptedMouse(HostMouseState* state) {
         if (s.frame == g_frame) {
             state->moved = true;
             if (s.action == 'L') state->pressed |= 1;
+            if (s.action == 'H') state->held |= 1;
             if (s.action == 'R') state->pressed |= 4;
             if (s.action == 'U') state->wheel += 1.0f;
             if (s.action == 'D') state->wheel -= 1.0f;
