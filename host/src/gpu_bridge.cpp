@@ -2828,8 +2828,8 @@ void MeshTriangles(const u32* words, u32 count, u32 ofx, u32 ofy, std::vector<gs
         const auto of = [&](const Point& p) {
             const float over = 1.0f / p.place[3];
             gs::Vertex v = corner[0]->v;
-            v.x = (float(ftoi(p.place[0] * over * 16.0f) & 0xFFFF) - float(ofx)) / 16.0f;
-            v.y = (float(ftoi(p.place[1] * over * 16.0f) & 0xFFFF) - float(ofy)) / 16.0f;
+            v.x = (std::clamp(p.place[0] * over * 16.0f, 0.0f, 65535.0f) - float(ofx)) / 16.0f;  // (on the band: 65536 would wrap)
+            v.y = (std::clamp(p.place[1] * over * 16.0f, 0.0f, 65535.0f) - float(ofy)) / 16.0f;
             v.z = (ftoi(p.place[2] * over * 16.0f) >> 4) & 0xFFFFFF;
             v.s = p.stq[0] * over, v.t = p.stq[1] * over, v.q = p.stq[2] * over;
             v.r = u8(p.rgba[0]), v.g = u8(p.rgba[1]), v.b = u8(p.rgba[2]), v.a = u8(p.rgba[3]);
