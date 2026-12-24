@@ -858,6 +858,19 @@ bool EnhancedGraphicsNone() { return AntiAliasingNow() == 0 && Setting("msaa", "
 
 namespace bindings {
 void AddPanelPage(const PanelPage& page) { PanelPages().push_back(page); }
+const std::vector<PanelPage>& AddedPanelPages() { return PanelPages(); }
+Table PanelTable(const PanelPage& page) { return PageTable(page); }
+void BindPanel(const PanelPage& page, int input, int physical) {
+    Table table = PageTable(page);
+    Bind(table, input, physical);
+    Save(page.device, page.context, table);
+    if (page.changed) page.changed();
+}
+void ResetPanel(const PanelPage& page) {
+    Save(page.device, page.context, page.defaults);
+    if (page.changed) page.changed();
+}
+std::string KeyLabel(int vk) { return ps2host::KeyLabel(vk); }
 }  // namespace bindings
 
 std::vector<PcSetting> PcSettings() {
@@ -885,6 +898,49 @@ void StepPcSetting(int index, int step) {
         const int count = int(c.values.size());
         c.set(c.values[std::size_t(((at + step) % count + count) % count)]);
         return;
+    }
+}
+
+namespace {
+/* A choice's key among the settings, and its usual value. */
+std::pair<std::string, std::string> KeyOf(const Choice& c) {
+    const std::string label = c.label;
+    if (label == "Resolution") return {"resolution", "original"};
+    if (label == "Aspect ratio") return {"aspect", "4:3"};
+    if (label == "Fullscreen") return {"fullscreen", "off"};
+    if (label == "Fullscreen mode") return {"fullscreen_mode", "borderless"};
+    if (label == "V-sync") return {"vsync", "off"};
+    if (label == "Frame pacing") return {"frame_pacing", OnOff(FramePacingDefault())};
+    if (label == "Frame rate") return {"frame_rate", "30"};
+    if (label == "Frame rate ") return {"frame_rate", "60"};
+    if (label == "Texture pack") return {"texture_pack", "on"};
+    if (label == "VRR") return {"vrr", "off"};
+    if (label == "GPU boost") return {"gpu_boost", "on"};
+    if (label == "Native renderer") return {"native_renderer", "on"};
+    return {label, c.values[0]};
+}
+}  // namespace
+
+std::vector<PcChoice> PcChoices() {
+    std::vector<PcChoice> all;
+    for (int i : Rows()) {
+        const Choice& c = Choices()[std::size_t(i)];
+        const auto [key, usual] = KeyOf(c);
+        PcChoice choice{key, c.shown, 0, 0};
+        const std::string now = c.get();
+        for (std::size_t v = 0; v < c.values.size(); ++v) {
+            if (c.values[v] == now) choice.now = int(v);
+            if (c.values[v] == usual) choice.usual = int(v);
+        }
+        all.push_back(std::move(choice));
+    }
+    return all;
+}
+
+void SetPcChoice(const std::string& key, int value) {
+    for (int i : Rows()) {
+        const Choice& c = Choices()[std::size_t(i)];
+        if (KeyOf(c).first == key && value >= 0 && value < int(c.values.size())) c.set(c.values[std::size_t(value)]);
     }
 }
 
