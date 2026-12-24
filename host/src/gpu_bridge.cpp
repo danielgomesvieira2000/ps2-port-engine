@@ -2697,7 +2697,7 @@ void MeshTriangles(const u32* words, u32 count, u32 ofx, u32 ofy, std::vector<gs
     auto dot4 = [&](const float* r0, const float* r1, const float* r2, const float* r3, const float* p, int l) {
         return A(A(A(M(r0[l], p[0]), M(r1[l], p[1])), M(r2[l], p[2])), r3[l]);
     };
-    struct Made { gs::Vertex v; float cull[6]; };
+    struct Made { gs::Vertex v; float cull[6]; float place[4]; bool known = false; };
     std::vector<Made> vs(quads / 4);
     for (u32 i = 0; i < quads / 4; ++i) {
         const float* p = q4 + i * 16;
@@ -2761,6 +2761,8 @@ void MeshTriangles(const u32* words, u32 count, u32 ofx, u32 ofy, std::vector<gs
         v.s = s, v.t = t, v.q = M(tx[2], q);
         v.fog = u8((ftoi(fog * 16.0f) >> 4) & 0xFF);
         vs[i].v = v;
+        std::memcpy(vs[i].place, cp, sizeof cp);
+        vs[i].known = true;
         std::memcpy(vs[i].cull, cull, sizeof cull);
     }
     u32 draw_count = 0;
@@ -2783,7 +2785,64 @@ void MeshTriangles(const u32* words, u32 count, u32 ofx, u32 ofy, std::vector<gs
         for (int d = 0; d < 6 && !culled; ++d)
             culled = vs[index[i]].cull[d] < 0 && vs[index[i + 1]].cull[d] < 0 && vs[index[i + 2]].cull[d] < 0;
         if (culled) continue;
-        for (int j = 0; j < 3; ++j) made.push_back(vs[index[i + j]].v);
+        // Across the guard band: the enhanced draws' payload leaves such a triangle to the GPU's clipping, and past the
+        // band a GS place wraps round its 16 bits - drawn from here (declined: Outbreak File #2's wet ground, blended in
+        // the shader), it lay across the picture as streaks. Cut at the band, as the microcode's clipper does. (To the
+        // GS's pixel no payload holds one.)
+        const Made* const corner[3] = {&vs[index[i]], &vs[index[i + 1]], &vs[index[i + 2]]};
+        bool across = false;
+        for (const Made* c : corner)
+            for (float d : c->cull) across |= d < 0;
+        if (!across || !corner[0]->known || !corner[1]->known || !corner[2]->known) {
+            for (const Made* c : corner) made.push_back(c->v);
+            continue;
+        }
+        struct Point { float cull[6], place[4], stq[3], rgba[4], fog; };
+        std::vector<Point> polygon, cut;
+        for (const Made* c : corner) {
+            Point p;
+            std::memcpy(p.cull, c->cull, sizeof p.cull);
+            std::memcpy(p.place, c->place, sizeof p.place);
+            p.stq[0] = c->v.s * c->place[3], p.stq[1] = c->v.t * c->place[3], p.stq[2] = c->v.q * c->place[3];
+            p.rgba[0] = c->v.r, p.rgba[1] = c->v.g, p.rgba[2] = c->v.b, p.rgba[3] = c->v.a, p.fog = c->v.fog;
+            polygon.push_back(p);
+        }
+        for (int d = 0; d < 6 && polygon.size() >= 3; ++d) {
+            cut.clear();
+            for (std::size_t at = 0; at < polygon.size(); ++at) {
+                const Point &a = polygon[at], &b = polygon[(at + 1) % polygon.size()];
+                if (a.cull[d] >= 0) cut.push_back(a);
+                if ((a.cull[d] >= 0) == (b.cull[d] >= 0)) continue;
+                const float part = a.cull[d] / (a.cull[d] - b.cull[d]);
+                Point p;
+                constexpr std::size_t kFloats = sizeof(Point) / sizeof(float);
+                float fa[kFloats], fb[kFloats], fp[kFloats];
+                std::memcpy(fa, &a, sizeof a), std::memcpy(fb, &b, sizeof b);
+                for (std::size_t n = 0; n < kFloats; ++n) fp[n] = fa[n] + (fb[n] - fa[n]) * part;
+                std::memcpy(&p, fp, sizeof p);
+                p.cull[d] = 0;
+                cut.push_back(p);
+            }
+            polygon.swap(cut);
+        }
+        const auto of = [&](const Point& p) {
+            const float over = 1.0f / p.place[3];
+            gs::Vertex v = corner[0]->v;
+            v.x = (float(ftoi(p.place[0] * over * 16.0f) & 0xFFFF) - float(ofx)) / 16.0f;
+            v.y = (float(ftoi(p.place[1] * over * 16.0f) & 0xFFFF) - float(ofy)) / 16.0f;
+            v.z = (ftoi(p.place[2] * over * 16.0f) >> 4) & 0xFFFFFF;
+            v.s = p.stq[0] * over, v.t = p.stq[1] * over, v.q = p.stq[2] * over;
+            v.r = u8(p.rgba[0]), v.g = u8(p.rgba[1]), v.b = u8(p.rgba[2]), v.a = u8(p.rgba[3]);
+            v.fog = u8(p.fog);
+            return v;
+        };
+        bool in_front = polygon.size() >= 3;
+        for (const Point& p : polygon) in_front &= p.place[3] > 0;
+        for (std::size_t n = 1; in_front && n + 1 < polygon.size(); ++n) {
+            made.push_back(of(polygon[0]));
+            made.push_back(of(polygon[n]));
+            made.push_back(of(polygon[n + 1]));
+        }
     }
 }
 
