@@ -33,9 +33,16 @@ int HookIndex(u32 address) {
 Memory::Memory()
     : rdram_(kRdramSize), scratchpad_(kScratchpadSize), ee_registers_(kEeRegisterSize),
       vu_memory_(kVuMemorySize), gs_registers_(kGsRegisterSize), iop_ram_(kIopRamSize),
-      bios_(kBiosSize),
+      bios_(kBiosSize), ram_(rdram_.data()), scratch_(scratchpad_.data()),
       read_hooks_(kEeWords + kGsWords), write_hooks_(kEeWords + kGsWords),
       read_counts_(kEeWords + kGsWords), write_counts_(kEeWords + kGsWords) {}
+
+void Memory::UseRam(u8* rdram, u8* scratchpad) {
+    ram_ = rdram ? rdram : rdram_.data();
+    scratch_ = scratchpad ? scratchpad : scratchpad_.data();
+    generated::ram_base = ram_;
+    generated::scratchpad_base = scratch_;
+}
 
 std::map<u32, u64> Memory::RegisterCounts(bool written) const {
     const std::vector<u64>& counts = written ? write_counts_ : read_counts_;
@@ -57,7 +64,7 @@ u8* Memory::Translate(u32 address, u32 size) {
         case 0x0: case 0x2: case 0x3: {
             const u32 offset = address & 0x0FFFFFFFu;
             if (offset < kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize)
-                return rdram_.data() + offset;
+                return ram_ + offset;
             break;
         }
         default:
@@ -69,7 +76,9 @@ u8* Memory::Translate(u32 address, u32 size) {
         return address - base < size && last - base < size ? bytes.data() + (address - base) : nullptr;
     };
     switch (address >> 24) {
-        case kScratchpadBase >> 24: return in(kScratchpadBase, kScratchpadSize, scratchpad_);
+        case kScratchpadBase >> 24:
+            return address - kScratchpadBase < kScratchpadSize && last - kScratchpadBase < kScratchpadSize
+                       ? scratch_ + (address - kScratchpadBase) : nullptr;
         case kEeRegisterBase >> 24: return in(kEeRegisterBase, kEeRegisterSize, ee_registers_);
         case kVuMemoryBase >> 24: return in(kVuMemoryBase, kVuMemorySize, vu_memory_);
         case kGsRegisterBase >> 24: return in(kGsRegisterBase, kGsRegisterSize, gs_registers_);

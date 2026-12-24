@@ -104,6 +104,22 @@ void ScratchpadAndHooks() {
     Check(m.Read(0x10003000u, 4) == 8, "a read hook shapes the value");
 }
 
+// UseRam: another 32 MB seen by every way in, and the first again as it was.
+void AnotherRam() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    m.Write(0x00100040u, 0x11111111u, 4);
+    m.Write(ps2host::kScratchpadBase + 16, 0x22222222u, 4);
+    std::vector<u8> ram(ps2host::kRdramSize), scratchpad(ps2host::kScratchpadSize);
+    m.UseRam(ram.data(), scratchpad.data());
+    Check(m.Read(0x00100040u, 4) == 0 && generated::ReadU32(0x80100040u) == 0, "another RAM is read");
+    m.Write(0x20100040u, 0x33333333u, 4);
+    generated::Write32(ps2host::kScratchpadBase + 16, 0x44444444u);
+    Check(ram[0x100040] == 0x33 && scratchpad[16] == 0x44 && m.rdram() == ram.data(), "another RAM is written");
+    m.UseRam(nullptr, nullptr);
+    Check(m.Read(0x00100040u, 4) == 0x11111111u && generated::ReadU32(0x00100040u) == 0x11111111u, "the first RAM again");
+    Check(m.Read(ps2host::kScratchpadBase + 16, 4) == 0x22222222u, "the first scratchpad again");
+}
+
 void Kseg1ReachesDeviceRegisters() {
     ps2host::Memory& m = ps2host::GuestMemory();
     m.Write(0xB0001010u, 0x1234u, 4);                 // T1_MODE through kseg1
@@ -2750,6 +2766,7 @@ int main(int argc, char** argv) {
     MirrorsReachTheSameRam();
     LoadsExtendAsTheEeDoes();
     OutsideMemoryFaults();
+    AnotherRam();
     ScratchpadAndHooks();
     BiosIsReadOnly();
     Kseg1ReachesDeviceRegisters();

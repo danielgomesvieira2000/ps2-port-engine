@@ -48,6 +48,8 @@ struct MemoryFault {
 class Memory {
 public:
     Memory();
+    Memory(const Memory&) = delete;         /* (ram_ points into it) */
+    Memory& operator=(const Memory&) = delete;
 
     /* The port's own window made (zeroes); once is enough. */
     void MapPortData() { port_data_.resize(kPortDataSize); }
@@ -72,8 +74,14 @@ public:
     void OnRead(u32 address, ReadHook hook);
     void OnWrite(u32 address, WriteHook hook);
 
-    u8* rdram() { return rdram_.data(); }
-    u8* scratchpad() { return scratchpad_.data(); }
+    u8* rdram() { return ram_; }
+    u8* scratchpad() { return scratch_; }
+
+    /* Another 32 MB and another scratchpad in the place of the ones in use, the
+       caller's own (a port that holds several states of its game: two rooms at
+       once), generated::ram_base and scratchpad_base with them; null: the first
+       again. On the game's thread, with nothing under way that reads them. */
+    void UseRam(u8* rdram, u8* scratchpad);
 
     /* Log every store that touches one of these guest addresses (--watch-write),
        with the value and the function storing it. */
@@ -90,6 +98,8 @@ public:
 
 private:
     std::vector<u8> rdram_, scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_, port_data_;
+    u8* ram_;                               /* main RAM and the scratchpad in use: rdram_ and scratchpad_, or UseRam's */
+    u8* scratch_;
     std::vector<ReadHook> read_hooks_;      /* per register word, both windows */
     std::vector<WriteHook> write_hooks_;
     std::vector<u64> read_counts_, write_counts_;   /* per register word, as the hooks */
