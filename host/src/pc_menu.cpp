@@ -928,9 +928,14 @@ std::vector<PcChoice> PcChoices() {
         const auto [key, usual] = KeyOf(c);
         PcChoice choice{key, c.shown, 0, 0};
         const std::string now = c.get();
+        bool known = false;
         for (std::size_t v = 0; v < c.values.size(); ++v) {
-            if (c.values[v] == now) choice.now = int(v);
+            if (c.values[v] == now) choice.now = int(v), known = true;
             if (c.values[v] == usual) choice.usual = int(v);
+        }
+        if (!known && key == "aspect") {        // a shape typed into the settings file (21:9): one more, while it is the one
+            choice.now = int(choice.values.size());
+            choice.values.push_back(now);
         }
         all.push_back(std::move(choice));
     }

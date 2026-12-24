@@ -3613,6 +3613,65 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     return gs::TheGs().Picture(pixels, width, height);
 }
 
+/* The game's picture as it is shown, at the internal resolution: BGRA. */
+static bool FullPicture(std::vector<u32>* pixels, u32* width, u32* height) {
+    u32 fbp = 0, fbw = 0, psm = 0, w = 0, h = 0;
+    std::vector<u32> all;
+    if (g_bridge && gs::TheGs().Displayed(&fbp, &fbw, &psm)) {
+        auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
+        if (found != g_bridge->owned.end() && !found->second.stale &&
+            g_bridge->renderer->ReadTargetFull(fbp, fbw, psm, &all, &w, &h)) {
+            const u32 k = g_bridge->renderer->Scale();
+            *width = std::min(w, 640u * k);
+            *height = std::min(h, std::min(gs::TheGs().ShownLines(), 448u) * k);
+            pixels->resize(std::size_t(*width) * *height);
+            for (u32 y = 0; y < *height; ++y)
+                for (u32 x = 0; x < *width; ++x) {
+                    const u32 c = all[std::size_t(y) * w + x];
+                    (*pixels)[std::size_t(y) * *width + x] = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);
+                }
+            return true;
+        }
+    }
+    return gs::TheGs().Picture(pixels, width, height);
+}
+
+/* A port's page over the game's picture (SetPagePicture), put together by the processor: when the page has changed, and
+   every other picture where the game goes on behind it - else twice a second, for what is changed about the picture. */
+static bool PresentPage(ps2gpu::Display& display) {
+    static std::vector<u32> shown;
+    static u32 w = 0, h = 0;
+    static u64 of = 0;
+    static int since = 0;
+    u64 made = 0;
+    bool live = false;
+    if (!PageShown(&made, &live)) {
+        if (!shown.empty()) std::vector<u32>().swap(shown);
+        return false;
+    }
+    if (shown.empty() || made != of || ++since >= (live ? 2 : 30)) {
+        std::vector<u32> page, game;
+        u32 game_w = 0, game_h = 0;
+        if (!PagePicture(&page, &w, &h)) return false;
+        if (!FullPicture(&game, &game_w, &game_h)) game_w = game_h = 0;
+        PageOverPicture(page, w, h, game, game_w, game_h, &shown);
+        of = made;
+        since = 0;
+    }
+    display.Present(shown.data(), w, h);
+    return true;
+}
+
+void SavePageFrame(const std::string& path) {
+    std::vector<u32> page, game, both;
+    u32 w = 0, h = 0, game_w = 0, game_h = 0;
+    if (!PagePicture(&page, &w, &h)) return;
+    if (!FullPicture(&game, &game_w, &game_h)) game_w = game_h = 0;
+    PageOverPicture(page, w, h, game, game_w, game_h, &both);
+    for (u32& c : both) c = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);     // (WriteBmp's order)
+    WriteBmp(path, both, w, w, h);
+}
+
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     std::vector<u32> cover;
     u32 cover_w = 0, cover_h = 0;
@@ -3620,6 +3679,7 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
         display.Present(cover.data(), cover_w, cover_h);
         return;
     }
+    if (PresentPage(display)) return;
     if (LoadingScreen(&cover)) {                // a port's loading screen in its place
         display.Present(cover.data(), 640, 448);
         return;
@@ -3932,7 +3992,7 @@ void PresentWaiting() {
         const u64 due = pace ? FrameDue(g_present_frame) : 0;
         std::vector<u32> cover;
         u32 movie_w = 0, movie_h = 0;
-        if (g_held >= 0 && !LoadingScreen(&cover) && !MoviePicture(&cover, &movie_w, &movie_h)) {
+        if (g_held >= 0 && !PageShown() && !LoadingScreen(&cover) && !MoviePicture(&cover, &movie_w, &movie_h)) {
             // Copied as the frame ended (MakeBetween), before the picture
             // between was drawn over it: the shown buffer holds that one now.
             display->ShowHeld(g_held, due);
@@ -4155,6 +4215,7 @@ void GpuSetScale(u32) {}
 void GpuShadowFrame(gs::u64, const std::string&) {}
 void GpuReplayMesh(gs::u64, const gs::u32*, gs::u32) {}
 std::string GpuShadowSummary() { return ""; }
+void SavePageFrame(const std::string&) {}
 bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     return gs::TheGs().Picture(pixels, width, height);
 }

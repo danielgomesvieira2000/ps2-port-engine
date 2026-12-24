@@ -555,6 +555,21 @@ void SetWindowBadge(const std::string& text);
 void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height);
 void ClearMoviePicture();
 bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height);
+/* A page of a port's own over the game's picture, which goes on being drawn
+   and is seen through it: as SetMoviePicture, in the picture's own shape,
+   with an alpha in each pixel's highest byte, its colours already multiplied
+   by it. `live`: the game goes on behind it (a network game), so its picture
+   is taken anew all the time; else now and then. ClearMoviePicture ends it.
+   PagePicture gives it as set, false when there is none; `made` counts what
+   was set. MoviePicture has nothing meanwhile. */
+void SetPagePicture(const std::vector<u32>& pixels, u32 width, u32 height, bool live);
+bool PageShown(u64* made = nullptr, bool* live = nullptr);
+bool PagePicture(std::vector<u32>* pixels, u32* width, u32* height);
+/* Such a page (page_w x page_h) over a picture of any size: BGRA, opaque, the page's size. */
+void PageOverPicture(const std::vector<u32>& page, u32 page_w, u32 page_h, const std::vector<u32>& game, u32 game_w,
+                     u32 game_h, std::vector<u32>* out);
+/* The page over the game's picture at the internal resolution, into a file (PS2HOST_PAGE_FRAMES: beside --frames' own). */
+void SavePageFrame(const std::string& path);
 void SetLoadingScreen(const std::vector<std::string>& lines);
 void SetLoadingPicture(const std::vector<u32>& pixels, u32 width, u32 height);
 bool LoadingScreen(std::vector<u32>* pixels);

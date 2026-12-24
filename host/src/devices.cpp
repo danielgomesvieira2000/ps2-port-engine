@@ -804,6 +804,19 @@ void FrameDone(u64 frame) {
         cover = std::move(scaled);
         covered = true;
     }
+    std::vector<u32> page, small(640 * 448), game;
+    if (!covered && PagePicture(&page, &movie_w, &movie_h)) {       // a port's page over the game's
+        for (u32 y = 0; y < 448; ++y)
+            for (u32 x = 0; x < 640; ++x) small[y * 640 + x] = page[std::size_t(y * movie_h / 448) * movie_w + x * movie_w / 640];
+        u32 game_w = 0, game_h = 0;
+        if (!gs::TheGs().Picture(&game, &game_w, &game_h)) game_w = game_h = 0;
+        PageOverPicture(small, 640, 448, game, game_w, game_h, &cover);
+        covered = true;
+        static const char* const page_frames = std::getenv("PS2HOST_PAGE_FRAMES");
+        std::snprintf(name, sizeof name, "/page_%06llu.bmp", static_cast<unsigned long long>(frame));
+        if (page_frames) SavePageFrame(page_frames + std::string(name));
+        std::snprintf(name, sizeof name, "/frame_%06llu.bmp", static_cast<unsigned long long>(frame));
+    }
     if (covered ? WriteCoverBmp(g_frames_dir + name, cover) : gs::TheGs().WriteBmp(g_frames_dir + name))
         ++g_frames_written;
     // VU1's memories beside the picture, for engine/tools/vudis.py.

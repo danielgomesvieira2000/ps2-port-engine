@@ -1341,7 +1341,76 @@ namespace {
 std::mutex g_movie_mutex;
 std::vector<u32> g_movie_picture;              // SetMoviePicture's, letterboxed
 u32 g_movie_width = 0, g_movie_height = 0;
+bool g_page_over = false, g_page_live = false;      // it is SetPagePicture's
+u64 g_page_made = 0;
+
+/* Two colours, `part` of 256 of the second. */
+inline u32 Between(u32 a, u32 b, u32 part) {
+    const u32 rest = 256 - part;
+    return (((a & 0xFF00FFu) * rest + (b & 0xFF00FFu) * part) >> 8 & 0xFF00FFu) |
+           (((a & 0x00FF00u) * rest + (b & 0x00FF00u) * part) >> 8 & 0x00FF00u);
+}
 }  // namespace
+
+void SetPagePicture(const std::vector<u32>& pixels, u32 width, u32 height, bool live) {
+    if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    g_movie_picture = pixels;
+    g_movie_width = width;
+    g_movie_height = height;
+    g_page_over = true;
+    g_page_live = live;
+    ++g_page_made;
+}
+
+bool PageShown(u64* made, bool* live) {
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    if (made) *made = g_page_made;
+    if (live) *live = g_page_live;
+    return g_page_over;
+}
+
+bool PagePicture(std::vector<u32>* pixels, u32* width, u32* height) {
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    if (!g_page_over) return false;
+    *pixels = g_movie_picture;
+    *width = g_movie_width;
+    *height = g_movie_height;
+    return true;
+}
+
+void PageOverPicture(const std::vector<u32>& page, u32 page_w, u32 page_h, const std::vector<u32>& game, u32 game_w,
+                     u32 game_h, std::vector<u32>* out) {
+    out->resize(std::size_t(page_w) * page_h);
+    const bool none = !game_w || !game_h || game.size() < std::size_t(game_w) * game_h;
+    // Where each point is in the game's picture, in 256ths, between two of its points.
+    const auto place = [](u32 i, u32 to, u32 from) {
+        const long long at = ((2LL * i + 1) * from * 256 / to - 256) / 2;
+        return u32(std::clamp<long long>(at, 0, (long long)(from - 1) * 256));
+    };
+    std::vector<u32> across(page_w), row(none ? 0 : game_w + 1);
+    if (!none) for (u32 x = 0; x < page_w; ++x) across[x] = place(x, page_w, game_w);
+    for (u32 y = 0; y < page_h; ++y) {
+        if (!none) {
+            const u32 at = place(y, page_h, game_h);
+            const u32* above = &game[std::size_t(at >> 8) * game_w];
+            const u32* below = &game[std::size_t(std::min((at >> 8) + 1, game_h - 1)) * game_w];
+            for (u32 x = 0; x < game_w; ++x) row[x] = Between(above[x], below[x], at & 0xFF);
+            row[game_w] = row[game_w - 1];
+        }
+        const u32* over = &page[std::size_t(y) * page_w];
+        u32* to = &(*out)[std::size_t(y) * page_w];
+        for (u32 x = 0; x < page_w; ++x) {
+            const u32 alpha = over[x] >> 24;
+            if (alpha == 255 || none) {
+                to[x] = 0xFF000000u | over[x];
+                continue;
+            }
+            const u32 under = Between(row[across[x] >> 8], row[(across[x] >> 8) + 1], across[x] & 0xFF), rest = 256 - alpha - (alpha >> 7);
+            to[x] = 0xFF000000u | ((over[x] & 0xFFFFFFu) + ((under & 0xFF00FFu) * rest >> 8 & 0xFF00FFu) + ((under & 0x00FF00u) * rest >> 8 & 0x00FF00u));
+        }
+    }
+}
 
 void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height) {
     if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
@@ -1364,6 +1433,7 @@ void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height) {
     }
     std::lock_guard<std::mutex> lock(g_movie_mutex);
     g_movie_picture = std::move(canvas);
+    g_page_over = false;
     g_movie_width = w;
     g_movie_height = h;
 }
@@ -1372,11 +1442,12 @@ void ClearMoviePicture() {
     std::lock_guard<std::mutex> lock(g_movie_mutex);
     g_movie_picture.clear();
     g_movie_width = g_movie_height = 0;
+    g_page_over = false;
 }
 
 bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height) {
     std::lock_guard<std::mutex> lock(g_movie_mutex);
-    if (g_movie_picture.empty()) return false;
+    if (g_movie_picture.empty() || g_page_over) return false;
     *pixels = g_movie_picture;
     *width = g_movie_width;
     *height = g_movie_height;
@@ -1446,6 +1517,12 @@ void PresentFrame() {
         bool got = MoviePicture(&pixels, &w, &h);   // a port's movie at its own resolution
         if (!got && (got = LoadingScreen(&pixels))) w = 640, h = 448;   // a port's loading screen in the game's place
         else got = (g_picture_source && g_picture_source(&pixels, &w, &h)) || gs::TheGs().Picture(&pixels, &w, &h);
+        std::vector<u32> page, both;
+        u32 page_w = 0, page_h = 0;
+        if (PagePicture(&page, &page_w, &page_h)) {     // a port's page over the game's
+            PageOverPicture(page, page_w, page_h, pixels, w, h, &both);
+            pixels = std::move(both), w = page_w, h = page_h, got = true;
+        }
         // (A lost device is no closed window: made again at the frame's start, gpu_bridge's RecoverLostGpu.)
         if (got && !g_display->Present(pixels.data(), w, h) && !ps2gpu::DeviceLost()) {
             std::fprintf(stderr, "[window] a picture could not be shown: the window closed\n");
