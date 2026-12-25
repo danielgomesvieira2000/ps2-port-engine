@@ -69,6 +69,19 @@ bool g_closed = false;
 
 #ifdef PS2HOST_VULKAN
 std::unique_ptr<ps2gpu::Display> g_display;
+std::function<void(const std::string&)> g_file_drop;       // SetFileDropHandler's
+std::mutex g_notice_lock;
+std::string g_notice_words;                                 // ShowWindowNotice's, not yet shown
+int g_notice_seconds = 0;
+
+bool TakeNotice(std::string* words, std::chrono::steady_clock::time_point* until) {
+    std::lock_guard<std::mutex> hold(g_notice_lock);
+    if (g_notice_words.empty()) return false;
+    *until = std::chrono::steady_clock::now() + std::chrono::seconds(g_notice_seconds);
+    words->swap(g_notice_words);
+    g_notice_words.clear();
+    return true;
+}
 std::thread::id g_window_thread;                    // the one that opened it, and pumps it
 std::atomic<std::int64_t> g_answered_ns{0};         // when it last looked at its events
 std::atomic<unsigned long> g_window_tid{0};         // (its thread, Windows' id: the freeze watch's)
@@ -776,6 +789,12 @@ bool PumpWindow() {
         // Tab: the texture pack on or off, said on the screen for two seconds.
         static std::chrono::steady_clock::time_point notice_until{};
         static bool notice = false;
+        for (const std::string& file : g_display->TakeDroppedFiles())
+            if (g_file_drop) g_file_drop(file);
+        if (std::string words; TakeNotice(&words, &notice_until)) {
+            SetWindowOverlay({words});
+            notice = true;
+        }
         if (g_display->TakeTexturePackToggle() && texture_pack::Count()) {
             const bool on = !texture_pack::Enabled();
             texture_pack::SetEnabled(on);
@@ -1050,6 +1069,24 @@ bool TakePanelMouse(PanelMouseState* state) {
 void SetWindowOverlay(const std::vector<std::string>& lines) {
     g_overlay_lines = lines;
     RefreshOverlay();
+}
+
+void SetFileDropHandler(std::function<void(const std::string&)> handler) {
+#ifdef PS2HOST_VULKAN
+    g_file_drop = std::move(handler);
+#else
+    (void)handler;
+#endif
+}
+
+void ShowWindowNotice(const std::string& words, int seconds) {
+#ifdef PS2HOST_VULKAN
+    std::lock_guard<std::mutex> hold(g_notice_lock);
+    g_notice_words = words;
+    g_notice_seconds = seconds;
+#else
+    (void)words, (void)seconds;
+#endif
 }
 
 void SetWindowBadge(const std::string& text) {

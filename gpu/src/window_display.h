@@ -52,6 +52,11 @@ public:
         texture_pack_ = false;
         return asked;
     }
+    std::vector<std::string> TakeDroppedFiles() override {
+        std::vector<std::string> files;
+        files.swap(dropped_);
+        return files;
+    }
     bool TakeFpsToggle() override {
         const bool asked = fps_toggle_;
         fps_toggle_ = false;
@@ -222,6 +227,7 @@ protected:
     std::atomic<std::int32_t> shown_x0_{0}, shown_y0_{0}, shown_w_{1}, shown_h_{1};
 
 private:
+    std::vector<std::string> dropped_;
     bool capture_ = false, texture_pack_ = false, fps_toggle_ = false;
     std::mutex title_lock_;
     std::string title_;

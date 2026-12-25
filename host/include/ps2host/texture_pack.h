@@ -69,6 +69,9 @@ struct Name {
 /* The pack in `directory` (and its folders): the files it has, by name. The
    number of them; 0 for none or no such folder. */
 std::size_t Open(const std::string& directory);
+/* Several folders as one pack: a texture more than one of them has is the first's. May be called again while the
+   game runs: what is drawn next is as the new folders have it. */
+std::size_t Open(const std::vector<std::string>& directories);
 std::size_t Count();
 
 /* Whether replacements are drawn (Tab, the "texture_pack" setting). Each
@@ -109,6 +112,9 @@ std::shared_ptr<const Image> Find(const Name& name, bool* pending);
    not decoded again. False for a name or PNG that cannot be read. Each
    change bumps Generation. */
 bool SetOverride(const std::string& name, const std::uint8_t* png, std::size_t bytes);
+/* A PNG's points as it has them (RGBA, a byte each, rows top down), for a port's own page; false when it is none, or larger
+   than `most` either way. */
+bool ReadPng(const std::vector<std::uint8_t>& png, std::uint32_t most, std::vector<std::uint32_t>* rgba, std::uint32_t* width, std::uint32_t* height);
 /* An override a game draws itself: its pixels (RGBA8 as a PNG's, rows top
    down, alpha as the GS's) as an image, its smaller levels made - kept to
    use (SetOverride below) as often as the game likes, no work again. */
