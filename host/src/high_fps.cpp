@@ -98,6 +98,17 @@ constexpr double kStepRate = 1e6 / 16683.0;    // the blanks' own, 59.94 (thread
 // game's frames, the first such stretch after a change let go (its catching
 // up).
 double g_cap = 0.0;
+// HighFpsKeepLimit: the limit outlives the frames' stops - since when it
+// stands, and FRAME RATE's value it was found at.
+bool g_cap_kept = false;
+std::chrono::steady_clock::time_point g_cap_from;
+std::string g_cap_setting;
+int g_cap_minutes = 3;                  // it stands so long; twice as long each time
+
+/* The game's frames have stopped: the limit forgotten, or kept. */
+void ForgetCap() {
+    if (!g_cap_kept) g_cap = 0.0;
+}
 int g_sampled = 0;                      // frames since the last look
 
 /* Into a rate above the game's own, the rate rises to it in eighths
@@ -126,6 +137,7 @@ double RiseMs() {
 }
 int g_looks = 0;                        // looks since the rate changed
 u64 g_late_seen = 0;                    // LatePictures at the last look
+unsigned g_late_made = 0;               // HighFpsLate's since it
 
 /* FRAME RATE, as pictures a second (60: none above the game's own):
    PS2HOST_FRAME_RATE, else the setting - 120, or "display", the screen's
@@ -164,6 +176,11 @@ double Wanted() {
     // Minimised: pictures nobody sees - the game's own rate (at 144 a race
     // took 2 cores, at 60 0.7), back up when the window is.
     if (WindowMinimized()) want = Own();
+    if (g_cap_kept && g_cap > 0.0 &&
+        (rate != g_cap_setting || std::chrono::steady_clock::now() - g_cap_from > std::chrono::minutes(g_cap_minutes))) {
+        g_cap_minutes = rate != g_cap_setting ? 3 : std::min(2 * g_cap_minutes, 60);
+        g_cap = 0.0;
+    }
     return g_cap > 0.0 ? std::min(want, g_cap) : want;
 }
 
@@ -173,15 +190,21 @@ double Wanted() {
 void KeepUp() {
     const int sample = int(2.0 * g_rate);
     if (++g_sampled < sample) return;
-    const u64 late_now = LatePictures(), late = late_now - g_late_seen;
+    const u64 late_now = LatePictures(), late = late_now - g_late_seen + g_late_made;
     g_late_seen = late_now;
+    g_late_made = 0;
     g_sampled = 0;
     if (g_looks++ == 0) return;         // (the change's own catching up)
     if (late * 20 > u64(sample)) {
         g_cap = std::max(Own(), 60.0 * std::ceil(g_rate / 60.0 - 1.0 - 1e-6));
+        if (g_cap_kept && late * 10 > u64(sample)) g_cap = std::max(Own(), std::min(g_cap, 60.0));
+        g_cap_from = std::chrono::steady_clock::now();
+        g_cap_setting = Setting("frame_rate", g_game.default_rate);
+        if (const char* env = std::getenv("PS2HOST_FRAME_RATE")) g_cap_setting = env;
         std::fprintf(stderr,
-                     "[high fps] %llu of %d pictures late at %.0f a second: %.0f until the game's frames next stop\n",
-                     static_cast<unsigned long long>(late), sample, g_rate, g_cap);
+                     "[high fps] %llu of %d pictures late at %.0f a second: %.0f %s\n",
+                     static_cast<unsigned long long>(late), sample, g_rate, g_cap,
+                     g_cap_kept ? "for some minutes" : "until the game's frames next stop");
     }
 }
 
@@ -761,7 +784,7 @@ void HighFpsPicture() {
     // calls): a change drains the GS thread - a hitch.
     static int differing = 0;
     const bool running = Running();
-    if (!running) g_cap = 0.0;          // (the next run tries the setting's rate again)
+    if (!running) ForgetCap();          // (the next run tries the setting's rate again)
     const double want = running ? Wanted() : Own();
     const double now = g_target > 0.0 ? g_target : g_rate > 0.0 ? g_rate : Own();
     differing = std::fabs(want - now) >= 0.5 ? differing + 1 : 0;
@@ -820,7 +843,7 @@ void HighFpsBlank() {
 void HighFpsLeave(const char* why) {
     if (g_rate <= 0.0) return;
     std::fprintf(stderr, "[high fps] %.0f pictures a second (%s)\n", Own(), why);
-    g_cap = 0.0;
+    ForgetCap();
     g_target = 0.0;
     g_placed.clear();
     for (CameraValues& v : g_cameras) v.placing = false;
@@ -830,6 +853,10 @@ void HighFpsLeave(const char* why) {
     SetBlankRate(0.0);
     SetFastForward(1);
 }
+
+void HighFpsLate(unsigned pictures) { g_late_made += pictures; }
+
+void HighFpsKeepLimit(bool on) { g_cap_kept = on, g_cap = 0.0, g_cap_minutes = 3; }
 
 double HighFpsRate() { return g_rate; }
 
