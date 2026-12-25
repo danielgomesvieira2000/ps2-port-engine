@@ -195,26 +195,21 @@ std::uint32_t Features(const FragmentParams& p) {
 }
 
 struct Image {
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    // Where in `memory` (ImageMemory: a piece of a block, of a size class -
-    // class 0 its own allocation), and of which memory type.
-    std::uint64_t offset = 0;
-    std::uint32_t piece_class = 0, memory_type = 0;
-    VkImageView view = VK_NULL_HANDLE;
-    VkImageView words = VK_NULL_HANDLE;     /* an RGBA8 image's texels as 32-bit words (gs.frag's gather) */
+    gfx::Image image = nullptr;
+    gfx::View view = nullptr;
+    gfx::View words = nullptr;              /* an RGBA8 image's texels as 32-bit words (gs.frag's gather) */
     std::uint32_t width = 0, height = 0;    // in GS pixels
     std::uint32_t scale = 1;                // the image's pixels to a GS pixel, each way (targets, depth)
     std::uint32_t levels = 1;               // mipmap levels (a texture pack's replacements)
     std::uint32_t pw() const { return width * scale; }
     std::uint32_t ph() const { return height * scale; }
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkImageUsageFlags usage = 0;                 /* as made (MakeImage) */
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    gfx::State state = gfx::State::kUndefined;
+    std::uint32_t use = 0;                  /* gfx::Use, as made (MakeImage) */
+    std::uint32_t aspects = gfx::kColour;
     VkDescriptorSet sampled = VK_NULL_HANDLE;   /* a target read by the DATE setup pass */
     VkDescriptorSet storage = VK_NULL_HANDLE;   /* a target as the swizzle's storage image */
-    VkImageView depth_view = VK_NULL_HANDLE;    /* a depth buffer's depth alone, to sample */
-    VkImageView stencil_view = VK_NULL_HANDLE;  /* ...and its stencil alone (bit 2: a car's paint) */
+    gfx::View depth_view = nullptr;    /* a depth buffer's depth alone, to sample */
+    gfx::View stencil_view = nullptr;  /* ...and its stencil alone (bit 2: a car's paint) */
     VkDescriptorSet depth_sampled = VK_NULL_HANDLE;     /* ...for the swizzle */
     /* ANTI-ALIASING's MSAA (SetGpuMsaa): a target's (or depth buffer's) multisampled copy, which its passes
        draw into and resolve from - `msaa_stale` when this image was written otherwise since (it is filled
@@ -226,11 +221,11 @@ struct Image {
 
 std::uint64_t g_msaa_expands = 0;               // (MSAA: twins filled again from their images)
 
-// (MSAA: the renderer's own layout changes of an image with a twin - not a write that makes the twin stale)
+// (MSAA: the renderer's own state changes of an image with a twin - not a write that makes the twin stale)
 bool g_msaa_quiet = false;
 
 // Depth with stencil: the stencil carries the destination alpha test.
-constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+constexpr gfx::Format kDepthFormat = gfx::Format::kDepth32Stencil8;
 
 // The GS's Z as the depth images hold it, and back: gs_depth.glsl's mapping
 // (Z / 2^33 below FF800000, each Z from there its own float 2^-24 apart -
@@ -263,6 +258,9 @@ std::uint32_t ZOfDepth(float depth) {
     return kDepthTop + std::uint32_t(std::min((d - kDepthTopAt) * 16777216.0 + 0.5, 8388607.0));
 }
 
+// (what is not on gfx yet: passes and pipelines)
+constexpr VkFormat kVkDepthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+
 struct Texture {
     Image image;
     VkDescriptorSet sets[28] = {};      /* by sampler (samplers_, then replacement_samplers_) */
@@ -291,35 +289,23 @@ std::uint64_t g_area_cuts = 0;                  // passes cut to their attachmen
 std::uint64_t g_beside = 0;     // work recorded beside an open deferred pass (RecordBeside)
 std::uint64_t g_renamed = 0;    // textures decoded into another image for it (TextureFromMemory)
 
-void Transition(gfx::Commands* cmd, Image& t, VkImageLayout to, VkAccessFlags dst_access,
-                VkPipelineStageFlags dst_stage) {
+/* An image ready for `to` (read by `readers`' shaders, where that is what it is for), what was written to it seen. */
+void Transition(gfx::Commands* cmd, Image& t, gfx::State to, gfx::Stage readers = gfx::kFragmentStage) {
     // (written otherwise than through its twin: the twin stale)
     if (t.msaa && !g_msaa_quiet &&
-        (to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || to == VK_IMAGE_LAYOUT_GENERAL ||
-         to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
+        (to == gfx::State::kCopyTo || to == gfx::State::kStorage || to == gfx::State::kColourTarget ||
+         to == gfx::State::kDepthTarget))
         t.msaa_stale = true;
-    if (t.layout == to) return;
+    if (t.state == to) return;
     ++g_transitions;
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.oldLayout = t.layout;
-    b.newLayout = to;
-    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    b.dstAccessMask = dst_access;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = t.image;
-    b.subresourceRange = {t.aspect, 0, t.levels, 0, 1};
-    vkCmdPipelineBarrier(Vk(cmd), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
-    t.layout = to;
+    cmd->Move(t.image, t.aspects, t.levels, t.state, to, readers);
+    t.state = to;
 }
 
 /* Everything written so far, visible to everything after. */
 void MemoryBarrier(gfx::Commands* cmd) {
     ++g_barriers;
-    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(Vk(cmd), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0,
-                         nullptr, 0, nullptr);
+    cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kAll);
 }
 
 /* decode.comp's push constants: GsTextureDecode without the CLUT. */
@@ -677,12 +663,12 @@ public:
     bool DisplayTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint64_t* image, int* layout,
                        std::uint32_t* width, std::uint32_t* height) override {
         auto found = targets_.find(Key{fbp, fbw, psm});
-        if (found == targets_.end() || !found->second.image || found->second.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+        if (found == targets_.end() || !found->second.image || found->second.state == gfx::State::kUndefined)
             return false;
         Kick();                         // the drawing, on the queue before the picture's copy
         const Image& t = found->second;
-        *image = reinterpret_cast<std::uint64_t>(t.image);
-        *layout = int(t.layout);
+        *image = g_.NativeImage(t.image);
+        *layout = g_.NativeState(t.state);
         *width = t.pw();
         *height = t.ph();
         return true;
@@ -725,34 +711,15 @@ private:
        nothing (dynamic rendering wants one attachment layout throughout). */
     Image* DepthFor(std::uint32_t key, std::uint32_t width, std::uint32_t height);
     Image* FeedbackFor(const Image& t);
-    bool MakeImage(Image& image, std::uint32_t width, std::uint32_t height, VkImageUsageFlags usage,
-                   VkFormat format = VK_FORMAT_R8G8B8A8_UNORM, std::uint32_t scale = 1, std::uint32_t levels = 1,
-                   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+    /* (`use`: gfx::Use) */
+    bool MakeImage(Image& image, std::uint32_t width, std::uint32_t height, std::uint32_t use,
+                   gfx::Format format = gfx::Format::kRgba8, std::uint32_t scale = 1, std::uint32_t levels = 1,
+                   std::uint32_t samples = 1);
+    /* An image, once more after what is spare is let go where the GPU's memory is short. */
+    bool NewImage(const gfx::ImageDesc& desc, gfx::Image* image);
     void DestroyImage(Image& image);
-    /* Device-local memory for images: pieces of 64 MB blocks, a power of two
-       (64 KB to 16 MB) each, kept for reuse once freed - the textures that
-       come and go a frame (a full cache, a new area of a track) made no
-       allocation of the driver's each (vkAllocateMemory goes to the system's
-       kernel). Larger, an allocation of its own. */
-    bool ImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& image);
-    bool TryImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& image);
-    void FreeImageMemory(VkDeviceMemory memory, std::uint64_t offset, std::uint32_t piece_class, std::uint32_t type);
-    std::map<std::uint64_t, std::vector<std::pair<VkDeviceMemory, VkDeviceSize>>> image_pieces_;   // (type, class) -> free
-    std::vector<VkDeviceMemory> image_blocks_;
-    /* A block's pieces in use, and its kind's blocks: a block none of whose
-       pieces is used goes back to the driver (one of each kind kept) - kept
-       for ever, a long game's blocks of every size it had ever used came to
-       the GPU's whole memory (8 GB, the TEXTURE FILTER changed a few times:
-       each its textures' sizes), and its next image was not made (a texture
-       white, MSAA's target missing). */
-    struct BlockUse {
-        std::uint64_t kind = 0;         // image_pieces_'s key
-        std::uint32_t live = 0;
-    };
-    std::unordered_map<VkDeviceMemory, BlockUse> image_block_use_;
-    std::map<std::uint64_t, std::uint32_t> image_kind_blocks_;
     /* What can go when the GPU's memory is short: the pooled textures (their
-       images, sets) and the blocks left empty by them. */
+       images, sets) and the memory left spare by them. */
     void FreeSpareImages();
     void Fill(Texture& texture, const std::uint32_t* pixels);
     VkPipeline PipelineFor(std::uint32_t key);
@@ -910,7 +877,7 @@ private:
     VkDescriptorSetLayout msaa_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool msaa_pool_ = VK_NULL_HANDLE;
     VkSampler msaa_sampler_ = VK_NULL_HANDLE;
-    std::map<std::pair<VkImageView, VkImageView>, VkDescriptorSet> msaa_sets_;
+    std::map<std::pair<gfx::View, gfx::View>, VkDescriptorSet> msaa_sets_;
     bool MakeMsaaExpand();
     void EndPass(gfx::Commands* cmd, PassEnd why = kEndOther) {
         if (!open_target_) return;
@@ -934,7 +901,7 @@ private:
        Kept here, for every pass whatever asks for it: each attachment's size by its view (MakeImage,
        DestroyImage); a pass's area cut to the smallest of its own (Within, BeginRendering); a draw's scissor
        cut to the pass's area (SetScissor). A cut is told (the first few): what asked was wrong. */
-    std::unordered_map<VkImageView, VkExtent2D> attachment_extents_;
+    std::unordered_map<gfx::View, VkExtent2D> attachment_extents_;
     VkRect2D pass_limit_{};                 // the open pass's area (an empty one: nothing of it drawn)
     VkExtent2D AttachmentsExtent(const VkRenderingInfo& ri) const;
     VkRect2D Within(const VkRenderingInfo& ri) const;
@@ -997,14 +964,14 @@ private:
     VkRect2D pass_area_{};                  // the image's whole, at the pass's start
     std::int32_t pass_x0_ = 0, pass_y0_ = 0, pass_x1_ = 0, pass_y1_ = 0;    // the draws' bounds (x1, y1 past)
     bool pass_drew_ = false, pass_depth_read_ = false, pass_depth_written_ = false;
-    std::vector<VkImage> pass_sampled_;     // the images the open deferred pass's draws read
+    std::vector<gfx::Image> pass_sampled_;  // the images the open deferred pass's draws read
     /* Work recorded beside the open deferred pass - ahead of it, the pass
        left open - where it writes nothing the pass's draws read: no image of
-       theirs (`image`, or none: VK_NULL_HANDLE) and not the CLUT buffer
+       theirs (`image`, or none: null) and not the CLUT buffer
        (`clut`), which every draw reads (gs.frag's set 1). Else the pass ends
        first, as always. */
     template <typename F>
-    void RecordBeside(VkImage image, bool clut, F&& record) {
+    void RecordBeside(gfx::Image image, bool clut, F&& record) {
         if (pass_cmd_ && !clut &&
             (!image || std::find(pass_sampled_.begin(), pass_sampled_.end(), image) == pass_sampled_.end())) {
             ++g_beside;
@@ -1309,9 +1276,9 @@ private:
     /* The scene's depth GsEffects saved, as gs.frag's set 2 (soft
        particles): made again when its view changes; null for none. */
     VkDescriptorSet scene_set_ = VK_NULL_HANDLE;
-    VkImageView scene_view_ = VK_NULL_HANDLE;
+    gfx::View scene_view_ = nullptr;
     VkDescriptorSet SceneDepthSet() {
-        const VkImageView view = Vk(effects_.SceneDepth());
+        const gfx::View view = effects_.SceneDepth();
         if (!view) return VK_NULL_HANDLE;
         if (view == scene_view_ && scene_set_) return scene_set_;
         if (!scene_set_) {
@@ -1323,8 +1290,8 @@ private:
         }
         // (once the GPU is done with the set as it was: a scale's change, idle)
         const VkDescriptorImageInfo info[2] = {
-            {samplers_[3], view, VK_IMAGE_LAYOUT_GENERAL},
-            {samplers_[3], blank_.image.words, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+            {samplers_[3], Vk(view), VK_IMAGE_LAYOUT_GENERAL},
+            {samplers_[3], Vk(blank_.image.words), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
         VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         for (int i = 0; i < 2; ++i) {
             writes[i].dstSet = scene_set_;
@@ -1385,9 +1352,9 @@ gfx::Buffer VulkanGsRenderer::Buffer(std::uint64_t bytes, std::uint32_t use, voi
     return g_.MakeBuffer(bytes, use, gfx::Memory::kHost, mapped);
 }
 
-bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t height, VkImageUsageFlags usage,
-                                 VkFormat format, std::uint32_t scale, std::uint32_t levels,
-                                 VkSampleCountFlagBits samples) {
+bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t height, std::uint32_t use,
+                                 gfx::Format format, std::uint32_t scale, std::uint32_t levels,
+                                 std::uint32_t samples) {
     // Not made, nothing of it is left (an image without its memory or its view, drawn into or read, is a device
     // lost): the caller's `t` empty again, its size too - asked again, tried again.
     auto unmade = [&] {
@@ -1398,54 +1365,26 @@ bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t he
     t.height = height;
     t.scale = std::max(1u, scale);
     t.levels = std::max(1u, levels);
-    t.aspect = format == kDepthFormat           ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
-               : format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                : VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {t.pw(), t.ph(), 1};
-    ici.mipLevels = t.levels;
-    ici.arrayLayers = 1;
-    ici.samples = samples;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = usage;
-    t.usage = usage;
+    t.aspects = format == kDepthFormat ? gfx::kDepth | gfx::kStencil : gfx::kColour;
+    t.use = use;
     // An RGBA8 image a draw reads is read as 32-bit words as well: four
-    // texels in one gather (gs.frag's Sample). The two formats named, so a
-    // driver can keep its compression.
-    const bool words = format == VK_FORMAT_R8G8B8A8_UNORM && (usage & VK_IMAGE_USAGE_SAMPLED_BIT);
-    const VkFormat both[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT};
-    VkImageFormatListCreateInfo formats{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-    formats.viewFormatCount = 2;
-    formats.pViewFormats = both;
-    if (words) {
-        ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        if (g_image_format_list) ici.pNext = &formats;
-    }
-    if (vkCreateImage(g_.device, &ici, nullptr, &t.image) != VK_SUCCESS) return unmade();
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(g_.device, t.image, &req);
-    if (!ImageMemory(req, g_.FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), t)) return unmade();
-    if (vkBindImageMemory(g_.device, t.image, t.memory, t.offset) != VK_SUCCESS) return unmade();
-    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = t.image;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = format;
-    vci.subresourceRange = {t.aspect, 0, t.levels, 0, 1};
-    if (vkCreateImageView(g_.device, &vci, nullptr, &t.view) != VK_SUCCESS) return unmade();
-    if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
-        attachment_extents_[t.view] = {t.pw(), t.ph()};
-    if (words) {
-        vci.format = VK_FORMAT_R32_UINT;
-        if (vkCreateImageView(g_.device, &vci, nullptr, &t.words) != VK_SUCCESS) return unmade();
-        vci.format = format;
-    }
-    if (format == kDepthFormat && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-        vci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(g_.device, &vci, nullptr, &t.depth_view) != VK_SUCCESS) return unmade();
-        vci.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(g_.device, &vci, nullptr, &t.stencil_view) != VK_SUCCESS) return unmade();
+    // texels in one gather (gs.frag's Sample).
+    const bool words = format == gfx::Format::kRgba8 && (use & gfx::kUseSampled);
+    gfx::ImageDesc desc;
+    desc.width = t.pw();
+    desc.height = t.ph();
+    desc.levels = t.levels;
+    desc.samples = samples;
+    desc.format = format;
+    desc.use = use;
+    desc.words = words;
+    if (!NewImage(desc, &t.image)) return unmade();
+    if (!(t.view = g_.MakeView(t.image, format, t.aspects, t.levels))) return unmade();
+    if (use & (gfx::kUseColour | gfx::kUseDepth)) attachment_extents_[t.view] = {t.pw(), t.ph()};
+    if (words && !(t.words = g_.MakeView(t.image, gfx::Format::kR32Uint, t.aspects, t.levels))) return unmade();
+    if (format == kDepthFormat && (use & gfx::kUseSampled)) {
+        if (!(t.depth_view = g_.MakeView(t.image, format, gfx::kDepth, 1))) return unmade();
+        if (!(t.stencil_view = g_.MakeView(t.image, format, gfx::kStencil, 1))) return unmade();
     }
     return true;
 }
@@ -1454,11 +1393,10 @@ bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t he
    buffer the expansion can read). */
 bool VulkanGsRenderer::Twins(Image& t, Image& depth) {
     if (t.width < 256 || t.height < 192 || !depth.depth_view || t.msaa_failed || depth.msaa_failed) return false;
-    auto make = [&](Image& image, VkFormat format, VkImageUsageFlags usage) {
+    auto make = [&](Image& image, gfx::Format format, std::uint32_t use) {
         if (image.msaa) return true;
         Image* twin = new Image;
-        if (!MakeImage(*twin, image.width, image.height, usage, format, image.scale, 1,
-                       VkSampleCountFlagBits(msaa_samples_))) {
+        if (!MakeImage(*twin, image.width, image.height, use, format, image.scale, 1, msaa_samples_)) {
             DestroyImage(*twin);
             delete twin;
             image.msaa_failed = true;
@@ -1470,8 +1408,7 @@ bool VulkanGsRenderer::Twins(Image& t, Image& depth) {
         image.msaa_stale = true;
         return true;
     };
-    return make(t, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-           make(depth, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    return make(t, gfx::Format::kRgba8, gfx::kUseColour) && make(depth, kDepthFormat, gfx::kUseDepth);
 }
 
 /* The stale twins filled again from their images: a pass of their own (the images read, not resolved into),
@@ -1485,8 +1422,8 @@ void VulkanGsRenderer::ExpandTwins(gfx::Commands* cmd, Image& t, Image& depth) {
         ai.pSetLayouts = &msaa_set_layout_;
         if (vkAllocateDescriptorSets(g_.device, &ai, &set) != VK_SUCCESS) set = VK_NULL_HANDLE;
         if (set) {
-            const VkDescriptorImageInfo colour{msaa_sampler_, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            const VkDescriptorImageInfo z{msaa_sampler_, depth.depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo colour{msaa_sampler_, Vk(t.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo z{msaa_sampler_, Vk(depth.depth_view), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
             for (int i = 0; i < 2; ++i) {
                 writes[i].dstSet = set;
@@ -1502,24 +1439,18 @@ void VulkanGsRenderer::ExpandTwins(gfx::Commands* cmd, Image& t, Image& depth) {
     t.msaa_stale = depth.msaa_stale = false;
     if (!set) return;
     g_msaa_quiet = true;
-    Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    Transition(cmd, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    Transition(cmd, *t.msaa, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    Transition(cmd, *depth.msaa, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    Transition(cmd, t, gfx::State::kSampled);
+    Transition(cmd, depth, gfx::State::kDepthSampled);
+    Transition(cmd, *t.msaa, gfx::State::kColourTarget);
+    Transition(cmd, *depth.msaa, gfx::State::kDepthTarget);
     g_msaa_quiet = false;
     VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    colour.imageView = t.msaa->view;
+    colour.imageView = Vk(t.msaa->view);
     colour.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     colour.loadOp = colour_stale ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
     colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingAttachmentInfo z{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    z.imageView = depth.msaa->view;
+    z.imageView = Vk(depth.msaa->view);
     z.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     z.loadOp = depth_stale ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
     z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1620,8 +1551,8 @@ bool VulkanGsRenderer::MakeMsaaExpand() {
         VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         rendering.colorAttachmentCount = 1;
         rendering.pColorAttachmentFormats = &format;
-        rendering.depthAttachmentFormat = kDepthFormat;
-        rendering.stencilAttachmentFormat = kDepthFormat;
+        rendering.depthAttachmentFormat = kVkDepthFormat;
+        rendering.stencilAttachmentFormat = kVkDepthFormat;
         VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pci.pNext = &rendering;
         pci.stageCount = 2;
@@ -1722,7 +1653,7 @@ void VulkanGsRenderer::DestroyImage(Image& t) {
     }
     if (!framebuffers_.empty() && t.view) {
         for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
-            if (it->first.colour == t.view || it->first.depth == t.view) {
+            if (it->first.colour == Vk(t.view) || it->first.depth == Vk(t.view)) {
                 vkDestroyFramebuffer(g_.device, it->second, nullptr);
                 it = framebuffers_.erase(it);
             } else {
@@ -1730,23 +1661,20 @@ void VulkanGsRenderer::DestroyImage(Image& t) {
             }
         }
     }
-    effects_.ForgetView(Gfx(t.view));
+    effects_.ForgetView(t.view);
     if (t.view) attachment_extents_.erase(t.view);
-    if (t.view) vkDestroyImageView(g_.device, t.view, nullptr);
-    if (t.words) vkDestroyImageView(g_.device, t.words, nullptr);
-    if (t.depth_view) vkDestroyImageView(g_.device, t.depth_view, nullptr);
-    if (t.stencil_view) {
-        effects_.ForgetView(Gfx(t.stencil_view));
-        vkDestroyImageView(g_.device, t.stencil_view, nullptr);
-    }
-    if (t.image) vkDestroyImage(g_.device, t.image, nullptr);
-    if (t.memory) FreeImageMemory(t.memory, t.offset, t.piece_class, t.memory_type);
+    g_.Destroy(t.view);
+    g_.Destroy(t.words);
+    g_.Destroy(t.depth_view);
+    if (t.stencil_view) effects_.ForgetView(t.stencil_view);
+    g_.Destroy(t.stencil_view);
+    g_.Destroy(t.image);
     t = Image{};
 }
 
-/* ImageMemory's, and on a failure (the GPU's memory short) once more after
+/* The device's, and on a failure (the GPU's memory short) once more after
    what is spare is let go - not an image missing at once. */
-bool VulkanGsRenderer::ImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& t) {
+bool VulkanGsRenderer::NewImage(const gfx::ImageDesc& desc, gfx::Image* image) {
     // PS2HOST_GPU_MEMORY_SHORT=n (a test): every nth image's first try taken as failed - what is spare let go.
     static const int short_every = std::getenv("PS2HOST_GPU_MEMORY_SHORT") ? std::atoi(std::getenv("PS2HOST_GPU_MEMORY_SHORT")) : 0;
     static int tries = 0;
@@ -1755,70 +1683,18 @@ bool VulkanGsRenderer::ImageMemory(const VkMemoryRequirements& req, std::uint32_
     static const int none_every = std::getenv("PS2HOST_GPU_MEMORY_NONE") ? std::atoi(std::getenv("PS2HOST_GPU_MEMORY_NONE")) : 0;
     static int asked = 0;
     if (none_every > 0 && ++asked % none_every == 0) return false;
-    if (!pretend && TryImageMemory(req, type, t)) return true;
+    if (!pretend) {
+        const gfx::Made made = g_.MakeImage(desc, image);
+        if (made != gfx::Made::kNoMemory) return made == gfx::Made::kYes;
+    }
     FreeSpareImages();
-    if (TryImageMemory(req, type, t)) return true;
+    const gfx::Made made = g_.MakeImage(desc, image);
+    if (made != gfx::Made::kNoMemory) return made == gfx::Made::kYes;
     static int told = 0;
     if (told++ < 5)
-        std::fprintf(stderr, "[ps2gpu] no GPU memory for an image of %llu KB (%zu textures, %zu blocks)\n",
-                     static_cast<unsigned long long>(req.size >> 10), textures_.size(), image_blocks_.size());
+        std::fprintf(stderr, "[ps2gpu] no GPU memory for an image of %ux%u (%zu textures, %zu blocks)\n", desc.width,
+                     desc.height, textures_.size(), g_.MemoryBlocks());
     return false;
-}
-
-bool VulkanGsRenderer::TryImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& t) {
-    constexpr std::uint64_t kBlock = std::uint64_t(64) << 20, kLargest = std::uint64_t(16) << 20;
-    std::uint32_t piece_class = 16;                 // 64 KB
-    while ((std::uint64_t(1) << piece_class) < std::max(req.size, req.alignment)) ++piece_class;
-    t.memory_type = type;
-    if ((std::uint64_t(1) << piece_class) > kLargest) {
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = type;
-        t.piece_class = 0;
-        t.offset = 0;
-        return vkAllocateMemory(g_.device, &mai, nullptr, &t.memory) == VK_SUCCESS;
-    }
-    const std::uint64_t kind = std::uint64_t(type) << 32 | piece_class;
-    auto& free = image_pieces_[kind];
-    if (free.empty()) {
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = kBlock;
-        mai.memoryTypeIndex = type;
-        VkDeviceMemory block = VK_NULL_HANDLE;
-        if (vkAllocateMemory(g_.device, &mai, nullptr, &block) != VK_SUCCESS) return false;
-        image_blocks_.push_back(block);
-        image_block_use_[block] = BlockUse{kind, 0};
-        ++image_kind_blocks_[kind];
-        const std::uint64_t piece = std::uint64_t(1) << piece_class;
-        for (std::uint64_t at = kBlock; at >= piece; at -= piece) free.emplace_back(block, at - piece);
-    }
-    t.memory = free.back().first;
-    t.offset = free.back().second;
-    t.piece_class = piece_class;
-    free.pop_back();
-    ++image_block_use_[t.memory].live;
-    return true;
-}
-
-void VulkanGsRenderer::FreeImageMemory(VkDeviceMemory memory, std::uint64_t offset, std::uint32_t piece_class,
-                                       std::uint32_t type) {
-    if (!piece_class) {
-        vkFreeMemory(g_.device, memory, nullptr);
-        return;
-    }
-    const std::uint64_t kind = std::uint64_t(type) << 32 | piece_class;
-    auto& free = image_pieces_[kind];
-    free.emplace_back(memory, offset);
-    auto use = image_block_use_.find(memory);
-    static const bool keep_blocks = std::getenv("PS2HOST_GPU_KEEP_BLOCKS") != nullptr;      // (a test: as before)
-    if (use == image_block_use_.end() || --use->second.live || image_kind_blocks_[kind] <= 1 || keep_blocks) return;
-    // (none of its pieces used, and another of its kind kept: back to the driver)
-    free.erase(std::remove_if(free.begin(), free.end(), [&](const auto& piece) { return piece.first == memory; }),
-               free.end());
-    image_blocks_.erase(std::find(image_blocks_.begin(), image_blocks_.end(), memory));
-    image_block_use_.erase(use);
-    --image_kind_blocks_[kind];
-    vkFreeMemory(g_.device, memory, nullptr);
 }
 
 void VulkanGsRenderer::FreeSpareImages() {
@@ -1835,23 +1711,8 @@ void VulkanGsRenderer::FreeSpareImages() {
         list.clear();
     }
     pooled_textures_ -= std::min(pooled_textures_, freed);
-    // (the kinds' last blocks too, when empty)
-    for (auto it = image_block_use_.begin(); it != image_block_use_.end();) {
-        if (it->second.live) {
-            ++it;
-            continue;
-        }
-        const VkDeviceMemory block = it->first;
-        auto& free = image_pieces_[it->second.kind];
-        free.erase(std::remove_if(free.begin(), free.end(), [&](const auto& piece) { return piece.first == block; }),
-                   free.end());
-        image_blocks_.erase(std::find(image_blocks_.begin(), image_blocks_.end(), block));
-        --image_kind_blocks_[it->second.kind];
-        vkFreeMemory(g_.device, block, nullptr);
-        it = image_block_use_.erase(it);
-    }
-    std::fprintf(stderr, "[ps2gpu] the GPU's memory short: %zu spare textures let go (%zu blocks left)\n", freed,
-                 image_blocks_.size());
+    const std::size_t left = g_.LetGoSpareMemory();
+    std::fprintf(stderr, "[ps2gpu] the GPU's memory short: %zu spare textures let go (%zu blocks left)\n", freed, left);
 }
 
 bool VulkanGsRenderer::Init(std::string* error) {
@@ -2043,7 +1904,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
         if (mesh) vkDestroyPipeline(g_.device, mesh, nullptr);
     }
     const std::uint32_t white = 0xFFFFFFFFu;
-    if (!MakeImage(blank_.image, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    if (!MakeImage(blank_.image, 1, 1, gfx::kUseSampled | gfx::kUseCopyTo)) {
         if (error) *error = "no image for the blank texture";
         return false;
     }
@@ -2371,8 +2232,8 @@ bool VulkanGsRenderer::MakeDepthPipelines() {
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    rendering.depthAttachmentFormat = kDepthFormat;
-    rendering.stencilAttachmentFormat = kDepthFormat;
+    rendering.depthAttachmentFormat = kVkDepthFormat;
+    rendering.stencilAttachmentFormat = kVkDepthFormat;
     VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     pci.renderPass = CompatiblePass(false);
     if (!pci.renderPass) pci.pNext = &rendering;
@@ -2435,7 +2296,7 @@ VkRenderPass VulkanGsRenderer::RenderPass(bool colour, std::uint32_t ops) {
         c.initialLayout = c.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
     VkAttachmentDescription& z = attachments[count++];
-    z.format = kDepthFormat;
+    z.format = kVkDepthFormat;
     z.samples = VK_SAMPLE_COUNT_1_BIT;
     z.loadOp = LoadOp(ops >> 4);
     z.storeOp = StoreOp(ops >> 6);
@@ -2471,7 +2332,7 @@ VkExtent2D VulkanGsRenderer::AttachmentsExtent(const VkRenderingInfo& ri) const 
     VkExtent2D most{UINT32_MAX, UINT32_MAX};
     auto take = [&](VkImageView view) {
         if (!view) return;
-        auto found = attachment_extents_.find(view);
+        auto found = attachment_extents_.find(Gfx(view));
         // (a view not MakeImage's: none is drawn into - nothing of it known, nothing drawn)
         const VkExtent2D extent = found != attachment_extents_.end() ? found->second : VkExtent2D{0, 0};
         most.width = std::min(most.width, extent.width);
@@ -2574,8 +2435,7 @@ VkDescriptorSet VulkanGsRenderer::DepthSampledSet(Image& image) {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &depth_set_layout_;
     if (vkAllocateDescriptorSets(g_.device, &ai, &image.depth_sampled) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo info{samplers_[3], image.depth_view,
-                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo info{samplers_[3], Vk(image.depth_view), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = image.depth_sampled;
     write.descriptorCount = 1;
@@ -2587,8 +2447,7 @@ VkDescriptorSet VulkanGsRenderer::DepthSampledSet(Image& image) {
 
 void VulkanGsRenderer::DepthOut(gfx::Commands* cmd, const SwizzleParams& params, Image& d) {
     drawn_ = DrawState{};
-    Transition(cmd, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    Transition(cmd, d, gfx::State::kDepthSampled, gfx::kComputeStage);
     const VkDescriptorSet sets[2] = {swizzle_set_, DepthSampledSet(d)};
     if (!sets[0] || !sets[1]) return;      // (no set to be had: nothing bound in its place)
     vkCmdBindPipeline(Vk(cmd), VK_PIPELINE_BIND_POINT_COMPUTE, swizzle_depth_pipeline_);
@@ -2602,11 +2461,9 @@ void VulkanGsRenderer::DepthOut(gfx::Commands* cmd, const SwizzleParams& params,
 void VulkanGsRenderer::DepthIn(gfx::Commands* cmd, const SwizzleParams& params, Image& d) {
     drawn_ = DrawState{};
     d.msaa_stale = true;
-    Transition(cmd, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    Transition(cmd, d, gfx::State::kDepthTarget);
     VkRenderingAttachmentInfo z{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    z.imageView = d.view;
+    z.imageView = Vk(d.view);
     z.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     z.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2640,7 +2497,7 @@ VkDescriptorSet VulkanGsRenderer::StorageSet(Image& image) {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &image_set_layout_;
     if (vkAllocateDescriptorSets(g_.device, &ai, &image.storage) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo info{VK_NULL_HANDLE, image.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo info{VK_NULL_HANDLE, Vk(image.view), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = image.storage;
     write.descriptorCount = 1;
@@ -2659,7 +2516,7 @@ VkDescriptorSet VulkanGsRenderer::TextureStorageSet(Image& image) {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &image_set_layout_;
     if (vkAllocateDescriptorSets(g_.device, &ai, &image.storage) != VK_SUCCESS) return image.storage = VK_NULL_HANDLE;
-    VkDescriptorImageInfo info{VK_NULL_HANDLE, image.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo info{VK_NULL_HANDLE, Vk(image.view), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = image.storage;
     write.descriptorCount = 1;
@@ -2672,8 +2529,7 @@ VkDescriptorSet VulkanGsRenderer::TextureStorageSet(Image& image) {
 /* The swizzle on a colour target's image itself (GENERAL, as storage). */
 void VulkanGsRenderer::SwizzleImage(gfx::Commands* cmd, const SwizzleParams& params, Image& image) {
     drawn_ = DrawState{};
-    Transition(cmd, image, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    Transition(cmd, image, gfx::State::kStorage);
     const VkDescriptorSet sets[2] = {swizzle_set_, StorageSet(image)};
     if (!sets[0] || !sets[1]) return;      // (no set to be had: nothing bound in its place)
     VkPipeline pipeline = swizzle_image_pipeline_;
@@ -2701,7 +2557,7 @@ void VulkanGsRenderer::MemoryWrite(std::uint32_t begin, std::uint32_t end, const
     if (!mapped) return;
     std::memcpy(mapped, bytes, std::size_t(size));
     // (Local memory: read by decodes, swizzles and reloads, never by a draw.)
-    RecordBeside(VK_NULL_HANDLE, false, [&](gfx::Commands* cmd) {
+    RecordBeside(nullptr, false, [&](gfx::Commands* cmd) {
         MemoryBarrier(cmd);
         cmd->CopyBuffer(buffer, offset, gsmem_, std::uint64_t(begin) * 256, size);
         g_.Mark(cmd, kProfMemory);
@@ -2873,18 +2729,12 @@ void VulkanGsRenderer::RecordShuffle() {
         drawn_ = DrawState{};
         // One after another on the same image (two sprites can write the two
         // halves of a pixel): what the one before wrote, first.
-        if (t.layout == VK_IMAGE_LAYOUT_GENERAL) {
+        if (t.state == gfx::State::kStorage) {
             ++g_barriers;
-            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(Vk(cmd), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                 1, &b, 0, nullptr, 0, nullptr);
+            cmd->Barrier(gfx::Scope::kCompute, gfx::Scope::kCompute);
         }
-        Transition(cmd, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        Transition(cmd, d, gfx::State::kDepthSampled, gfx::kComputeStage);
+        Transition(cmd, t, gfx::State::kStorage);
         const VkDescriptorSet sets[2] = {StorageSet(t), DepthSampledSet(d)};
         if (!sets[0] || !sets[1]) return;      // (no set to be had: nothing bound in its place)
         vkCmdBindPipeline(Vk(cmd), VK_PIPELINE_BIND_POINT_COMPUTE, shuffle_pipeline_);
@@ -2910,28 +2760,22 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
         if (depth != depths_.end() && depth->second.depth_view) d = &depth->second;
     }
     GsEffects::Target view;
-    view.view = Gfx(t.view);
+    view.view = t.view;
     view.pw = t.pw();
     view.ph = t.ph();
     view.scale = t.scale;
     g_.Record([&](gfx::Commands* cmd) {
         drawn_ = DrawState{};
         if (d) {
-            Transition(cmd, *d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            view.depth_view = Gfx(d->depth_view);
-            view.stencil_view = Gfx(d->stencil_view);
+            Transition(cmd, *d, gfx::State::kDepthSampled, gfx::kComputeStage);
+            view.depth_view = d->depth_view;
+            view.stencil_view = d->stencil_view;
         }
-        if (t.layout == VK_IMAGE_LAYOUT_GENERAL) {
+        if (t.state == gfx::State::kStorage) {
             ++g_barriers;
-            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(Vk(cmd), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                                 &b, 0, nullptr, 0, nullptr);
+            cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kCompute);
         }
-        Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        Transition(cmd, t, gfx::State::kStorage);
         effects_.Record(cmd, e, view);
         MemoryBarrier(cmd);                     // (what it wrote, to the draws after: the scene's depth)
         ++g_dispatches;
@@ -3457,8 +3301,8 @@ VkPipeline VulkanGsRenderer::MakePipeline(std::uint32_t key, std::uint32_t baked
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachmentFormats = &format;
-    rendering.depthAttachmentFormat = kDepthFormat;
-    rendering.stencilAttachmentFormat = kDepthFormat;
+    rendering.depthAttachmentFormat = kVkDepthFormat;
+    rendering.stencilAttachmentFormat = kVkDepthFormat;
     VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     pci.renderPass = CompatiblePass(true);
     if (!pci.renderPass) pci.pNext = &rendering;
@@ -3520,8 +3364,8 @@ bool VulkanGsRenderer::MakeDatePipeline() {
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    rendering.depthAttachmentFormat = kDepthFormat;
-    rendering.stencilAttachmentFormat = kDepthFormat;
+    rendering.depthAttachmentFormat = kVkDepthFormat;
+    rendering.stencilAttachmentFormat = kVkDepthFormat;
     VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     pci.renderPass = CompatiblePass(false);
     if (!pci.renderPass) pci.pNext = &rendering;
@@ -3557,9 +3401,9 @@ VkDescriptorSet VulkanGsRenderer::SampledSet(Image& image) {
 /* A set of set_layout_: the image with its sampler, and its words (the
    blank texture's for an image without: a texture pack's compressed one). */
 void VulkanGsRenderer::WriteTextureSet(VkDescriptorSet set, VkSampler sampler, const Image& image) {
-    const VkImageView words = image.words ? image.words : blank_.image.words;
-    VkDescriptorImageInfo info[2] = {{sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                     {samplers_[3], words, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    const gfx::View words = image.words ? image.words : blank_.image.words;
+    VkDescriptorImageInfo info[2] = {{sampler, Vk(image.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                     {samplers_[3], Vk(words), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     for (int i = 0; i < 2; ++i) {
         writes[i].dstSet = set;
@@ -3576,16 +3420,13 @@ void VulkanGsRenderer::DateSetup(gfx::Commands* cmd, Image& target, Image& depth
     depth.msaa_stale = true;
     if (g_vk_labels) {
         char label[64];
-        std::snprintf(label, sizeof label, "DATE setup of %p", (void*)target.image);
+        std::snprintf(label, sizeof label, "DATE setup of %p", (void*)g_.NativeImage(target.image));
         cmd->LabelBegin(label);
     }
-    Transition(cmd, target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    Transition(cmd, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    Transition(cmd, target, gfx::State::kSampled);
+    Transition(cmd, depth, gfx::State::kDepthTarget);
     VkRenderingAttachmentInfo z{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    z.imageView = depth.view;
+    z.imageView = Vk(depth.view);
     z.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     z.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3638,16 +3479,14 @@ void VulkanGsRenderer::Fill(Texture& texture, const std::uint32_t* pixels) {
     if (!mapped) return;
     std::memcpy(mapped, pixels, bytes);
     g_.Record([&](gfx::Commands* cmd) {
-        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.bufferOffset = offset;
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {t.width, t.height, 1};
-        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        Transition(cmd, t, gfx::State::kCopyTo);
+        gfx::BufferImageCopy copy{};
+        copy.offset = offset;
+        copy.width = t.width;
+        copy.height = t.height;
+        cmd->CopyToImage(buffer, t.image, &copy, 1);
         g_.Mark(cmd, kProfUpload);
-        Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        Transition(cmd, t, gfx::State::kSampled);
     });
 }
 
@@ -3665,23 +3504,23 @@ void VulkanGsRenderer::UploadTexture(std::uint64_t key, const std::uint32_t* pix
 bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format, std::uint32_t width,
                                          std::uint32_t height, std::uint32_t levels, const std::uint8_t* data,
                                          std::size_t bytes) {
-    static const VkFormat kFormats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
-                                        VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK,
-                                        VK_FORMAT_BC7_UNORM_BLOCK};
+    static const gfx::Format kFormats[] = {gfx::Format::kRgba8, gfx::Format::kBc1, gfx::Format::kBc2,
+                                           gfx::Format::kBc3, gfx::Format::kBc7};
     if (format > 4 || (format != 0 && !g_.caps().bc) || width == 0 || height == 0) return false;
     levels = std::min(8u, std::max(1u, levels));
     // Each level's place in `data`.
-    std::vector<VkBufferImageCopy> copies;
+    std::vector<gfx::BufferImageCopy> copies;
     std::uint64_t at = 0;
     for (std::uint32_t n = 0; n < levels; ++n) {
         const std::uint32_t w = std::max(1u, width >> n), h = std::max(1u, height >> n);
         const std::uint64_t size = format == 0 ? std::uint64_t(w) * h * 4
                                               : std::uint64_t((w + 3) / 4) * ((h + 3) / 4) * (format == 1 ? 8 : 16);
         if (at + size > bytes) break;
-        VkBufferImageCopy copy{};
-        copy.bufferOffset = at;
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, n, 0, 1};
-        copy.imageExtent = {w, h, 1};
+        gfx::BufferImageCopy copy{};
+        copy.offset = at;
+        copy.level = n;
+        copy.width = w;
+        copy.height = h;
         copies.push_back(copy);
         at += size;
     }
@@ -3695,7 +3534,7 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
         Resident(id, false);
     }
     Texture texture;
-    if (!MakeImage(texture.image, width, height, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    if (!MakeImage(texture.image, width, height, gfx::kUseSampled | gfx::kUseCopyTo,
                    kFormats[format], 1, std::uint32_t(copies.size()))) {
         DestroyTexture(texture);
         return false;
@@ -3708,16 +3547,13 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
         return false;
     }
     std::memcpy(mapped, data, std::size_t(at));
-    for (VkBufferImageCopy& copy : copies) copy.bufferOffset += offset;
+    for (gfx::BufferImageCopy& copy : copies) copy.offset += offset;
     Image& t = texture.image;
     g_.Record([&](gfx::Commands* cmd) {
-        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               std::uint32_t(copies.size()), copies.data());
+        Transition(cmd, t, gfx::State::kCopyTo);
+        cmd->CopyToImage(buffer, t.image, copies.data(), std::uint32_t(copies.size()));
         g_.Mark(cmd, kProfUpload);
-        Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        Transition(cmd, t, gfx::State::kSampled);
     });
     texture.replaced = 0x100u | (std::uint32_t(copies.size()) - 1) << 9;
     texture.last_used = frame_;
@@ -3753,12 +3589,9 @@ void VulkanGsRenderer::DestroyTexture(Texture texture) {
         for (VkDescriptorSet& set : texture.sets)
             if (set) vkFreeDescriptorSets(device, pool, 1, &set);
         if (texture.image.storage) vkFreeDescriptorSets(device, texture_storage_pool_, 1, &texture.image.storage);
-        if (texture.image.view) vkDestroyImageView(device, texture.image.view, nullptr);
-        if (texture.image.words) vkDestroyImageView(device, texture.image.words, nullptr);
-        if (texture.image.image) vkDestroyImage(device, texture.image.image, nullptr);
-        if (texture.image.memory)
-            FreeImageMemory(texture.image.memory, texture.image.offset, texture.image.piece_class,
-                            texture.image.memory_type);
+        g_.Destroy(texture.image.view);
+        g_.Destroy(texture.image.words);
+        g_.Destroy(texture.image.image);
     });
 }
 
@@ -3783,8 +3616,8 @@ Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, 
             return &texture;
         }
         if (!MakeImage(texture.image, width, height,
-                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                           (decode_image_pipeline_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0)))
+                       gfx::kUseSampled | gfx::kUseCopyTo | gfx::kUseCopyFrom |
+                           (decode_image_pipeline_ ? gfx::kUseStorage : 0)))
             return nullptr;
     }
     return &texture;
@@ -3827,7 +3660,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
     // buffer, a copy and two full barriers a level, which on an integrated
     // GPU were more than half its frame.
     const VkDescriptorSet direct =
-        decode_image_pipeline_ && (t.usage & VK_IMAGE_USAGE_STORAGE_BIT) ? TextureStorageSet(t) : VK_NULL_HANDLE;
+        decode_image_pipeline_ && (t.use & gfx::kUseStorage) ? TextureStorageSet(t) : VK_NULL_HANDLE;
     // (Through the linear buffer otherwise: no level larger than it holds.)
     if (!direct && std::uint64_t(d.tw) * d.th * 4 > kLinear) return;
     if (direct) {
@@ -3838,7 +3671,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
                 MemoryBarrier(cmd);
             }
             drawn_ = DrawState{};
-            Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            Transition(cmd, t, gfx::State::kStorage);
             const VkDescriptorSet sets[2] = {swizzle_set_, direct};
             vkCmdBindPipeline(Vk(cmd), VK_PIPELINE_BIND_POINT_COMPUTE, decode_image_pipeline_);
             vkCmdBindDescriptorSets(Vk(cmd), VK_PIPELINE_BIND_POINT_COMPUTE, swizzle_image_layout_, 0, 2, sets, 0, nullptr);
@@ -3871,8 +3704,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
                 }
                 g_.Mark(cmd, kProfDecode);
             }
-            Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            Transition(cmd, t, gfx::State::kSampled);
         });
         return;
     }
@@ -3895,21 +3727,19 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
             vkCmdDispatch(Vk(cmd), (w + 7) / 8, (h + 7) / 8, 1);
             g_.Mark(cmd, kProfDecode);
             MemoryBarrier(cmd);
-            Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkBufferImageCopy copy{};
-            copy.bufferRowLength = w;
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.imageOffset = {0, std::int32_t(y), 0};
-            copy.imageExtent = {std::min(w, t.width), std::min(h, t.height - y), 1};
-            vkCmdCopyBufferToImage(Vk(cmd), Vk(linear_), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            Transition(cmd, t, gfx::State::kCopyTo);
+            gfx::BufferImageCopy copy{};
+            copy.row = w;
+            copy.y = std::int32_t(y);
+            copy.width = std::min(w, t.width);
+            copy.height = std::min(h, t.height - y);
+            cmd->CopyToImage(linear_, t.image, &copy, 1);
             g_.Mark(cmd, kProfDecode);
             y += h;
             // The next level's decode writes where this copy reads.
             if (n + 1 < levels) MemoryBarrier(cmd);
         }
-        Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        Transition(cmd, t, gfx::State::kSampled);
         MemoryBarrier(cmd);
     });
 }
@@ -3973,13 +3803,12 @@ void VulkanGsRenderer::UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::u
         std::memcpy(static_cast<std::uint8_t*>(mapped) + std::size_t(y) * w * 4, pixels + std::size_t(y) * width,
                     std::size_t(w) * 4);
     g_.Record([&](gfx::Commands* cmd) {
-        Transition(cmd, *t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.bufferOffset = offset;
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {w, h, 1};
-        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        Transition(cmd, *t, gfx::State::kCopyTo);
+        gfx::BufferImageCopy copy{};
+        copy.offset = offset;
+        copy.width = w;
+        copy.height = h;
+        cmd->CopyToImage(buffer, t->image, &copy, 1);
         g_.Mark(cmd, kProfUpload);
     });
 }
@@ -4207,12 +4036,9 @@ void VulkanGsRenderer::RetireTexture(Texture texture) {
         for (VkDescriptorSet& set : texture.sets)
             if (set) vkFreeDescriptorSets(device, pool, 1, &set);
         if (texture.image.storage) vkFreeDescriptorSets(device, texture_storage_pool_, 1, &texture.image.storage);
-        if (texture.image.view) vkDestroyImageView(device, texture.image.view, nullptr);
-        if (texture.image.words) vkDestroyImageView(device, texture.image.words, nullptr);
-        if (texture.image.image) vkDestroyImage(device, texture.image.image, nullptr);
-        if (texture.image.memory)
-            FreeImageMemory(texture.image.memory, texture.image.offset, texture.image.piece_class,
-                            texture.image.memory_type);
+        g_.Destroy(texture.image.view);
+        g_.Destroy(texture.image.words);
+        g_.Destroy(texture.image.image);
     });
 }
 
@@ -4220,9 +4046,9 @@ Image* VulkanGsRenderer::TargetFor(const GsDrawState& state) {
     Image& t = targets_[Key{state.fbp, state.fbw, state.psm}];
     if (t.image) return &t;
     if (!MakeImage(t, state.width, state.height,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-                   VK_FORMAT_R8G8B8A8_UNORM, ScaleOf(state.width, state.fbp))) {
+                   gfx::kUseColour | gfx::kUseCopyFrom |
+                       gfx::kUseCopyTo | gfx::kUseSampled | gfx::kUseStorage,
+                   gfx::Format::kRgba8, ScaleOf(state.width, state.fbp))) {
         // (None: what asked goes without - a draw dropped, not one into an image half made. Asked again next time.)
         targets_.erase(Key{state.fbp, state.fbw, state.psm});
         static int told = 0;
@@ -4233,11 +4059,9 @@ Image* VulkanGsRenderer::TargetFor(const GsDrawState& state) {
     }
     // Local memory starts as zeros.
     g_.Record([&](gfx::Commands* cmd) {
-        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        const VkClearColorValue zero{};
-        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
+        Transition(cmd, t, gfx::State::kCopyTo);
+        const float zero[4] = {};
+        cmd->ClearColour(t.image, zero);
         g_.Mark(cmd, kProfClear);
     });
     return &t;
@@ -4249,8 +4073,8 @@ Image* VulkanGsRenderer::TargetFor(const GsDrawState& state) {
 Image* VulkanGsRenderer::FeedbackFor(const Image& t) {
     Image& copy = feedbacks_[{t.pw(), t.ph()}];
     if (copy.image) return &copy;
-    if (!MakeImage(copy, t.width, t.height, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                   VK_FORMAT_R8G8B8A8_UNORM, t.scale)) {
+    if (!MakeImage(copy, t.width, t.height, gfx::kUseSampled | gfx::kUseCopyTo,
+                   gfx::Format::kRgba8, t.scale)) {
         feedbacks_.erase({t.pw(), t.ph()});
         return nullptr;
     }
@@ -4261,8 +4085,8 @@ Image* VulkanGsRenderer::DepthFor(std::uint32_t key, std::uint32_t width, std::u
     Image& d = depths_[Key{key, width, height}];
     if (d.image) return &d;
     if (!MakeImage(d, width, height,
-                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   gfx::kUseDepth | gfx::kUseCopyTo |
+                       gfx::kUseCopyFrom | gfx::kUseSampled,
                    kDepthFormat, ScaleOf(width, key & 0xFFFFu))) {
         depths_.erase(Key{key, width, height});
         static int told = 0;
@@ -4272,11 +4096,8 @@ Image* VulkanGsRenderer::DepthFor(std::uint32_t key, std::uint32_t width, std::u
     }
     // Local memory starts as zeros: the farthest Z.
     g_.Record([&](gfx::Commands* cmd) {
-        Transition(cmd, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        const VkClearDepthStencilValue zero{0.0f, 0};
-        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-        vkCmdClearDepthStencilImage(Vk(cmd), d.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
+        Transition(cmd, d, gfx::State::kCopyTo);
+        cmd->ClearDepthStencil(d.image, 0.0f, 0);
         g_.Mark(cmd, kProfClear);
     });
     return &d;
@@ -4295,13 +4116,13 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     float* out = static_cast<float*>(mapped);
     for (std::size_t i = 0; i < std::size_t(width) * height; ++i) out[i] = DepthOfZ(z[i]);
     g_.Record([&](gfx::Commands* cmd) {
-        Transition(cmd, *d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.bufferOffset = offset;
-        copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        copy.imageExtent = {width, height, 1};
-        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), d->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        Transition(cmd, *d, gfx::State::kCopyTo);
+        gfx::BufferImageCopy copy{};
+        copy.offset = offset;
+        copy.aspect = gfx::kDepth;
+        copy.width = width;
+        copy.height = height;
+        cmd->CopyToImage(buffer, d->image, &copy, 1);
         g_.Mark(cmd, kProfUpload);
     });
 }
@@ -4899,7 +4720,7 @@ void VulkanGsRenderer::Flush() {
             const bool msaa = msaa_samples_ > 1 && !defer_passes_ && g_vk_path != kVk12RenderPass && !state_.date &&
                               !copy_first && !shader_blend && source != t && Twins(*t, *depth);
             const bool outside = state_.date || copy_first ||
-                                 (source && source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                 (source && source->state != gfx::State::kSampled);
             const bool past = open_target_ && open_cut_ && Reaches(*t);
             if (outside || open_target_ != t || open_depth_ != depth || open_msaa_ != msaa || past)
                 EndPass(cmd, state_.date ? kEndDate : copy_first ? kEndFeedback : outside ? kEndSource
@@ -4908,14 +4729,9 @@ void VulkanGsRenderer::Flush() {
             if (copy_first) {
                 ++g_feedback;
                 if (shader_blend && source != t) ++g_feedback_blend;
-                Transition(cmd, *t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT);
-                Transition(cmd, *feedback_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT);
-                VkImageCopy region{};
-                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.dstSubresource = region.srcSubresource;
-                region.extent = {t->pw(), t->ph(), 1};
+                Transition(cmd, *t, gfx::State::kCopyFrom);
+                Transition(cmd, *feedback_, gfx::State::kCopyTo);
+                VkRect2D region{{0, 0}, {t->pw(), t->ph()}};
                 if (!read_all) {
                     // The texels it reads and one around (rounding), in the image's pixels.
                     const int k = int(t->scale);
@@ -4923,23 +4739,16 @@ void VulkanGsRenderer::Flush() {
                     const int y0 = std::clamp(read_y0 - 1, 0, int(t->height) - 1) * k;
                     const int x1 = (std::clamp(read_x1 + 1, 0, int(t->width) - 1) + 1) * k;
                     const int y1 = (std::clamp(read_y1 + 1, 0, int(t->height) - 1) + 1) * k;
-                    region.srcOffset = {x0, y0, 0};
-                    region.dstOffset = region.srcOffset;
-                    region.extent = {std::uint32_t(x1 - x0), std::uint32_t(y1 - y0), 1};
+                    region = {{x0, y0}, {std::uint32_t(x1 - x0), std::uint32_t(y1 - y0)}};
                 }
                 // (Within both images, whatever their sizes: FeedbackFor's is the target's.)
-                const VkRect2D within = Clip(VkRect2D{{region.srcOffset.x, region.srcOffset.y},
-                                                      {region.extent.width, region.extent.height}},
-                                             VkRect2D{{0, 0}, {std::min(t->pw(), feedback_->pw()),
-                                                               std::min(t->ph(), feedback_->ph())}});
-                region.srcOffset = region.dstOffset = {within.offset.x, within.offset.y, 0};
-                region.extent = {within.extent.width, within.extent.height, 1};
-                if (within.extent.width && within.extent.height)   // (the call below)
-                vkCmdCopyImage(Vk(cmd), t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, feedback_->image,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                region = Clip(region, VkRect2D{{0, 0}, {std::min(t->pw(), feedback_->pw()),
+                                                        std::min(t->ph(), feedback_->ph())}});
+                if (region.extent.width && region.extent.height)
+                    cmd->CopyImage(t->image, feedback_->image, {{region.offset.x, region.offset.y},
+                                                                {region.extent.width, region.extent.height}});
                 g_.Mark(cmd, kProfFeedback);
-                Transition(cmd, *feedback_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                Transition(cmd, *feedback_, gfx::State::kSampled);
             }
             // Another target read as the texture: a texture's layout - also
             // when the copy above is the blend's in the shader, not this one
@@ -4947,8 +4756,7 @@ void VulkanGsRenderer::Flush() {
             // NVIDIA drew it right, the validation layer and a stricter
             // driver not).
             if (source && source != t)
-                Transition(cmd, *source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                Transition(cmd, *source, gfx::State::kSampled);
             // (a clear with no pass open yet: the pass's own, below - and nothing left to draw)
             bool cleared = false, depth_cleared = false;
             if (!open_target_) {
@@ -4960,26 +4768,18 @@ void VulkanGsRenderer::Flush() {
             }
             g_msaa_quiet = msaa;
             if (msaa) {
-                Transition(cmd, *t->msaa, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-                Transition(cmd, *depth->msaa, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+                Transition(cmd, *t->msaa, gfx::State::kColourTarget);
+                Transition(cmd, *depth->msaa, gfx::State::kDepthTarget);
             }
-            Transition(cmd, *t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
-                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            Transition(cmd, *t, gfx::State::kColourTarget);
             VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            colour.imageView = t->view;
+            colour.imageView = Vk(t->view);
             colour.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            Transition(cmd, *depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+            Transition(cmd, *depth, gfx::State::kDepthTarget);
             VkRenderingAttachmentInfo z{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            z.imageView = depth->view;
+            z.imageView = Vk(depth->view);
             z.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             z.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -4987,13 +4787,13 @@ void VulkanGsRenderer::Flush() {
             if (msaa) {
                 // (the twins drawn into, resolved into the images as the pass ends: the colour averaged, the depth
                 // and stencil sample 0's)
-                colour.imageView = t->msaa->view;
+                colour.imageView = Vk(t->msaa->view);
                 colour.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-                colour.resolveImageView = t->view;
+                colour.resolveImageView = Vk(t->view);
                 colour.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                z.imageView = depth->msaa->view;
+                z.imageView = Vk(depth->msaa->view);
                 z.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                z.resolveImageView = depth->view;
+                z.resolveImageView = Vk(depth->view);
                 z.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             }
             VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -5179,7 +4979,7 @@ void VulkanGsRenderer::Flush() {
             char label[160] = "";
             if (g_vk_labels) {
                 std::snprintf(label, sizeof label, "batch: FBP %X PSM %X into %p; texture %s %X; DATE %d, shader blend %d, copy %d",
-                              unsigned(state_.fbp), unsigned(state_.psm), (void*)t->image,
+                              unsigned(state_.fbp), unsigned(state_.psm), (void*)g_.NativeImage(t->image),
                               !state_.textured ? "none" : state_.texture_target ? "a target" : "memory",
                               unsigned(state_.texture_target ? state_.tex_fbp : 0), int(state_.date), int(shader_blend),
                               int(copy_first));
@@ -5258,12 +5058,12 @@ bool VulkanGsRenderer::ReadDepth(std::uint32_t zbp, std::uint32_t width, std::ui
     const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
     if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
-        Transition(cmd, d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        copy.imageExtent = {d.pw(), d.ph(), 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
+        Transition(cmd, d, gfx::State::kCopyFrom);
+        gfx::BufferImageCopy copy{};
+        copy.aspect = gfx::kDepth;
+        copy.width = d.pw();
+        copy.height = d.ph();
+        cmd->CopyToBuffer(d.image, buffer, copy);
         g_.Mark(cmd, kProfReadback);
     }, "a depth read-back");
     // Back to the GS's Z, a GS pixel each (the middle of each square).
@@ -5284,12 +5084,11 @@ bool VulkanGsRenderer::ReadImage(Image& t, std::vector<std::uint32_t>* pixels) {
     const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
     if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
-        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {t.width, t.height, 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
+        Transition(cmd, t, gfx::State::kCopyFrom);
+        gfx::BufferImageCopy copy{};
+        copy.width = t.width;
+        copy.height = t.height;
+        cmd->CopyToBuffer(t.image, buffer, copy);
         g_.Mark(cmd, kProfReadback);
     }, "a texture read-back");
     pixels->assign(std::size_t(t.width) * t.height, 0);
@@ -5319,12 +5118,11 @@ bool VulkanGsRenderer::ReadTargetFull(std::uint32_t fbp, std::uint32_t fbw, std:
     const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
     if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
-        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {t.pw(), t.ph(), 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
+        Transition(cmd, t, gfx::State::kCopyFrom);
+        gfx::BufferImageCopy copy{};
+        copy.width = t.pw();
+        copy.height = t.ph();
+        cmd->CopyToBuffer(t.image, buffer, copy);
         g_.Mark(cmd, kProfReadback);
     }, "a target read-back");
     const std::uint32_t* from = static_cast<const std::uint32_t*>(mapped);
@@ -5346,12 +5144,11 @@ bool VulkanGsRenderer::ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uin
     const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
     if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
-        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {t.pw(), t.ph(), 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
+        Transition(cmd, t, gfx::State::kCopyFrom);
+        gfx::BufferImageCopy copy{};
+        copy.width = t.pw();
+        copy.height = t.ph();
+        cmd->CopyToBuffer(t.image, buffer, copy);
         g_.Mark(cmd, kProfReadback);
     }, "a target read-back");
     pixels->assign(std::size_t(t.width) * t.height, 0);
@@ -5391,11 +5188,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     DestroyImage(blank_.image);
     for (auto& [size, copy] : feedbacks_) DestroyImage(copy);
     for (auto& [id, replacement] : replacements_) DestroyImage(replacement.image);      // (a texture pack's)
-    for (VkDeviceMemory block : image_blocks_) vkFreeMemory(g_.device, block, nullptr);     // (ImageMemory's)
-    image_blocks_.clear();
-    image_pieces_.clear();
-    image_block_use_.clear();
-    image_kind_blocks_.clear();
+    g_.LetGoSpareMemory();
     for (VertexRing* rings : {vertex_rings_, staging_rings_})
         for (int slot = 0; slot < VulkanGpu::kSlots; ++slot)
         for (VertexChunk& chunk : rings[slot].chunks) {
