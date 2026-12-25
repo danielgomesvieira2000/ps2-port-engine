@@ -74,6 +74,9 @@ struct HighFpsGame {
     // Blanks (at 60: so many more above it) without a frame of the game's:
     // it has stopped (a loading screen, a movie) - 60 again (HighFpsBlank).
     int gone = 30;
+    // The game can make several steps for one picture and leave a picture
+    // out (HighFpsSteady): its speed is kept whatever the PC manages.
+    bool steady = false;
     // For the trace only: where things the player watches are (3 floats, a
     // position the game keeps - a player's car), each traced through the
     // transform nearest it - how its drawn place went from picture to

@@ -143,7 +143,7 @@ unsigned g_late_made = 0;               // HighFpsLate's since it
 
 /* FRAME RATE, as pictures a second (60: none above the game's own):
    PS2HOST_FRAME_RATE, else the setting - 120, or "display", the screen's
-   refresh (up to 240; 60 where it is not known or below 90) - never above
+   refresh (up to 240, 500 in steady time; 60 where it is not known or below 90) - never above
    the screen's refresh. */
 /* The game's own picture rate: 60 for a game that steps each blank, 30 for
    one that steps every second one. */
@@ -164,7 +164,8 @@ double Wanted() {
     // pictures 70 ms behind. (A rate within 2% of it is its.)
     const double screen = double(WindowRefreshRate());
     if (screen > 0.0 && hz > screen * 1.02) hz = WindowVrr() ? std::floor(screen * 0.97) : screen;
-    double want = hz >= 1.5 * Own() ? std::min(hz, 240.0) : Own();
+    // (240 at most where the game's time hangs on the pictures; steady, a rate the PC does not reach costs nothing)
+    double want = hz >= 1.5 * Own() ? std::min(hz, HighFpsSteady() ? 500.0 : 240.0) : Own();
     // PS2HOST_HIGH_FPS_FROM=<frame>: 60 until then (a scripted run's test:
     // its presses land as at 60, and the same screen at 60 and above is
     // compared at the same times).
@@ -824,9 +825,33 @@ void HighFpsPicture() {
     }
 }
 
+/* Steady time: the blanks a picture moves the game's time on. A PC that
+   takes 1.5 blanks a picture makes them after 1, 2, 1, 2 - and draws them
+   evenly all the same (they wait for one another): placed by each one's own
+   blanks, the one before's at that, the game's time went to and fro. So by
+   their mean, and what that leaves of the real time a tenth a picture - but
+   a stop of over a step at once. A picture a blank: exactly one. */
+double Evened(unsigned blanks, int most) {
+    static double mean = 1.0, owed = 0.0;
+    if (blanks * g_per_picture >= double(most)) {
+        mean = 1.0, owed = 0.0;
+        return double(blanks);
+    }
+    if (blanks == 1 && mean < 1.02 && std::fabs(owed) < 0.02) {
+        mean = 1.0, owed = 0.0;
+        return 1.0;
+    }
+    owed += double(blanks);
+    mean += 0.15 * (double(std::min(blanks, unsigned(3.0 * mean) + 1)) - mean);
+    double on = mean + 0.1 * (owed - mean);
+    if (std::fabs(owed - on) * g_per_picture > 1.0) on = std::max(owed, 0.0);
+    owed -= on;
+    return on;
+}
+
 int HighFpsSteps(unsigned blanks, int most) {
     if (g_rate <= 0.0) return -1;
-    g_time += g_per_picture * std::max(1u, blanks);
+    g_time += g_per_picture * (HighFpsSteady() ? Evened(std::max(1u, blanks), most) : double(std::max(1u, blanks)));
     int steps = 0;
     while (g_time > 1.0 + 1e-6) {
         g_time -= 1.0;
@@ -868,7 +893,7 @@ bool HighFpsSteady() {
         const char* e = std::getenv("PS2HOST_STEADY_TIME");
         return !e || std::strcmp(e, "0") != 0;
     }();
-    return on && !VirtualClock();
+    return on && g_game.steady && !VirtualClock();
 }
 u64 HighFpsBlanks() { return FrameNumber() + (HighFpsSteady() ? LostVblanks() : 0); }
 
