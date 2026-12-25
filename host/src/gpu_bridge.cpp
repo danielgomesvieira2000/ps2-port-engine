@@ -3660,6 +3660,11 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     b.texture_bytes = 0;
     b.texture_budget = 0;
     b.texture_state = {~0ull, 0, 0, 0};
+    // none of the game's own images uploaded (sent again as they are drawn),
+    b.scene_textures.clear();
+    b.scene_lru.clear();
+    b.scene_moving.clear();
+    b.scene_bytes = 0;
     b.drawn.clear();
     b.depth_seeded.clear();
     g_held = -1;

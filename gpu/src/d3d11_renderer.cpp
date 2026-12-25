@@ -1,12 +1,12 @@
 /*
- * The GS renderer on Direct3D 11 (BACKENDS_ROADMAP.md, X3): the Vulkan
- * renderer itself, on a VulkanGpu whose calls d3d11_vulkan.cpp's layer makes
- * with the D3D11 display's device. The same renderer draws on both, by the
- * same rules - what it cannot do on Direct3D 11 (a pipeline with no HLSL) it
- * goes without, as on a Vulkan device without that feature.
+ * The GS renderer on Direct3D 11 (BACKENDS_ROADMAP.md, X3): the one renderer
+ * (gs_renderer.cpp) on gfx's Direct3D 11 device (gfx_d3d11.cpp), which is the
+ * D3D11 display's. What it cannot do there (a pipeline with no HLSL) it goes
+ * without, as on a Vulkan device without that feature.
  */
 
-#include "gpu_internal.h"
+#include "gfx.h"
+#include "gpu_shared.h"
 
 #ifdef _WIN32
 #include "d3d11_gpu.h"
@@ -28,22 +28,8 @@ std::unique_ptr<Gpu> CreateD3D11Gpu(std::string* error) {
 std::unique_ptr<GsRenderer> CreateD3D11GsRenderer(Gpu& gpu, std::string* error) {
 #if defined(_WIN32) && defined(PS2GPU_D3D11)
     auto& d3d = static_cast<D3D11Gpu&>(gpu);
-    if (!d3d.vulkan) {
-        vk11::Install(d3d);
-        // Handles of the layer's own: never dereferenced as Vulkan's.
-        static int instance, physical, device, queue;
-        auto vulkan = std::make_unique<VulkanGpu>();
-        vulkan->d3d11_layer = true;
-        std::string why;
-        if (!vulkan->InitShared(reinterpret_cast<VkInstance>(&instance), reinterpret_cast<VkPhysicalDevice>(&physical),
-                                reinterpret_cast<VkDevice>(&device), 0, reinterpret_cast<VkQueue>(&queue), true,
-                                d3d.Describe(), &why)) {
-            if (error) *error = "the Vulkan layer over Direct3D 11: " + why;
-            return nullptr;
-        }
-        d3d.vulkan = std::move(vulkan);
-    }
-    return CreateGsRenderer(*d3d.vulkan, error);
+    if (!d3d.renderers) d3d.renderers = d3d11::MakeDevice(d3d, error);
+    return d3d.renderers ? MakeGsRenderer(*d3d.renderers, error) : nullptr;
 #else
     (void)gpu;
     if (error) *error = "no Direct3D 11 GS renderer in this build";

@@ -31,7 +31,6 @@ struct Code {
     std::size_t bytes;
 };
 
-constexpr VkFormat kScratchFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr int kBloomLevels = 6;
 
 }  // namespace
@@ -42,35 +41,23 @@ GsEffects::~GsEffects() {
     DestroyScratch(dummy_mask_);
     DestroyScratch(scene_);
     for (int i = 0; i < kPasses; ++i) {
-        if (pipelines_[i]) vkDestroyPipeline(g_.device, pipelines_[i], nullptr);
-        if (modules_[i]) vkDestroyShaderModule(g_.device, modules_[i], nullptr);
+        g_.Destroy(pipelines_[i]);
+        g_.Destroy(modules_[i]);
     }
-    if (pipeline_layout_) vkDestroyPipelineLayout(g_.device, pipeline_layout_, nullptr);
-    if (layout_) vkDestroyDescriptorSetLayout(g_.device, layout_, nullptr);
-    if (pool_) vkDestroyDescriptorPool(g_.device, pool_, nullptr);
-    if (linear_) vkDestroySampler(g_.device, linear_, nullptr);
-    if (nearest_) vkDestroySampler(g_.device, nearest_, nullptr);
+    g_.Destroy(pipeline_layout_);
+    g_.Destroy(layout_);
+    g_.Destroy(pool_);
+    g_.Destroy(linear_);
+    g_.Destroy(nearest_);
 }
 
-bool GsEffects::Init(VkPipelineCache cache) {
-    VkDescriptorSetLayoutBinding b[7] = {};
-    for (std::uint32_t i = 0; i < 7; ++i) {
-        b[i].binding = i;
-        b[i].descriptorCount = 1;
-        b[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 7;
-    dl.pBindings = b;
-    if (vkCreateDescriptorSetLayout(g_.device, &dl, nullptr, &layout_) != VK_SUCCESS) return false;
-    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
-    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pl.setLayoutCount = 1;
-    pl.pSetLayouts = &layout_;
-    pl.pushConstantRangeCount = 1;
-    pl.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(g_.device, &pl, nullptr, &pipeline_layout_) != VK_SUCCESS) return false;
+bool GsEffects::Init(gfx::PipelineCache cache) {
+    gfx::SetLayoutEntry b[7];
+    for (std::uint32_t i = 0; i < 7; ++i)
+        b[i] = {i, i < 2 ? gfx::Binding::kStorageImage : gfx::Binding::kSampledImage, gfx::kComputeStage};
+    if (!(layout_ = g_.MakeSetLayout(b, 7))) return false;
+    const gfx::PushRange push{gfx::kComputeStage, 0, sizeof(Push)};
+    if (!(pipeline_layout_ = g_.MakePipelineLayout(&layout_, 1, &push, 1))) return false;
     const Code code[kPasses] = {
         {spirv_effects_0, sizeof spirv_effects_0}, {spirv_effects_1, sizeof spirv_effects_1},
         {spirv_effects_2, sizeof spirv_effects_2}, {spirv_effects_3, sizeof spirv_effects_3},
@@ -82,81 +69,39 @@ bool GsEffects::Init(VkPipelineCache cache) {
         {spirv_effects_14, sizeof spirv_effects_14}, {spirv_effects_15, sizeof spirv_effects_15},
     };
     for (int i = 0; i < kPasses; ++i) {
-        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        ci.codeSize = code[i].bytes;
-        ci.pCode = code[i].words;
-        if (vkCreateShaderModule(g_.device, &ci, nullptr, &modules_[i]) != VK_SUCCESS) return false;
-        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpi.stage.module = modules_[i];
-        cpi.stage.pName = "main";
-        cpi.layout = pipeline_layout_;
-        if (vkCreateComputePipelines(g_.device, cache, 1, &cpi, nullptr, &pipelines_[i]) != VK_SUCCESS) return false;
+        if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
+        if (!(pipelines_[i] = g_.MakeComputePipeline(modules_[i], pipeline_layout_, cache))) return false;
     }
-    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 1024},
-                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * 1024}};
-    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.maxSets = 1024;
-    dp.poolSizeCount = 2;
-    dp.pPoolSizes = sizes;
-    if (vkCreateDescriptorPool(g_.device, &dp, nullptr, &pool_) != VK_SUCCESS) return false;
-    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.maxLod = 0.0f;
-    if (vkCreateSampler(g_.device, &sci, nullptr, &linear_) != VK_SUCCESS) return false;
-    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
-    if (vkCreateSampler(g_.device, &sci, nullptr, &nearest_) != VK_SUCCESS) return false;
+    const gfx::SetPoolSize sizes[2] = {{gfx::Binding::kStorageImage, 2 * 1024}, {gfx::Binding::kSampledImage, 5 * 1024}};
+    if (!(pool_ = g_.MakeSetPool(1024, sizes, 2, false))) return false;
+    gfx::SamplerDesc sampler;
+    sampler.linear = true;
+    if (!(linear_ = g_.MakeSampler(sampler))) return false;
+    sampler.linear = false;
+    if (!(nearest_ = g_.MakeSampler(sampler))) return false;
     ready_ = true;
     return true;
 }
 
-bool GsEffects::MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, VkCommandBuffer cmd, VkFormat format) {
+bool GsEffects::MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, gfx::Commands* cmd, gfx::Format format) {
     s.w = std::max(1u, w);
     s.h = std::max(1u, h);
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {s.w, s.h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = format == kScratchFormat ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-                                         : VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (vkCreateImage(g_.device, &ici, nullptr, &s.image) != VK_SUCCESS) return false;
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(g_.device, s.image, &req);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = g_.FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(g_.device, &ai, nullptr, &s.memory) != VK_SUCCESS) return false;
-    vkBindImageMemory(g_.device, s.image, s.memory, 0);
-    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = s.image;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = format;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(g_.device, &vci, nullptr, &s.view) != VK_SUCCESS) return false;
-    // GENERAL from the start, for good: written and read by the passes alike.
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = s.image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
-                         0, nullptr, 1, &b);
+    gfx::ImageDesc desc;
+    desc.width = s.w;
+    desc.height = s.h;
+    desc.format = format;
+    desc.use = format == gfx::Format::kRgba16Float ? gfx::kUseStorage | gfx::kUseSampled : gfx::kUseSampled;
+    desc.alone = true;                      // (as long-lived as the resolution)
+    if (g_.MakeImage(desc, &s.image) != gfx::Made::kYes) return false;
+    if (!(s.view = g_.MakeView(s.image, format, gfx::kColour, 1))) return false;
+    // kStorage from the start, for good: written and read by the passes alike.
+    cmd->Move(s.image, gfx::kColour, 1, gfx::State::kUndefined, gfx::State::kStorage, gfx::kComputeStage);
     return true;
 }
 
 void GsEffects::DestroyScratch(Scratch& s) {
-    if (s.view) vkDestroyImageView(g_.device, s.view, nullptr);
-    if (s.image) vkDestroyImage(g_.device, s.image, nullptr);
-    if (s.memory) vkFreeMemory(g_.device, s.memory, nullptr);
+    g_.Destroy(s.view);
+    g_.Destroy(s.image);
     s = Scratch{};
 }
 
@@ -171,10 +116,10 @@ void GsEffects::Forget() {
     sets_.clear();
     DestroyScratch(scene_);
     descriptors_.clear();
-    if (pool_) vkResetDescriptorPool(g_.device, pool_, 0);
+    if (pool_) g_.ResetSetPool(pool_);
 }
 
-void GsEffects::ForgetView(VkImageView view) {
+void GsEffects::ForgetView(gfx::View view) {
     if (!view || descriptors_.empty()) return;
     for (auto at = descriptors_.begin(); at != descriptors_.end();) {
         if (std::find(at->first.begin(), at->first.end(), view) != at->first.end()) at = descriptors_.erase(at);
@@ -182,7 +127,7 @@ void GsEffects::ForgetView(VkImageView view) {
     }
 }
 
-GsEffects::Set& GsEffects::SetFor(std::uint32_t w, std::uint32_t h, VkCommandBuffer cmd) {
+GsEffects::Set& GsEffects::SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd) {
     Set& set = sets_[std::uint64_t(w) << 32 | h];
     if (set.made) return set;
     set.made = true;
@@ -206,70 +151,52 @@ GsEffects::Set& GsEffects::SetFor(std::uint32_t w, std::uint32_t h, VkCommandBuf
     return set;
 }
 
-VkDescriptorSet GsEffects::Descriptors(const Target& t, VkImageView dst, VkImageView a, VkImageView b) {
+gfx::Set GsEffects::Descriptors(const Target& t, gfx::View dst, gfx::View a, gfx::View b) {
     if (!dst) dst = dummy_.view;
     if (!a) a = dummy_.view;
     if (!b) b = dummy_.view;
-    const VkImageView depth = t.depth_view ? t.depth_view : dummy_.view;
-    const VkImageView mask = t.stencil_view ? t.stencil_view : dummy_mask_.view;
-    const std::array<VkImageView, 6> key{t.view, dst, depth, a, b, mask};
+    const gfx::View depth = t.depth_view ? t.depth_view : dummy_.view;
+    const gfx::View mask = t.stencil_view ? t.stencil_view : dummy_mask_.view;
+    const std::array<gfx::View, 6> key{t.view, dst, depth, a, b, mask};
     if (auto found = descriptors_.find(key); found != descriptors_.end()) return found->second;
     if (descriptors_.size() >= 1000) {          // (images come and go with the scale alone)
         descriptors_.clear();
-        vkResetDescriptorPool(g_.device, pool_, 0);
+        g_.ResetSetPool(pool_);
     }
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = pool_;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &layout_;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(g_.device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
-    const VkDescriptorImageInfo info[7] = {
-        {VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, dst, VK_IMAGE_LAYOUT_GENERAL},
-        {linear_, t.view, VK_IMAGE_LAYOUT_GENERAL},
-        {nearest_, depth,
-         t.depth_view ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
-        {linear_, a, VK_IMAGE_LAYOUT_GENERAL},
-        {linear_, b, VK_IMAGE_LAYOUT_GENERAL},
-        {nearest_, mask,
-         t.stencil_view ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+    const gfx::Set set = g_.MakeSet(pool_, layout_);
+    if (!set) return nullptr;
+    const gfx::State kStorage = gfx::State::kStorage, kDepthSampled = gfx::State::kDepthSampled;
+    const gfx::SetWrite writes[7] = {
+        gfx::SetWrite::Storage(0, t.view),
+        gfx::SetWrite::Storage(1, dst),
+        gfx::SetWrite::Sampled(2, linear_, t.view, kStorage),
+        gfx::SetWrite::Sampled(3, nearest_, depth, t.depth_view ? kDepthSampled : kStorage),
+        gfx::SetWrite::Sampled(4, linear_, a, kStorage),
+        gfx::SetWrite::Sampled(5, linear_, b, kStorage),
+        gfx::SetWrite::Sampled(6, nearest_, mask, t.stencil_view ? kDepthSampled : kStorage),
     };
-    VkWriteDescriptorSet writes[7] = {};
-    for (std::uint32_t i = 0; i < 7; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = set;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[i].pImageInfo = &info[i];
-    }
-    vkUpdateDescriptorSets(g_.device, 7, writes, 0, nullptr);
+    g_.WriteSet(set, writes, 7);
     descriptors_.emplace(key, set);
     return set;
 }
 
-void GsEffects::Barrier(VkCommandBuffer cmd) {
-    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0,
-                         nullptr, 0, nullptr);
+void GsEffects::Barrier(gfx::Commands* cmd) {
+    cmd->Barrier(gfx::Scope::kCompute, gfx::Scope::kCompute);
 }
 
-void GsEffects::Dispatch(VkCommandBuffer cmd, Pass pass, VkDescriptorSet set, const Push& push, std::uint32_t w,
+void GsEffects::Dispatch(gfx::Commands* cmd, Pass pass, gfx::Set set, const Push& push, std::uint32_t w,
                          std::uint32_t h) {
     if (!set || !w || !h) return;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[pass]);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-    vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+    cmd->BindPipeline(gfx::Point::kCompute, pipelines_[pass]);
+    cmd->BindSets(gfx::Point::kCompute, pipeline_layout_, 0, 1, &set);
+    cmd->Push(pipeline_layout_, gfx::kComputeStage, 0, sizeof push, &push);
+    cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
 }
 
-void GsEffects::Record(VkCommandBuffer cmd, const GsEffect& e, const Target& t) {
+void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
     if (!ready_ || !t.view) return;
     if (!dummy_.image) MakeScratch(dummy_, 1, 1, cmd);
-    if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, VK_FORMAT_R8_UINT);
+    if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, gfx::Format::kR8Uint);
     // (each effect a frame - the noise turned for each - but the reflections:
     // turned on, they would change the blur's and the occlusion's noise)
     if (e.id != GsEffectId::kReflections) ++frame_;
@@ -291,7 +218,7 @@ void GsEffects::Record(VkCommandBuffer cmd, const GsEffect& e, const Target& t) 
     push.size[3] = std::int32_t(k);
     std::memcpy(push.p, e.params, sizeof push.p);
     // What the game drew before, finished (the target was handed over in
-    // GENERAL by a barrier of its own).
+    // kStorage by a barrier of its own).
     switch (e.id) {
         case GsEffectId::kTint:
             Dispatch(cmd, kTint, Descriptors(t, nullptr, nullptr, nullptr), push, w, h);
@@ -342,7 +269,7 @@ void GsEffects::Record(VkCommandBuffer cmd, const GsEffect& e, const Target& t) 
             }
             push.p[11] = 1.0f;
             for (std::size_t i = n - 1; i-- > 0;) {
-                const VkImageView below = i == n - 2 ? set.down[n - 1].view : set.up[i + 1].view;
+                const gfx::View below = i == n - 2 ? set.down[n - 1].view : set.up[i + 1].view;
                 push.size[0] = std::int32_t(set.up[i].w);
                 push.size[1] = std::int32_t(set.up[i].h);
                 Dispatch(cmd, kBloomUp, Descriptors(t, set.up[i].view, below, set.down[i].view), push, set.up[i].w,
@@ -351,7 +278,7 @@ void GsEffects::Record(VkCommandBuffer cmd, const GsEffect& e, const Target& t) 
             }
             push.size[0] = std::int32_t(w);
             push.size[1] = std::int32_t(h);
-            const VkImageView top = n > 1 ? set.up[0].view : set.down[0].view;
+            const gfx::View top = n > 1 ? set.up[0].view : set.down[0].view;
             // (sharpening, p17, or debanding, p18: into the scratch, then copied back)
             const bool sharpen = push.p[17] > 0.0f || push.p[18] > 0.0f;
             Dispatch(cmd, kBloomApply, Descriptors(t, sharpen ? set.full.view : nullptr, top, nullptr), push, w, h);

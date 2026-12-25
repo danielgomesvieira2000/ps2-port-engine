@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 
+#include "gfx.h"
 #include "ps2gpu/gs_renderer.h"
 
 namespace ps2gpu {
@@ -45,21 +46,20 @@ public:
     std::mutex context_lock;
     ID3D11RasterizerState* scissored = nullptr;     // no culling, scissor on
     bool logic_op = false;          // D3D11.1's output-merger logic ops (UNORM targets: OutputMergerLogicOp)
-    /* The Vulkan renderer's device on this one (d3d11_vulkan.cpp's layer):
-       made by CreateD3D11GsRenderer. */
-    std::unique_ptr<Gpu> vulkan;
+    /* The renderers' device on this one (gfx_d3d11.cpp): made by
+       CreateD3D11GsRenderer. */
+    std::unique_ptr<gfx::Device> renderers;
 
 private:
     std::string describe_;
 };
 
-/* The Vulkan layer over Direct3D 11 (d3d11_vulkan.cpp): installed in volk's
-   table, after which Vulkan's calls are this device's; an image of its as
-   the display shows it (its whole, sampled; its size). */
-namespace vk11 {
-void Install(D3D11Gpu& gpu);
+/* gfx on this device (gfx_d3d11.cpp); an image of its (Device::NativeImage)
+   as the display shows it (its whole, sampled; its size). */
+namespace d3d11 {
+std::unique_ptr<gfx::Device> MakeDevice(D3D11Gpu& gpu, std::string* error);
 ID3D11ShaderResourceView* ImageSrv(std::uint64_t image, std::uint32_t* width, std::uint32_t* height);
-}  // namespace vk11
+}  // namespace d3d11
 
 }  // namespace ps2gpu
 

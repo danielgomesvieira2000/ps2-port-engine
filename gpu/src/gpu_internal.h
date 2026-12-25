@@ -8,31 +8,28 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "gfx.h"
+#include "gpu_shared.h"
 #include "ps2gpu/gs_renderer.h"
 
 namespace ps2gpu {
 
-/* SubmitStats: submissions, the time spent waiting for the GPU, and what
-   waited (a read-back of which kind, a resize, a full ring). */
-inline std::uint64_t g_submits = 0;
 /* The one queue the renderer and the display share: Vulkan wants its
    submissions, presents and the device's wait-idle from one thread at a
    time, and the display presents from a thread of its own. */
 inline std::mutex g_queue_lock;
-/* A submission, present or wait found the device lost (VK_ERROR_DEVICE_LOST: the GPU hung or faulted, the driver
-   reset it): DeviceLost (gs_renderer.h) says so until the device is made again (Display::ResetDevice). */
-inline std::atomic<bool> g_device_lost{false};
 inline void NoteResult(VkResult result) {
     if (result == VK_ERROR_DEVICE_LOST && !g_device_lost.exchange(true))
         std::fprintf(stderr, "[ps2gpu] the GPU's device was lost (VK_ERROR_DEVICE_LOST)\n");
 }
-inline bool Lost() { return g_device_lost.load(std::memory_order_relaxed); }
 /* The longest a submission's work is waited for: past it the GPU hangs without saying so, and the device counts as
    lost (made again, as one the driver says is) rather than the game waiting for good. */
 constexpr std::uint64_t kGpuHangNanoseconds = 15'000'000'000ull;
@@ -52,29 +49,13 @@ inline VkResult WaitForFence(VkDevice device, VkFence fence, const char* why) {
 inline void WaitIdle(VkDevice device) {
     if (!Lost()) NoteResult(vkDeviceWaitIdle(device));
 }
-inline double g_wait_seconds = 0;
-inline GpuWaitObserver g_wait_observer = nullptr;      // SetGpuWaitObserver
-/* The GPU's time on the command buffers handed over, in all (timestamps at
-   each one's start and end; GpuBusyNanoseconds). */
-inline std::atomic<std::uint64_t> g_gpu_ns{0};
-/* PS2HOST_GPU_PROFILE: the GPU's time by what it did (GpuProfileReport). */
-enum ProfileKind { kProfOther, kProfDraw, kProfSwizzle, kProfLinear, kProfMemory, kProfFeedback, kProfDecode,
-                   kProfUpload, kProfClear, kProfDate, kProfReadback, kProfEffects, kProfKinds };
-inline std::atomic<std::uint64_t> g_profile_ns[kProfKinds] = {};
-/* PS2HOST_GPU_PROFILE: the draws' time by their tag too (MarkDraw: the
-   renderer's - its target and what kind of draw), for the report's list of
-   the dearest. Only where the slots are retired, under the lock. */
-inline std::mutex g_draw_ns_lock;
-inline std::unordered_map<std::uint32_t, std::uint64_t> g_draw_ns;
-struct WaitReason { const char* why; std::uint64_t count; double seconds; };
-inline WaitReason g_waits[16] = {};
 /* The device takes VK_ATTACHMENT_LOAD_OP_NONE (VK_EXT/KHR_load_store_op_none,
    enabled by the Display where offered): an attachment a pass never reads. */
 inline bool g_load_op_none = false;
 
 /* Which Vulkan the device draws with (vk_device.cpp): 1.3; 1.2 with
-   VK_KHR_dynamic_rendering; 1.1 or 1.2 with render passes (the renderer's
-   BeginPass). PS2HOST_VK_LEGACY=1|2 takes the second or third on a 1.3 GPU. */
+   VK_KHR_dynamic_rendering; 1.1 or 1.2 with render passes (VulkanGpu's
+   BeginRenderPass). PS2HOST_VK_LEGACY=1|2 takes the second or third on a 1.3 GPU. */
 enum VkPath { kVk13, kVk12Dynamic, kVk12RenderPass };
 inline VkPath g_vk_path = kVk13;
 /* Without VK_EXT_extended_dynamic_state (older phones' drivers): depth's test,
@@ -130,28 +111,92 @@ struct VkDeviceSetup {
     std::vector<const char*> extensions;
     const char* load_none = nullptr;        // a load_store_op_none extension, if offered
 };
-/* SetPipelineCacheDir's directory ("" for none: a scripted run's). */
-std::string PipelineCacheDir();
-
-/* The GS renderer on a D3D11Gpu (d3d11_renderer.cpp). */
-std::unique_ptr<GsRenderer> CreateD3D11GsRenderer(Gpu& gpu, std::string* error);
-
 /* After the device is made: the path taken, and on 1.2 the core names the
    renderer calls pointed at the extensions' entries. */
 void VkUseLegacyFunctions(VkPath path, bool baked);
 
-inline void CountWait(const char* why, double seconds) {
-    for (WaitReason& w : g_waits) {
-        if (!w.why) w.why = why;
-        if (w.why == why || std::string(w.why) == why) {
-            ++w.count;
-            w.seconds += seconds;
-            return;
-        }
-    }
-}
+/* gfx's handles as Vulkan's: the same number, but an image's and a buffer's, which are objects (with their memory). */
+struct gfx::ImageObject {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    // Where in `memory` (ImageMemory: a piece of a block, of a size class - class 0 its own allocation), and of which
+    // memory type.
+    VkDeviceSize offset = 0;
+    std::uint32_t piece_class = 0, memory_type = 0;
+};
+struct gfx::BufferObject {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool mapped = false;
+};
+inline VkImage Vk(gfx::Image i) { return i ? i->image : VK_NULL_HANDLE; }
+inline VkBuffer Vk(gfx::Buffer b) { return b ? b->buffer : VK_NULL_HANDLE; }
+#define PS2GPU_SAME_HANDLE(Name, Type)                                         \
+    inline Type Vk(gfx::Name h) { return reinterpret_cast<Type>(h); }          \
+    inline gfx::Name Gfx(Type h) { return reinterpret_cast<gfx::Name>(h); }
+PS2GPU_SAME_HANDLE(View, VkImageView)
+PS2GPU_SAME_HANDLE(Sampler, VkSampler)
+PS2GPU_SAME_HANDLE(Shader, VkShaderModule)
+PS2GPU_SAME_HANDLE(SetLayout, VkDescriptorSetLayout)
+PS2GPU_SAME_HANDLE(SetPool, VkDescriptorPool)
+PS2GPU_SAME_HANDLE(Set, VkDescriptorSet)
+PS2GPU_SAME_HANDLE(PipelineLayout, VkPipelineLayout)
+PS2GPU_SAME_HANDLE(Pipeline, VkPipeline)
+PS2GPU_SAME_HANDLE(PipelineCache, VkPipelineCache)
+#undef PS2GPU_SAME_HANDLE
 
-class VulkanGpu final : public Gpu {
+class VulkanGpu;
+
+/* A command buffer (gfx_vulkan.cpp). */
+class VulkanCommands final : public gfx::Commands {
+public:
+    explicit VulkanCommands(VulkanGpu& gpu) : g_(gpu) {}
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+
+    void Barrier(gfx::Scope before, gfx::Scope after) override;
+    void Move(gfx::Image image, std::uint32_t aspects, std::uint32_t levels, gfx::State from, gfx::State to,
+              gfx::Stage readers) override;
+    void FillBuffer(gfx::Buffer to, std::uint64_t offset, std::uint64_t bytes, std::uint32_t value) override;
+    void UpdateBuffer(gfx::Buffer to, std::uint64_t offset, std::uint64_t bytes, const void* data) override;
+    void CopyBuffer(gfx::Buffer from, std::uint64_t from_offset, gfx::Buffer to, std::uint64_t to_offset,
+                    std::uint64_t bytes) override;
+    void CopyToImage(gfx::Buffer from, gfx::Image to, const gfx::BufferImageCopy* copies, std::uint32_t count) override;
+    void CopyToBuffer(gfx::Image from, gfx::Buffer to, const gfx::BufferImageCopy& copy) override;
+    void CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area) override;
+    void ClearColour(gfx::Image image, const float colour[4]) override;
+    void ClearDepthStencil(gfx::Image image, float depth, std::uint32_t stencil) override;
+    void Dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override;
+    void BindPipeline(gfx::Point point, gfx::Pipeline pipeline) override;
+    void BindSets(gfx::Point point, gfx::PipelineLayout layout, std::uint32_t first, std::uint32_t count,
+                  const gfx::Set* sets, std::uint32_t offset_count, const std::uint32_t* offsets) override;
+    void Push(gfx::PipelineLayout layout, std::uint32_t stages, std::uint32_t offset, std::uint32_t bytes,
+              const void* data) override;
+    void LabelBegin(const char* text) override { VkLabelBegin(cmd, text); }
+    void LabelEnd() override { VkLabelEnd(cmd); }
+    void BeginPass(const gfx::Pass& pass) override;
+    void EndPass() override;
+    void Execute(gfx::Commands* secondary) override;
+    void SetViewport(const gfx::Viewport& viewport) override;
+    void SetScissor(const gfx::Rect& rect) override;
+    void SetDepthTest(bool on) override;
+    void SetDepthWrite(bool on) override;
+    void SetDepthCompare(gfx::Compare compare) override;
+    void SetStencilTest(bool on) override;
+    void SetStencil(const gfx::Stencil& stencil) override;
+    void BindVertexBuffers(std::uint32_t count, const gfx::Buffer* buffers, const std::uint64_t* offsets,
+                           const std::uint64_t* strides) override;
+    void BindIndices(gfx::Buffer buffer, std::uint64_t offset) override;
+    void Draw(std::uint32_t vertices, std::uint32_t first) override;
+    void DrawIndexed(std::uint32_t indices) override;
+    void End() override;
+
+private:
+    VulkanGpu& g_;
+};
+inline VkCommandBuffer Vk(gfx::Commands* c) { return static_cast<VulkanCommands*>(c)->cmd; }
+
+/* A Vulkan device as the renderers draw with it: its frame ring (gpu.cpp), and gfx's objects (gfx_vulkan.cpp). */
+class VulkanGpu final : public Gpu, public gfx::Device {
 public:
     ~VulkanGpu() override;
     bool Init(std::string* error);
@@ -160,130 +205,74 @@ public:
     bool InitShared(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, std::uint32_t family, VkQueue queue,
                     bool dual_source, const std::string& describe, std::string* error);
     std::string Describe() const override { return describe_; }
-
     std::uint32_t FindMemory(std::uint32_t bits, VkMemoryPropertyFlags wanted) const;
-    /* Records into the open command buffer (opening one if none is), to run
-       at the next Submit: a frame's work goes to the GPU in one submission.
-       A rendering pass left open (RecordInPass) is ended first. */
-    template <typename F>
-    void Record(F&& record);
-    /* The same, leaving a rendering pass a previous call left open: for draws
-       that continue it (end_pass says how to end one). */
-    template <typename F>
-    void RecordInPass(F&& record);
-    std::function<void(VkCommandBuffer)> end_pass;
-    /* Runs what has been recorded and waits for it, and for everything
-       Flush handed over before; then what was waiting for that (AfterSubmit:
-       freeing staging buffers, say) runs. */
-    bool Submit(const char* why = "other");
-    /* Hands what has been recorded to the GPU without waiting for it, so that
-       the GPU works while the CPU goes on: the next recording goes into the
-       next of kSlots command buffers (waiting only if that one is still
-       running). What waited on the work handed over runs once it has run. */
-    bool Flush();
-    void AfterSubmit(std::function<void()> done) { after_submit_.push_back(std::move(done)); }
-    bool recording() const { return open_; }
-    /* PS2HOST_GPU_PROFILE: the GPU's time since the last mark (or the command
-       buffer's start) counted as `kind` - a timestamp as the work before it
-       ends. */
-    void Mark(VkCommandBuffer c, int kind) {
-        if (!profile_ || spare_open_ || marks_[current_].size() >= kMarks) return;
-        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile_,
-                            std::uint32_t(current_) * kMarks + std::uint32_t(marks_[current_].size()));
-        marks_[current_].push_back(kind);
-        tags_[current_].push_back(0);
-    }
-    /* A draw's mark with its tag. */
-    void MarkDraw(VkCommandBuffer c, std::uint32_t tag) {
-        if (!profile_ || spare_open_ || marks_[current_].size() >= kMarks) return;
-        Mark(c, kProfDraw);
-        tags_[current_].back() = tag;
-    }
-    /* A secondary command buffer of this slot's, begun to continue a
-       rendering pass into an RGBA8 colour and the GS's depth-stencil (the
-       renderer's deferred passes): free again once the slot's primary is.
-       With `pass` (a compatible render pass: Vulkan 1.2 without dynamic
-       rendering), its subpass is what it continues. */
-    VkCommandBuffer BeginSecondary(VkFormat colour, VkFormat depth, VkRenderPass pass = VK_NULL_HANDLE) {
-        // (The device lost: the spare's own, never a slot's - those may be the GPU's still.)
-        const int of = spare_open_ ? kSlots : current_;
-        std::vector<VkCommandBuffer>& list = secondaries_[of];
-        if (secondary_used_[of] == list.size()) {
-            VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            cai.commandPool = pool;
-            cai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-            cai.commandBufferCount = 1;
-            VkCommandBuffer made = VK_NULL_HANDLE;
-            if (vkAllocateCommandBuffers(device, &cai, &made) != VK_SUCCESS) return VK_NULL_HANDLE;
-            list.push_back(made);
-        }
-        VkCommandBuffer c = list[secondary_used_[of]++];
-        vkResetCommandBuffer(c, 0);
-        VkCommandBufferInheritanceRenderingInfo rendering{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
-        rendering.colorAttachmentCount = 1;
-        rendering.pColorAttachmentFormats = &colour;
-        rendering.depthAttachmentFormat = depth;
-        rendering.stencilAttachmentFormat = depth;
-        rendering.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
-        if (pass) inherit.renderPass = pass;
-        else inherit.pNext = &rendering;
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-        begin.pInheritanceInfo = &inherit;
-        vkBeginCommandBuffer(c, &begin);
-        return c;
-    }
-    /* Counts command buffers begun: what was set in one is not in the next. */
-    std::uint64_t recording_id() const { return recordings_; }
-    static constexpr int kSlots = 3;
-    /* The command buffer recording goes into (or will). */
-    int slot() const { return current_; }
-    /* Records with `record`, submits, and waits for it to finish. */
-    template <typename F>
-    bool Run(F&& record, const char* why = "other") {
-        Record(std::forward<F>(record));
-        return Submit(why);
-    }
+
+    gfx::Made MakeImage(const gfx::ImageDesc& desc, gfx::Image* image) override;
+    gfx::View MakeView(gfx::Image image, gfx::Format format, std::uint32_t aspects, std::uint32_t levels) override;
+    gfx::Buffer MakeBuffer(std::uint64_t bytes, std::uint32_t use, gfx::Memory memory, void** mapped = nullptr) override;
+    void HostWrote(gfx::Buffer buffer, std::uint64_t offset, std::uint64_t bytes) override;
+    std::size_t LetGoSpareMemory() override;
+    std::size_t MemoryBlocks() const override { return image_blocks_.size(); }
+    gfx::Sampler MakeSampler(const gfx::SamplerDesc& desc) override;
+    gfx::Shader MakeShader(const std::uint32_t* words, std::size_t bytes) override;
+    gfx::SetLayout MakeSetLayout(const gfx::SetLayoutEntry* entries, std::uint32_t count) override;
+    gfx::SetPool MakeSetPool(std::uint32_t sets, const gfx::SetPoolSize* sizes, std::uint32_t count,
+                             bool sets_freed) override;
+    void ResetSetPool(gfx::SetPool pool) override;
+    gfx::Set MakeSet(gfx::SetPool pool, gfx::SetLayout layout) override;
+    void FreeSet(gfx::SetPool pool, gfx::Set set) override;
+    void WriteSet(gfx::Set set, const gfx::SetWrite* writes, std::uint32_t count) override;
+    gfx::PipelineLayout MakePipelineLayout(const gfx::SetLayout* sets, std::uint32_t set_count,
+                                           const gfx::PushRange* pushes, std::uint32_t push_count) override;
+    gfx::Pipeline MakeGraphicsPipeline(const gfx::GraphicsDesc& desc, gfx::PipelineCache cache) override;
+    gfx::Pipeline MakeComputePipeline(gfx::Shader shader, gfx::PipelineLayout layout, gfx::PipelineCache cache,
+                                      const std::uint32_t* constants = nullptr, std::uint32_t constant_count = 0) override;
+    gfx::PipelineCache MakePipelineCache(const void* data, std::size_t bytes) override;
+    std::vector<char> PipelineCacheData(gfx::PipelineCache cache) override;
+    void Destroy(gfx::Image image) override;
+    void Destroy(gfx::View view) override;
+    void Destroy(gfx::Buffer buffer) override;
+    void Destroy(gfx::Sampler sampler) override;
+    void Destroy(gfx::Shader shader) override;
+    void Destroy(gfx::SetLayout layout) override;
+    void Destroy(gfx::SetPool pool) override;
+    void Destroy(gfx::PipelineLayout layout) override;
+    void Destroy(gfx::Pipeline pipeline) override;
+    void Destroy(gfx::PipelineCache cache) override;
+    std::uint64_t NativeImage(gfx::Image image) const override { return reinterpret_cast<std::uint64_t>(Vk(image)); }
+    int NativeState(gfx::State state) const override;
+
+    bool Submit(const char* why = "other") override;
+    bool Flush() override;
+    void WaitIdle() override;
+    gfx::Commands* BeginSecondary() override;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0;
     VkQueue queue = VK_NULL_HANDLE;
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;           /* the current slot's */
-    VkCommandBuffer cmds[kSlots] = {};
-    VkFence fences[kSlots] = {};
-    bool dual_source = false;       /* dualSrcBlend: the GS's blending */
-    bool logic_op = false;          /* logicOp: FBMSK's partly masked channels */
-    bool bc = false;                /* textureCompressionBC: texture packs' DDS uploaded as they are */
-    bool cull_distance = false;     /* shaderCullDistance: native mesh draws (gs_mesh.vert) */
-    bool clip_distance = false;     /* shaderClipDistance: their enhanced draws (gs_mesh_enhanced.glsl) */
-    /* The Vulkan layer over Direct3D 11 (d3d11_vulkan.cpp): host memory the GPU reads is copied from, not shared -
-       what is written once and drawn often (a native mesh) said by vkFlushMappedMemoryRanges. */
-    bool d3d11_layer = false;
-    float anisotropy = 1.0f;        /* samplerAnisotropy's most (1: none): texture packs' samplers */
     bool owns_device = true;
 
 private:
+    friend class VulkanCommands;
+    gfx::Commands* Open() override;
+    void WriteMark(gfx::Commands* c, int kind, std::uint32_t tag) override;
+    bool MakeRing(std::string* error);
+    void FillCaps(const VkPhysicalDeviceFeatures& features, bool dual_source);
+
     std::string describe_;
-    bool open_ = false;
-    std::uint64_t recordings_ = 0;
-    std::vector<VkCommandBuffer> secondaries_[kSlots + 1];     // BeginSecondary's (the last: the spare's)
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    std::unique_ptr<VulkanCommands> lists_[kSlots];
+    VkFence fences_[kSlots] = {};
+    VulkanCommands* open_ = nullptr;        // being recorded into
+    std::vector<std::unique_ptr<VulkanCommands>> secondaries_[kSlots + 1];     // BeginSecondary's (the last: the spare's)
     std::size_t secondary_used_[kSlots + 1] = {};
     /* The device lost (g_device_lost), what is recorded goes into this command buffer, never handed to the GPU: the
        slots' own may be the GPU's still (pending - not to be reset, begun or handed over again), and the renderer
        goes on as it would until the device is made again (Display::ResetDevice, and with it this). */
-    VkCommandBuffer spare_ = VK_NULL_HANDLE;
+    std::unique_ptr<VulkanCommands> spare_;
     bool spare_open_ = false;           // the open recording is the spare's
-    void MakeSpare() {
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cai.commandPool = pool;
-        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cai.commandBufferCount = 1;
-        if (vkAllocateCommandBuffers(device, &cai, &spare_) != VK_SUCCESS) spare_ = VK_NULL_HANDLE;
-    }
     // Two timestamps a slot: as its command buffer starts and as it ends.
     VkQueryPool timestamps_ = VK_NULL_HANDLE;
     double timestamp_ns_ = 0;               // a tick, in nanoseconds
@@ -293,153 +282,66 @@ private:
     VkQueryPool profile_ = VK_NULL_HANDLE;
     std::vector<int> marks_[kSlots];
     std::vector<std::uint32_t> tags_[kSlots];
-    std::vector<std::function<void()>> after_submit_;
-    int current_ = 0;
     bool in_flight_[kSlots] = {};
     std::vector<std::function<void()>> slot_done_[kSlots];
     /* Waits for a slot's work, if handed over, and runs what waited on it;
        the time it waited goes to `why`. */
     bool Retire(int slot, const char* why);
+
+    /* Device-local memory for images: pieces of 64 MB blocks, a power of two
+       (64 KB to 16 MB) each, kept for reuse once freed - the textures that
+       come and go a frame (a full cache, a new area of a track) made no
+       allocation of the driver's each (vkAllocateMemory goes to the system's
+       kernel). Larger, an allocation of its own. */
+    bool ImageMemory(const VkMemoryRequirements& req, std::uint32_t type, bool alone, gfx::ImageObject& image);
+    void FreeImageMemory(const gfx::ImageObject& image);
+    std::map<std::uint64_t, std::vector<std::pair<VkDeviceMemory, VkDeviceSize>>> image_pieces_;   // (type, class) -> free
+    std::vector<VkDeviceMemory> image_blocks_;
+    /* A block's pieces in use, and its kind's blocks: a block none of whose
+       pieces is used goes back to the driver (one of each kind kept) - kept
+       for ever, a long game's blocks of every size it had ever used came to
+       the GPU's whole memory (8 GB, the TEXTURE FILTER changed a few times:
+       each its textures' sizes), and its next image was not made (a texture
+       white, MSAA's target missing). */
+    struct BlockUse {
+        std::uint64_t kind = 0;         // image_pieces_'s key
+        std::uint32_t live = 0;
+    };
+    std::unordered_map<VkDeviceMemory, BlockUse> image_block_use_;
+    std::map<std::uint64_t, std::uint32_t> image_kind_blocks_;
+
+    /* Render passes (kVk12RenderPass): a compatible one for each attachment
+       set - [0] depth-stencil alone, [1] colour and depth-stencil - that
+       pipelines and secondaries are made for; the ones begun, by their
+       attachments' load and store ops; framebuffers by their views and size,
+       dropped with their views (Destroy). */
+    VkRenderPass compatible_passes_[2] = {};
+    std::unordered_map<std::uint32_t, VkRenderPass> render_passes_;
+    struct FramebufferKey {
+        VkImageView colour, depth;
+        std::uint32_t width, height;
+        bool operator==(const FramebufferKey& o) const {
+            return colour == o.colour && depth == o.depth && width == o.width && height == o.height;
+        }
+    };
+    struct FramebufferKeyHash {
+        std::size_t operator()(const FramebufferKey& k) const {
+            return std::hash<const void*>()(reinterpret_cast<const void*>(k.colour)) * 31 ^
+                   std::hash<const void*>()(reinterpret_cast<const void*>(k.depth)) ^
+                   (std::size_t(k.width) << 20 | k.height);
+        }
+    };
+    std::unordered_map<FramebufferKey, VkFramebuffer, FramebufferKeyHash> framebuffers_;
+    VkRenderPass RenderPass(bool colour, std::uint32_t ops);
+    bool MakeCompatiblePasses();
+    /* What a pipeline or a secondary drawing into colour and depth (or depth
+       alone) is made for: the compatible render pass on kVk12RenderPass,
+       else none (dynamic rendering). */
+    VkRenderPass CompatiblePass(bool colour) const {
+        return g_vk_path == kVk12RenderPass ? compatible_passes_[colour ? 1 : 0] : VK_NULL_HANDLE;
+    }
+    void BeginRenderPass(VkCommandBuffer cmd, const gfx::Pass& pass);
 };
-
-template <typename F>
-void VulkanGpu::RecordInPass(F&& record) {
-    if (!open_) {
-        spare_open_ = Lost();
-        if (spare_open_) {
-            if (!spare_) return;        // (none made: nothing recorded)
-            cmd = spare_;
-        }
-        vkResetCommandBuffer(cmd, 0);
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &begin);
-        open_ = true;
-        ++recordings_;
-        secondary_used_[spare_open_ ? kSlots : current_] = 0;
-        if (timestamps_ && !spare_open_) {
-            vkCmdResetQueryPool(cmd, timestamps_, 2 * std::uint32_t(current_), 2);
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 2 * std::uint32_t(current_));
-        }
-        if (profile_ && !spare_open_) {
-            vkCmdResetQueryPool(cmd, profile_, std::uint32_t(current_) * kMarks, kMarks);
-            marks_[current_].clear();
-            tags_[current_].clear();
-            Mark(cmd, kProfOther);
-        }
-    }
-    record(cmd);
-}
-
-template <typename F>
-void VulkanGpu::Record(F&& record) {
-    RecordInPass([&](VkCommandBuffer c) {
-        if (end_pass) end_pass(c);
-        record(c);
-    });
-}
-
-inline bool VulkanGpu::Retire(int slot, const char* why) {
-    if (!in_flight_[slot]) return true;
-    const auto start = std::chrono::steady_clock::now();
-    const bool ok = WaitForFence(device, fences[slot], why) == VK_SUCCESS;
-    const auto end = std::chrono::steady_clock::now();
-    const double waited = std::chrono::duration<double>(end - start).count();
-    g_wait_seconds += waited;
-    if (g_wait_observer && waited > 0.0001)
-        g_wait_observer(why, std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count()),
-                        std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count()));
-    CountWait(why, waited);
-    in_flight_[slot] = false;
-    if (!ok) {                          // (the device lost: its queries hold nothing)
-        stamped_[slot] = false;
-        marks_[slot].clear();
-        tags_[slot].clear();
-    }
-    if (stamped_[slot]) {
-        std::uint64_t ticks[2] = {};
-        if (vkGetQueryPoolResults(device, timestamps_, 2 * std::uint32_t(slot), 2, sizeof ticks, ticks,
-                                  sizeof ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ticks[1] > ticks[0])
-            g_gpu_ns += std::uint64_t(double(ticks[1] - ticks[0]) * timestamp_ns_);
-        stamped_[slot] = false;
-    }
-    if (profile_ && marks_[slot].size() > 1) {
-        std::vector<std::uint64_t> ticks(marks_[slot].size());
-        if (vkGetQueryPoolResults(device, profile_, std::uint32_t(slot) * kMarks, std::uint32_t(ticks.size()),
-                                  ticks.size() * sizeof ticks[0], ticks.data(), sizeof ticks[0],
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-            for (std::size_t i = 1; i < ticks.size(); ++i)
-                if (ticks[i] > ticks[i - 1]) {
-                    const std::uint64_t ns = std::uint64_t(double(ticks[i] - ticks[i - 1]) * timestamp_ns_);
-                    g_profile_ns[marks_[slot][i]] += ns;
-                    if (marks_[slot][i] == kProfDraw) {
-                        std::lock_guard<std::mutex> hold(g_draw_ns_lock);
-                        g_draw_ns[tags_[slot][i]] += ns;
-                    }
-                }
-        marks_[slot].clear();
-        tags_[slot].clear();
-    }
-    std::vector<std::function<void()>> done;
-    done.swap(slot_done_[slot]);
-    for (auto& f : done) f();
-    return ok;
-}
-
-inline bool VulkanGpu::Flush() {
-    if (!open_) return true;
-    if (end_pass) end_pass(cmd);
-    Mark(cmd, kProfOther);
-    open_ = false;
-    if (spare_open_ || Lost()) {
-        // The device lost: nothing handed to it, and the ring where it is (a slot's command buffer begun before
-        // the loss was never the GPU's: ended, it waits for the device's end). What waited on this work runs now.
-        vkEndCommandBuffer(cmd);
-        spare_open_ = false;
-        std::vector<std::function<void()>> done;
-        done.swap(after_submit_);
-        for (auto& f : done) f();
-        return false;
-    }
-    if (timestamps_) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 2 * std::uint32_t(current_) + 1);
-        stamped_[current_] = true;
-    }
-    vkEndCommandBuffer(cmd);
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
-    vkResetFences(device, 1, &fences[current_]);
-    bool ok;
-    {
-        std::lock_guard<std::mutex> hold(g_queue_lock);
-        const VkResult result = vkQueueSubmit(queue, 1, &submit, fences[current_]);
-        NoteResult(result);
-        ok = result == VK_SUCCESS;
-        static int told = 0;
-        if (!ok && told++ < 3) std::fprintf(stderr, "[ps2gpu] vkQueueSubmit failed: %d (the device lost?)\n", int(result));
-    }
-    ++g_submits;
-    in_flight_[current_] = ok;
-    slot_done_[current_].swap(after_submit_);
-    if (!ok) {                                      // nothing will run: nothing to wait for
-        for (auto& f : slot_done_[current_]) f();
-        slot_done_[current_].clear();
-    }
-    current_ = (current_ + 1) % kSlots;
-    cmd = cmds[current_];
-    return Retire(current_, "a full ring") && ok;
-}
-
-inline bool VulkanGpu::Submit(const char* why) {
-    bool ok = Flush();
-    // Oldest first: current_ is free, the one after it was handed over first.
-    for (int i = 1; i <= kSlots; ++i) ok = Retire((current_ + i) % kSlots, why) && ok;
-    std::vector<std::function<void()>> done;        // waited on nothing recorded
-    done.swap(after_submit_);
-    for (auto& f : done) f();
-    return ok;
-}
 
 }  // namespace ps2gpu
 
