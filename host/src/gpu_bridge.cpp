@@ -3198,10 +3198,12 @@ bool DrawPass(const gs::Gs::NativeCall& call) {
                 }
                 context.scissor = whole, context.frame = frame;
             }
-            const std::int32_t x0 = std::max(reach[0], std::int32_t(Bits(context.scissor, 0, 11)));
-            const std::int32_t x1 = std::min(reach[1], std::int32_t(Bits(context.scissor, 16, 11)));
-            const std::int32_t y0 = std::max(reach[2], std::int32_t(Bits(context.scissor, 32, 11)));
-            const std::int32_t y1 = std::min(reach[3], std::int32_t(Bits(context.scissor, 48, 11)));
+            // (the buffer made a pixel further out: drawn larger, the box's first pixels are read from between it and the next)
+            const std::int32_t more = Bits(context.frame, 0, 9) == call.words[1] - 1 && reach[0] <= reach[1] ? 1 : 0;
+            const std::int32_t x0 = std::max(reach[0] - more, std::int32_t(Bits(context.scissor, 0, 11)));
+            const std::int32_t x1 = std::min(reach[1] + more, std::int32_t(Bits(context.scissor, 16, 11)));
+            const std::int32_t y0 = std::max(reach[2] - more, std::int32_t(Bits(context.scissor, 32, 11)));
+            const std::int32_t y1 = std::min(reach[3] + more, std::int32_t(Bits(context.scissor, 48, 11)));
             if (x0 > x1 || y0 > y1) {                   // (nothing of it in the picture)
                 at += draw.vertices * scene::kVertexWords;
                 continue;

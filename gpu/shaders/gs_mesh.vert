@@ -85,7 +85,7 @@ float Dot(int r, vec4 p, int lane) {
 // A triangle across the guard band, clipped here as the microcode's clipper clips it (0x0538; games/re_outbreak2/port/
 // vu_native_room.cpp's ClipTriangle, its CPU twin): the six planes in turn, then a fan. Its vertices are named by an index
 // past the mesh's own: kClipped, and so many for each triangle - a strip's place, a vertex with the two before it - as the
-// polygon can have (the port leaves out the fan's triangles there cannot be). The port finds the triangles; one draw has
+// polygon can have (those it has not: nowhere). The port finds the triangles; one draw has
 // both, in the program's order.
 #include "gs_mesh_judge.glsl"
 
