@@ -5,6 +5,7 @@
 
 #include "gpu_internal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -107,12 +108,6 @@ bool VulkanGpu::Init(std::string* error) {
     qci.pQueuePriorities = &priority;
     VkDeviceSetup setup;
     setup.Fill(gpu, path, baked);
-    dual_source = setup.supported.dualSrcBlend == VK_TRUE;
-    logic_op = setup.supported.logicOp == VK_TRUE;
-    bc = setup.supported.textureCompressionBC == VK_TRUE;
-    cull_distance = setup.supported.shaderCullDistance == VK_TRUE;
-    clip_distance = setup.supported.shaderClipDistance == VK_TRUE;
-    if (setup.supported.samplerAnisotropy) anisotropy = p.limits.maxSamplerAnisotropy;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &setup.features;
     dci.queueCreateInfoCount = 1;
@@ -129,23 +124,65 @@ bool VulkanGpu::Init(std::string* error) {
     // crashed so).
     vkGetDeviceQueue(device, family, 0, &queue);
 
+    FillCaps(setup.supported, setup.supported.dualSrcBlend == VK_TRUE);
+    return MakeRing(error);
+}
+
+void VulkanGpu::FillCaps(const VkPhysicalDeviceFeatures& features, bool dual_source) {
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(gpu, &properties);
+    caps_.dual_source = dual_source;                                    // dualSrcBlend: the GS's blending
+    caps_.logic_op = features.logicOp == VK_TRUE;                       // FBMSK's partly masked channels
+    caps_.bc = features.textureCompressionBC == VK_TRUE;                // texture packs' DDS uploaded as they are
+    caps_.cull_distance = features.shaderCullDistance == VK_TRUE;       // native mesh draws (gs_mesh.vert)
+    caps_.clip_distance = features.shaderClipDistance == VK_TRUE;       // their enhanced draws (gs_mesh_enhanced.glsl)
+    // Anisotropy for texture packs' and ANISOTROPIC's samplers.
+    if (features.samplerAnisotropy) caps_.anisotropy = properties.limits.maxSamplerAnisotropy;
+    // (MSAA's passes, resolved as they end: the dynamic rendering path's alone)
+    if (g_vk_path != kVk12RenderPass)
+        caps_.samples = properties.limits.framebufferColorSampleCounts & properties.limits.framebufferDepthSampleCounts &
+                        properties.limits.framebufferStencilSampleCounts;
+    caps_.load_none = g_load_op_none;
+    caps_.store_none = g_store_op_none;
+    caps_.states_in_pipelines = g_vk_baked_states;
+    caps_.copies_host_memory = caps_.clears_whole_images = d3d11_layer;
+    caps_.labels = g_vk_labels;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &mp);
+    for (std::uint32_t i = 0; i < mp.memoryHeapCount; ++i)
+        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            caps_.local_memory = std::max<std::uint64_t>(caps_.local_memory, mp.memoryHeaps[i].size);
+}
+
+/* The command pool, the slots' command buffers and fences, the spare's, the timestamps. */
+bool VulkanGpu::MakeRing(std::string* error) {
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = family;
-    if ((r = vkCreateCommandPool(device, &pci, nullptr, &pool)) != VK_SUCCESS)
-        return fail("vkCreateCommandPool", r);
+    if (vkCreateCommandPool(device, &pci, nullptr, &pool_) != VK_SUCCESS) {
+        if (error) *error = "vkCreateCommandPool failed";
+        return false;
+    }
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    cai.commandPool = pool;
+    cai.commandPool = pool_;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = kSlots;
-    if ((r = vkAllocateCommandBuffers(device, &cai, cmds)) != VK_SUCCESS)
-        return fail("vkAllocateCommandBuffers", r);
-    cmd = cmds[0];
-    MakeSpare();
+    cai.commandBufferCount = 1;
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    for (VkFence& f : fences)
-        if ((r = vkCreateFence(device, &fci, nullptr, &f)) != VK_SUCCESS) return fail("vkCreateFence", r);
+    for (int i = 0; i < kSlots; ++i) {
+        lists_[i] = std::make_unique<VulkanCommands>(*this);
+        if (vkAllocateCommandBuffers(device, &cai, &lists_[i]->cmd) != VK_SUCCESS ||
+            vkCreateFence(device, &fci, nullptr, &fences_[i]) != VK_SUCCESS) {
+            if (error) *error = "no command buffer or fence";
+            return false;
+        }
+    }
+    spare_ = std::make_unique<VulkanCommands>(*this);
+    if (vkAllocateCommandBuffers(device, &cai, &spare_->cmd) != VK_SUCCESS) spare_.reset();
     MakeTimestamps();
+    if (g_vk_path == kVk12RenderPass && !MakeCompatiblePasses()) {
+        if (error) *error = "vkCreateRenderPass failed";
+        return false;
+    }
     return true;
 }
 
@@ -170,6 +207,7 @@ void VulkanGpu::MakeTimestamps() {
     if (std::getenv("PS2HOST_GPU_PROFILE")) {
         qci.queryCount = kMarks * kSlots;
         if (vkCreateQueryPool(device, &qci, nullptr, &profile_) != VK_SUCCESS) profile_ = VK_NULL_HANDLE;
+        profiling_ = profile_ != VK_NULL_HANDLE;
     }
 }
 
@@ -182,43 +220,11 @@ bool VulkanGpu::InitShared(VkInstance shared_instance, VkPhysicalDevice shared_g
     device = shared_device;
     family = shared_family;
     queue = shared_queue;
-    dual_source = shared_dual_source;
+    describe_ = describe;
     VkPhysicalDeviceFeatures supported;                 // the Display enables these where there are (VkDeviceSetup)
     vkGetPhysicalDeviceFeatures(shared_gpu, &supported);
-    logic_op = supported.logicOp == VK_TRUE;
-    bc = supported.textureCompressionBC == VK_TRUE;
-    cull_distance = supported.shaderCullDistance == VK_TRUE;
-    clip_distance = supported.shaderClipDistance == VK_TRUE;
-    // Anisotropy for texture packs' and ANISOTROPIC's samplers, as the
-    // headless device has it (a window's device kept 1: no anisotropy).
-    if (supported.samplerAnisotropy) {
-        VkPhysicalDeviceProperties properties;
-        vkGetPhysicalDeviceProperties(shared_gpu, &properties);
-        anisotropy = properties.limits.maxSamplerAnisotropy;
-    }
-    describe_ = describe;
-    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pci.queueFamilyIndex = family;
-    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (vkCreateCommandPool(device, &pci, nullptr, &pool) != VK_SUCCESS) {
-        if (error) *error = "vkCreateCommandPool failed";
-        return false;
-    }
-    cai.commandPool = pool;
-    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = kSlots;
-    bool made = vkAllocateCommandBuffers(device, &cai, cmds) == VK_SUCCESS;
-    for (VkFence& f : fences) made = made && vkCreateFence(device, &fci, nullptr, &f) == VK_SUCCESS;
-    if (!made) {
-        if (error) *error = "no command buffer or fence";
-        return false;
-    }
-    cmd = cmds[0];
-    MakeSpare();
-    MakeTimestamps();
-    return true;
+    FillCaps(supported, shared_dual_source);
+    return MakeRing(error);
 }
 
 std::uint32_t VulkanGpu::FindMemory(std::uint32_t bits, VkMemoryPropertyFlags wanted) const {
@@ -233,16 +239,198 @@ VulkanGpu::~VulkanGpu() {
     if (device) {
         {
             std::lock_guard<std::mutex> hold(g_queue_lock);
-            WaitIdle(device);
+            ps2gpu::WaitIdle(device);
         }
-        for (VkFence f : fences)
+        for (auto& [key, framebuffer] : framebuffers_) vkDestroyFramebuffer(device, framebuffer, nullptr);
+        for (auto& [key, pass] : render_passes_) vkDestroyRenderPass(device, pass, nullptr);
+        for (VkDeviceMemory block : image_blocks_) vkFreeMemory(device, block, nullptr);
+        for (VkFence f : fences_)
             if (f) vkDestroyFence(device, f, nullptr);
         if (timestamps_) vkDestroyQueryPool(device, timestamps_, nullptr);
         if (profile_) vkDestroyQueryPool(device, profile_, nullptr);
-        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+        if (pool_) vkDestroyCommandPool(device, pool_, nullptr);
         if (owns_device) vkDestroyDevice(device, nullptr);
     }
     if (instance && owns_device) vkDestroyInstance(instance, nullptr);
+}
+
+void VulkanGpu::WaitIdle() {
+    std::lock_guard<std::mutex> hold(g_queue_lock);
+    ps2gpu::WaitIdle(device);
+}
+
+gfx::Commands* VulkanGpu::Open() {
+    if (open_) return open_;
+    spare_open_ = Lost();
+    VulkanCommands* list = spare_open_ ? spare_.get() : lists_[current_].get();
+    if (!list) return nullptr;                  // (none made: nothing recorded)
+    const VkCommandBuffer cmd = list->cmd;
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin);
+    open_ = list;
+    ++recordings_;
+    secondary_used_[spare_open_ ? kSlots : current_] = 0;
+    if (timestamps_ && !spare_open_) {
+        vkCmdResetQueryPool(cmd, timestamps_, 2 * std::uint32_t(current_), 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 2 * std::uint32_t(current_));
+    }
+    if (profile_ && !spare_open_) {
+        vkCmdResetQueryPool(cmd, profile_, std::uint32_t(current_) * kMarks, kMarks);
+        marks_[current_].clear();
+        tags_[current_].clear();
+        Mark(open_, kProfOther);
+    }
+    return open_;
+}
+
+void VulkanGpu::WriteMark(gfx::Commands* c, int kind, std::uint32_t tag) {
+    if (!profile_ || spare_open_ || marks_[current_].size() >= kMarks) return;
+    vkCmdWriteTimestamp(Vk(c), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile_,
+                        std::uint32_t(current_) * kMarks + std::uint32_t(marks_[current_].size()));
+    marks_[current_].push_back(kind);
+    tags_[current_].push_back(tag);
+}
+
+gfx::Commands* VulkanGpu::BeginSecondary() {
+    // (The device lost: the spare's own, never a slot's - those may be the GPU's still.)
+    const int of = spare_open_ ? kSlots : current_;
+    auto& list = secondaries_[of];
+    if (secondary_used_[of] == list.size()) {
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool_;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        cai.commandBufferCount = 1;
+        auto made = std::make_unique<VulkanCommands>(*this);
+        if (vkAllocateCommandBuffers(device, &cai, &made->cmd) != VK_SUCCESS) return nullptr;
+        list.push_back(std::move(made));
+    }
+    VulkanCommands* c = list[secondary_used_[of]++].get();
+    vkResetCommandBuffer(c->cmd, 0);
+    const VkFormat colour = VK_FORMAT_R8G8B8A8_UNORM, depth = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    VkCommandBufferInheritanceRenderingInfo rendering{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &colour;
+    rendering.depthAttachmentFormat = depth;
+    rendering.stencilAttachmentFormat = depth;
+    rendering.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    // (Without dynamic rendering, a compatible render pass: its subpass is what it continues.)
+    if (const VkRenderPass pass = CompatiblePass(true)) inherit.renderPass = pass;
+    else inherit.pNext = &rendering;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    begin.pInheritanceInfo = &inherit;
+    vkBeginCommandBuffer(c->cmd, &begin);
+    return c;
+}
+
+bool VulkanGpu::Retire(int slot, const char* why) {
+    if (!in_flight_[slot]) return true;
+    const auto start = std::chrono::steady_clock::now();
+    const bool ok = WaitForFence(device, fences_[slot], why) == VK_SUCCESS;
+    const auto end = std::chrono::steady_clock::now();
+    const double waited = std::chrono::duration<double>(end - start).count();
+    g_wait_seconds += waited;
+    if (g_wait_observer && waited > 0.0001)
+        g_wait_observer(why, std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count()),
+                        std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count()));
+    CountWait(why, waited);
+    in_flight_[slot] = false;
+    if (!ok) {                          // (the device lost: its queries hold nothing)
+        stamped_[slot] = false;
+        marks_[slot].clear();
+        tags_[slot].clear();
+    }
+    if (stamped_[slot]) {
+        std::uint64_t ticks[2] = {};
+        if (vkGetQueryPoolResults(device, timestamps_, 2 * std::uint32_t(slot), 2, sizeof ticks, ticks,
+                                  sizeof ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ticks[1] > ticks[0])
+            g_gpu_ns += std::uint64_t(double(ticks[1] - ticks[0]) * timestamp_ns_);
+        stamped_[slot] = false;
+    }
+    if (profile_ && marks_[slot].size() > 1) {
+        std::vector<std::uint64_t> ticks(marks_[slot].size());
+        if (vkGetQueryPoolResults(device, profile_, std::uint32_t(slot) * kMarks, std::uint32_t(ticks.size()),
+                                  ticks.size() * sizeof ticks[0], ticks.data(), sizeof ticks[0],
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            for (std::size_t i = 1; i < ticks.size(); ++i)
+                if (ticks[i] > ticks[i - 1]) {
+                    const std::uint64_t ns = std::uint64_t(double(ticks[i] - ticks[i - 1]) * timestamp_ns_);
+                    g_profile_ns[marks_[slot][i]] += ns;
+                    if (marks_[slot][i] == kProfDraw) {
+                        std::lock_guard<std::mutex> hold(g_draw_ns_lock);
+                        g_draw_ns[tags_[slot][i]] += ns;
+                    }
+                }
+        marks_[slot].clear();
+        tags_[slot].clear();
+    }
+    std::vector<std::function<void()>> done;
+    done.swap(slot_done_[slot]);
+    for (auto& f : done) f();
+    return ok;
+}
+
+bool VulkanGpu::Flush() {
+    if (!open_) return true;
+    if (end_pass) end_pass(open_);
+    Mark(open_, kProfOther);
+    const VkCommandBuffer cmd = open_->cmd;
+    open_ = nullptr;
+    if (spare_open_ || Lost()) {
+        // The device lost: nothing handed to it, and the ring where it is (a slot's command buffer begun before
+        // the loss was never the GPU's: ended, it waits for the device's end). What waited on this work runs now.
+        vkEndCommandBuffer(cmd);
+        spare_open_ = false;
+        std::vector<std::function<void()>> done;
+        done.swap(after_submit_);
+        for (auto& f : done) f();
+        return false;
+    }
+    if (timestamps_) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 2 * std::uint32_t(current_) + 1);
+        stamped_[current_] = true;
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    vkResetFences(device, 1, &fences_[current_]);
+    bool ok;
+    {
+        std::lock_guard<std::mutex> hold(g_queue_lock);
+        const VkResult result = vkQueueSubmit(queue, 1, &submit, fences_[current_]);
+        NoteResult(result);
+        ok = result == VK_SUCCESS;
+        static int told = 0;
+        if (!ok && told++ < 3) std::fprintf(stderr, "[ps2gpu] vkQueueSubmit failed: %d (the device lost?)\n", int(result));
+    }
+    ++g_submits;
+    in_flight_[current_] = ok;
+    slot_done_[current_].swap(after_submit_);
+    if (!ok) {                                      // nothing will run: nothing to wait for
+        for (auto& f : slot_done_[current_]) f();
+        slot_done_[current_].clear();
+    }
+    current_ = (current_ + 1) % kSlots;
+    return Retire(current_, "a full ring") && ok;
+}
+
+bool VulkanGpu::Submit(const char* why) {
+    bool ok = Flush();
+    // Oldest first: current_ is free, the one after it was handed over first.
+    for (int i = 1; i <= kSlots; ++i) ok = Retire((current_ + i) % kSlots, why) && ok;
+    std::vector<std::function<void()>> done;        // waited on nothing recorded
+    done.swap(after_submit_);
+    for (auto& f : done) f();
+    return ok;
+}
+
+std::unique_ptr<GsRenderer> CreateGsRenderer(Gpu& gpu, std::string* error) {
+    if (gpu.api() == Gpu::Api::kD3D11) return CreateD3D11GsRenderer(gpu, error);
+    return MakeGsRenderer(static_cast<VulkanGpu&>(gpu), error);
 }
 
 std::unique_ptr<Gpu> CreateGpu(std::string* error) {

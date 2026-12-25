@@ -11,41 +11,41 @@
 #include <map>
 #include <vector>
 
-#include "gpu_internal.h"
+#include "gfx.h"
+#include "ps2gpu/gs_renderer.h"
 
 namespace ps2gpu {
 
 class GsEffects {
 public:
-    explicit GsEffects(VulkanGpu& gpu) : g_(gpu) {}
+    explicit GsEffects(gfx::Device& gpu) : g_(gpu) {}
     ~GsEffects();
-    bool Init(VkPipelineCache cache);
+    bool Init(gfx::PipelineCache cache);
     bool ready() const { return ready_; }
-    /* The target (`view` a storage-capable RGBA8 view, in GENERAL) and its
+    /* The target (`view` a storage-capable RGBA8 view, in kStorage) and its
        depth buffer (`depth_view` its depth alone, in
-       DEPTH_STENCIL_READ_ONLY_OPTIMAL; null for none), each `scale` image
+       kDepthSampled; null for none), each `scale` image
        pixels to a GS pixel; the effect's rectangle in GS pixels. */
     struct Target {
-        VkImageView view = VK_NULL_HANDLE;
+        gfx::View view = nullptr;
         std::uint32_t pw = 0, ph = 0, scale = 1;
-        VkImageView depth_view = VK_NULL_HANDLE;
-        VkImageView stencil_view = VK_NULL_HANDLE;    // the depth buffer's stencil (bit 2: paint)
+        gfx::View depth_view = nullptr;
+        gfx::View stencil_view = nullptr;    // the depth buffer's stencil (bit 2: paint)
     };
-    void Record(VkCommandBuffer cmd, const GsEffect& effect, const Target& target);
+    void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target);
     /* Drops every scratch image and descriptor set (the device idle: a new
        internal resolution). */
     void Forget();
     /* An image view going: the descriptor sets naming it with it. */
-    void ForgetView(VkImageView view);
-    /* The scene's depth the last kSceneDepth saved (GENERAL, the target's
+    void ForgetView(gfx::View view);
+    /* The scene's depth the last kSceneDepth saved (kStorage, the target's
        size), or null. */
-    VkImageView SceneDepth() const { return scene_.view; }
+    gfx::View SceneDepth() const { return scene_.view; }
 
 private:
     struct Scratch {
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
+        gfx::Image image = nullptr;
+        gfx::View view = nullptr;
         std::uint32_t w = 0, h = 0;
     };
     /* A view's scratch images, by its size in image pixels. */
@@ -64,28 +64,28 @@ private:
     };
     static_assert(sizeof(Push) <= 128, "push constants");
 
-    bool MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, VkCommandBuffer cmd,
-                     VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT);
+    bool MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, gfx::Commands* cmd,
+                     gfx::Format format = gfx::Format::kRgba16Float);
     void DestroyScratch(Scratch& s);
-    Set& SetFor(std::uint32_t w, std::uint32_t h, VkCommandBuffer cmd);
-    VkDescriptorSet Descriptors(const Target& t, VkImageView dst, VkImageView a, VkImageView b);
-    void Dispatch(VkCommandBuffer cmd, Pass pass, VkDescriptorSet set, const Push& push, std::uint32_t w,
+    Set& SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd);
+    gfx::Set Descriptors(const Target& t, gfx::View dst, gfx::View a, gfx::View b);
+    void Dispatch(gfx::Commands* cmd, Pass pass, gfx::Set set, const Push& push, std::uint32_t w,
                   std::uint32_t h);
-    static void Barrier(VkCommandBuffer cmd);
+    static void Barrier(gfx::Commands* cmd);
 
-    VulkanGpu& g_;
+    gfx::Device& g_;
     bool ready_ = false;
-    VkDescriptorSetLayout layout_ = VK_NULL_HANDLE;
-    VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
-    VkPipeline pipelines_[kPasses] = {};
-    VkShaderModule modules_[kPasses] = {};
-    VkDescriptorPool pool_ = VK_NULL_HANDLE;
-    VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;
+    gfx::SetLayout layout_ = nullptr;
+    gfx::PipelineLayout pipeline_layout_ = nullptr;
+    gfx::Pipeline pipelines_[kPasses] = {};
+    gfx::Shader modules_[kPasses] = {};
+    gfx::SetPool pool_ = nullptr;
+    gfx::Sampler linear_ = nullptr, nearest_ = nullptr;
     Scratch dummy_;                         // what a pass does not use is bound to
     Scratch dummy_mask_;                    // ...the stencil's binding, without one (R8_UINT)
     Scratch scene_;                         // the scene's depth (SceneDepth)
     std::map<std::uint64_t, Set> sets_;     // by w << 32 | h
-    std::map<std::array<VkImageView, 6>, VkDescriptorSet> descriptors_;
+    std::map<std::array<gfx::View, 6>, gfx::Set> descriptors_;
     std::uint32_t frame_ = 0;
 };
 

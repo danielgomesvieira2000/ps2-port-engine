@@ -276,6 +276,7 @@ add_library(ps2gpu STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/d3d11_vulkan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/sdl_display.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gpu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/gfx_vulkan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vk_device.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_renderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/render_census.cpp
