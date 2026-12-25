@@ -121,6 +121,20 @@ void HighFpsBlank();
    at the wrong cadence, ran short). */
 void HighFpsLeave(const char* why);
 
+/* Pictures the game was too late to make, besides those shown late: they
+   count when the rate steps down (a game that makes its own pictures between
+   steps can be held up by its processor, with the pictures it has shown in
+   time). */
+void HighFpsLate(unsigned pictures);
+
+/* On: the rate found to be too much for this machine stays so for three
+   minutes - twice as long each time it is found again - or until FRAME RATE
+   is set anew, however often the game's frames stop - for a game whose frames stop at every door, where trying the full
+   rate each time cost seconds of late pictures. And one picture in ten late:
+   60 at once, not by way of 120. Off (as it is unless called):
+   forgotten at each stop. Each call forgets what was found. */
+void HighFpsKeepLimit(bool on);
+
 /* Above the game's own rate: the rate (pictures a second; 0 at its own). */
 double HighFpsRate();
 
