@@ -2560,7 +2560,10 @@ gfx::Pipeline VulkanGsRenderer::PipelineFor(std::uint32_t key) {
     const auto began = std::chrono::steady_clock::now();
     const gfx::Pipeline pipeline = MakeGrouped(key);
     if (!pipeline) return nullptr;
-    KeepPipeline(key, pipeline, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    KeepPipeline(key, pipeline, ms);
+    static const bool log = std::getenv("PS2HOST_PIPELINE_LOG") != nullptr;
+    if (log) std::fprintf(stderr, "[gpu] pipeline %08X, made in %.1f ms\n", key, ms);
     return pipeline;
 }
 

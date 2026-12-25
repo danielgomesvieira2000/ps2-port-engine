@@ -13,6 +13,24 @@
 
 #include "ps2gpu/render_census.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+/* PS2HOST_SPEED_LOG=1: a pipeline that took over 5 ms to make, told - on the drawing's thread the game's pictures stood. */
+struct PipelineTime {
+    const char* kind;
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    explicit PipelineTime(const char* k) : kind(k) {}
+    ~PipelineTime() {
+        static const bool on = std::getenv("PS2HOST_SPEED_LOG") != nullptr;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        if (on && ms > 5.0) std::fprintf(stderr, "[pipeline] a %s one made in %.0f ms\n", kind, ms);
+    }
+};
+}  // namespace
+
 namespace ps2gpu {
 
 using render_census::Add;
@@ -529,6 +547,7 @@ gfx::Pipeline VulkanGpu::MakeGraphicsPipeline(const gfx::GraphicsDesc& d, gfx::P
     pci.pDynamicState = &dynamic;
     pci.layout = Vk(d.layout);
     VkPipeline pipeline = VK_NULL_HANDLE;
+    const PipelineTime time("graphics");
     if (vkCreateGraphicsPipelines(device, Vk(cache), 1, &pci, nullptr, &pipeline) != VK_SUCCESS) return nullptr;
     return Gfx(pipeline);
 }
@@ -548,6 +567,7 @@ gfx::Pipeline VulkanGpu::MakeComputePipeline(gfx::Shader shader, gfx::PipelineLa
     if (constant_count) cpi.stage.pSpecializationInfo = &info;
     cpi.layout = Vk(layout);
     VkPipeline pipeline = VK_NULL_HANDLE;
+    const PipelineTime time("compute");
     if (vkCreateComputePipelines(device, Vk(cache), 1, &cpi, nullptr, &pipeline) != VK_SUCCESS) return nullptr;
     return Gfx(pipeline);
 }
