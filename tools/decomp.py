@@ -346,7 +346,8 @@ def load_images(machine, game) -> None:
 # The arguments (integers, then up to eight floats as bits from index 8) and the
 # bytes laid over the case's random memory are all it decides. The original and
 # the decompiled form run on them, with the real callees, and are compared as in
-# every other case; the native check knows nothing of it. The verdict says so.
+# every other case. The native check takes them only where its own cases do not
+# finish. The verdict says so.
 OWN_INPUTS_CASES = 30
 OWN_INPUTS_MIN = 20              # of them the original must finish
 
@@ -680,9 +681,19 @@ const std::unordered_map<u32, u8>& ConstantBytes() {
     return map;
 }
 
+// A case of the game's own making (decomp/check_inputs.py): the arguments it
+// gives and the bytes laid over the case's memory.
+struct Given { std::vector<long long> args; u32 mask; std::unordered_map<u32, u8> laid; };
+std::vector<Given> g_given;
+const Given* g_case = nullptr;
+
 u8 Byte(u32 a) {
     auto f = g_written.find(a);
     if (f != g_written.end()) return f->second;
+    if (g_case) {
+        auto l = g_case->laid.find(a);
+        if (l != g_case->laid.end()) return l->second;
+    }
     auto k = ConstantBytes().find(a);
     if (k != ConstantBytes().end()) return k->second;
     u64 x = (u64(a & (g_small ? ~3u : ~0u)) * 0x9E3779B97F4A7C15ull) ^ g_seed;
@@ -901,6 +912,15 @@ int Differ(const Outcome& a, const Outcome& b, int returns, u32 sp, bool short_c
    finished). */
 extern "C" __declspec(dllexport) void decomp_set_budget(long long budget) { g_budget = budget; }
 
+/* The cases from here on are these, in turn; decomp_give_none: the random ones again. */
+extern "C" __declspec(dllexport) void decomp_give(const long long* args, int count, unsigned mask,
+                                                 const unsigned* at, const unsigned char* bytes, int laid) {
+    Given one{{args, args + count}, mask, {}};
+    for (int i = 0; i < laid; ++i) one.laid[at[i]] = bytes[i];
+    g_given.push_back(std::move(one));
+}
+extern "C" __declspec(dllexport) void decomp_give_none() { g_given.clear(); g_case = nullptr; }
+
 extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long long* first_difference,
                                                 int* ran, int* compared, int* ticks, int first, int last) {
     const int count = int(sizeof kPairs / sizeof kPairs[0]);
@@ -926,7 +946,8 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
             // Six kinds of case, in turn: hashed everything; small memory;
             // small registers; both small; memory and callees' results from
             // the function's constants; and its registers from them too.
-            const int kind = k %% 6;
+            const int kind = g_given.empty() ? k %% 6 : 0;
+            g_case = g_given.empty() ? nullptr : &g_given[std::size_t(k) %% g_given.size()];
             g_small = kind == 1 || kind == 3;
             g_pool = kind >= 4 ? kPairs[i].pool : nullptr;
             g_pool_n = kPairs[i].pool_n;
@@ -948,6 +969,11 @@ extern "C" __declspec(dllexport) int decomp_run(int cases, double seconds, long 
             // one. Wider garbage there is nothing a caller of the game makes,
             // and source taking an int would differ from the machine code on it.
             for (int r = 4; r < 12; ++r) start.r[r] = lifted::Sx32(start.r[r]);
+            for (u32 n = 0; g_case && n < g_case->args.size() && n < 16; ++n) {
+                if (!(g_case->mask >> n & 1)) continue;
+                if (n < 8) start.r[4 + n] = lifted::Sx32(u64(g_case->args[n]));
+                else start.f[12 + n - 8] = generated::FloatMove(u32(g_case->args[n]));
+            }
             const Outcome b = Run(kPairs[i].decompiled, start, seed, true);
             const bool short_call = g_short;
             const Outcome a = Run(kPairs[i].plain, start, seed, false);
@@ -1313,7 +1339,7 @@ def constant_pool(image: bytes, base: int, func) -> tuple:
 
 
 def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: str,
-                   cases: int = CASES, constants=None, pools=None, jump_tables=None) -> dict:
+                   cases: int = CASES, constants=None, pools=None, jump_tables=None, inputs=None) -> dict:
     """{address: 'equivalent (N of M cases compared)' or why not}, natively."""
     work = os.path.abspath(work)
     os.makedirs(work, exist_ok=True)
@@ -1366,9 +1392,21 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
             library.decomp_run(cases, SECONDS, first, ran, compared, ticks, i, i + 1)
             library.decomp_set_budget(LOOP_BUDGET)
             long_budget.add(i)
+    # One that still finished too few, and that the game says the inputs of
+    # (check_inputs.py): on those, in the longer budget.
+    own = set()
+    for i in range(count):
+        if first[i] < 0 and compared[i] < MIN_NATIVE and addresses[i] in (inputs or {}):
+            give_natively(library, inputs[addresses[i]], addresses[i])
+            library.decomp_set_budget(LOOP_BUDGET * LONG_BUDGET_FACTOR)
+            library.decomp_run(min(cases, NATIVE_OWN_CASES), SECONDS, first, ran, compared, ticks, i, i + 1)
+            library.decomp_set_budget(LOOP_BUDGET)
+            library.decomp_give_none()
+            own.add(i)
     outcomes = {}
     for i, address in enumerate(addresses):
         longer = (", loop budget x%d" % LONG_BUDGET_FACTOR) if i in long_budget else ""
+        longer += ", inputs of its own" if i in own else ""
         if first[i] >= 0:
             case, what = divmod(first[i], 1000)
             outcomes[address] = "differs from the lifted form: case %d, %s%s" % (case, _what(what), longer)
@@ -1381,6 +1419,21 @@ def against_lifted(plain: dict, files: list, returns: dict, arity: dict, work: s
                 outcomes[address] += (" - loop ticks differ in %d: a --virtual-time run shifts"
                                       % ticks[i])
     return outcomes
+
+
+NATIVE_OWN_CASES = 3000
+
+
+def give_natively(library, give, address: int) -> None:
+    """The native check's cases for `address` are NATIVE_OWN_CASES of those `give` makes."""
+    library.decomp_give.argtypes = [ctypes.POINTER(ctypes.c_longlong), ctypes.c_int, ctypes.c_uint,
+                                    ctypes.POINTER(ctypes.c_uint), ctypes.c_char_p, ctypes.c_int]
+    for number in range(NATIVE_OWN_CASES):
+        given, laid = give(random.Random(address * 1000 + number), liftverify.layout.CURRENT.scratch)
+        mask = sum(1 << i for i, v in enumerate(given) if v is not None)
+        at = [a + i for a, piece in laid for i in range(len(piece))]
+        library.decomp_give((ctypes.c_longlong * len(given))(*(v or 0 for v in given)), len(given), mask,
+                            (ctypes.c_uint * len(at))(*at), b"".join(bytes(p) for _a, p in laid), len(at))
 
 
 def _what(code: int) -> str:
@@ -1556,7 +1609,7 @@ def file_key(common: bytes, text: str, forms: dict, addresses, inputs=(), inputs
     if any("vf[" in forms.get(address, "") for address in addresses):
         digest.update(VF_VERSION.encode("utf-8"))
     for address in sorted(set(addresses) & set(inputs)):
-        digest.update(b"inputs %08X" % address + inputs_text)
+        digest.update(b"inputs, natively too %08X" % address + inputs_text)
     own = [os.path.join(ENGINE, "runtime", "include", *h.split("/")) for h in OWN_KEY_HEADERS if '"%s"' % h in text]
     if own:
         _hash_files(digest, own)
@@ -1882,7 +1935,7 @@ def main(argv=None) -> int:
         native = against_lifted(plain, [t for _p, t, _e in sources], testable, arity,
                                 os.path.join(work, "native"), args.cases, constants,
                                 {f["addr"]: constant_pool(image, section.addr, f) for f in functions},
-                                with_tables)
+                                with_tables, inputs)
 
     verified = []
     report = {}
