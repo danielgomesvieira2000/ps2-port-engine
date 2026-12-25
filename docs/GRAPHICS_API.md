@@ -10,7 +10,7 @@ a graphics API is included there, nor by what uses it.
 | `gfx.h` | The interface: `gfx::Device`, `gfx::Commands`, `gfx::Caps`, and the descriptions |
 | `gpu_shared.h` | What the sources share whatever the API: the device lost, the GPU's time and waits as counted |
 | `gpu.cpp`, `gfx_vulkan.cpp`, `gpu_internal.h` | Vulkan: the device and its ring; objects and commands; the class |
-| `d3d11_vulkan.cpp`, `d3d11_renderer.cpp` | Direct3D 11: the Vulkan implementation, on this layer's functions in place of a driver's |
+| `gfx_d3d11.cpp`, `d3d11_gpu.cpp`, `d3d11_renderer.cpp` | Direct3D 11: the same, on the display's device |
 | `gs_renderer.cpp`, `effects.cpp` | The users: the GS's renderer and the enhancements' passes |
 
 ## The shape of it
@@ -80,6 +80,10 @@ say whether it draws the same.
 
 ## Known limits
 
+- One Direct3D 11 device at a time: what its functions share is the process's (as
+  it was in the layer this came from).
+- On Direct3D 11 a compute shader's specialisation constants are left to their
+  defaults, and one shader (the mip levels made on the GPU) has no HLSL.
 - A pass's formats are fixed (RGBA8 and D32S8), and there is one colour target.
   A renderer with targets of its own will want them in `GraphicsDesc` and `Pass`.
 - No indirect draws, no bindless images, no instances: nothing asks for them yet.

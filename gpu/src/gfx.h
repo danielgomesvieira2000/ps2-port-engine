@@ -4,9 +4,8 @@
  * Images, buffers, samplers, descriptor sets, pipelines, passes, draws,
  * barriers, uploads, timestamps, and the frame's work handed over in a ring.
  *
- * Implemented by VulkanGpu (gpu_internal.h, gfx_vulkan.cpp). Direct3D 11
- * draws through the same class, on d3d11_vulkan.cpp's functions in place of
- * a Vulkan driver's.
+ * Implemented on Vulkan (VulkanGpu: gpu_internal.h, gfx_vulkan.cpp, gpu.cpp)
+ * and on Direct3D 11 (D3D11Device: gfx_d3d11.cpp).
  *
  * Required of a GPU: what Vulkan 1.1 and Direct3D 11 (feature level 11_0)
  * both have. Everything else is in Caps, and a renderer does without it.

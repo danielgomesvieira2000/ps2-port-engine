@@ -8,7 +8,7 @@ The goal is that every PC able to run the game's CPU side also draws on its GPU,
 
 **Done: Vulkan 1.2 (V1-V4) and Direct3D 11 (X0-X4).** The order of choice is as planned: `renderer=auto` takes Vulkan (1.3, else 1.2), then Direct3D 11, then the software GS. Its window is SDL's 2D renderer (`sdl_display.cpp`, added 2026-10-31: the controllers, the overlay and every platform; car_select_window with `PS2HOST_RENDERER=sdl` is the headless software run's pictures, 44/44), and GDI only where SDL has no renderer either.
 
-**Vulkan 1.2** (`vk_device.cpp`): as planned. A 1.2 device needs `VK_EXT_extended_dynamic_state`; it draws with `VK_KHR_dynamic_rendering` where offered, else with render passes (`gs_renderer.cpp`'s `BeginRendering`). `PS2HOST_VK_LEGACY=1|2` takes either path on a 1.3 GPU. Every Burnout 3 GPU regression is the same picture for picture in all three paths.
+**Vulkan 1.2** (`vk_device.cpp`): as planned. A 1.2 device needs `VK_EXT_extended_dynamic_state`; it draws with `VK_KHR_dynamic_rendering` where offered, else with render passes (`gfx_vulkan.cpp`'s `BeginPass`). `PS2HOST_VK_LEGACY=1|2` takes either path on a 1.3 GPU. Every Burnout 3 GPU regression is the same picture for picture in all three paths.
 
 **Older devices (V5, and Vulkan 1.1):**
 - **Vulkan 1.1** draws too, with render passes. Every shader is SPIR-V 1.3 (`--target-env vulkan1.1`): none used anything of 1.4-1.5, and the renderer uses no 1.2 core feature (only 1.0 layouts and enums).
@@ -23,6 +23,8 @@ The goal is that every PC able to run the game's CPU side also draws on its GPU,
 - **race_modern is flaky on Vulkan** (1.3 as much as 1.2: four runs each gave 61, 67, 66, 67 and 67, 67, 62, 67; render passes 67 x4): a run now and then has frames 12000-13400 off, and the next is as recorded - older than this work. Direct3D 11 was as recorded in all seven runs tonight.
 
 **Direct3D 11: one renderer, not two.** X3 planned a second renderer, ported from `gs_renderer.cpp` part by part. What was built instead is a layer that implements the part of Vulkan the renderer uses with Direct3D 11 (`d3d11_vulkan.cpp`, ~1,900 lines: images, views, descriptor sets, pipelines, command buffers run at submit, copies, read-backs). The Vulkan renderer, its effects and `VulkanGpu` run on it unchanged.
+
+**2026-12-25:** that layer is gone. The renderer and its effects call gfx (`gfx.h`, GRAPHICS_API.md), and `gfx_d3d11.cpp`, made from the layer, implements gfx itself.
 
 Why the change:
 - **Exactness by construction.** Both backends follow the same rules, so the Vulkan recordings are the D3D11 recordings. The one exception is the PC's modern effects: their float arithmetic is rounded differently by the two shader compilers (fxc and the Vulkan driver's), in about 0.6% of pixels and mostly by a few levels. race_modern therefore has a `.d3d11.crc` set of its own; regress.py uses it under `PS2HOST_RENDERER=d3d11`.

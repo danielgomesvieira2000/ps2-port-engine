@@ -252,8 +252,6 @@ public:
     VkDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0;
     VkQueue queue = VK_NULL_HANDLE;
-    /* The Vulkan layer over Direct3D 11 (d3d11_vulkan.cpp): Caps::copies_host_memory, clears_whole_images. */
-    bool d3d11_layer = false;
     bool owns_device = true;
 
 private:

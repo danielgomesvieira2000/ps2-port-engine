@@ -23,12 +23,13 @@ higher frame rates), and is checked against it.
 
 ## Backends (2026-10-31)
 
-One renderer (`gs_renderer.cpp`, with `effects.cpp`) draws on every backend.
+One renderer (`gs_renderer.cpp`, with `effects.cpp`) draws on every backend,
+through gfx, the port's own graphics API (`gfx.h`; GRAPHICS_API.md).
 The order `renderer=auto` tries, and how each one draws:
 
 1. **Vulkan 1.3**.
 2. **Vulkan 1.2 or 1.1**. It draws with `VK_KHR_dynamic_rendering` where a 1.2 driver has it, else with render passes; with `VK_EXT_extended_dynamic_state` where offered, else with those states made into the pipelines (older phones). `vk_device.cpp` chooses; `PS2HOST_VK_LEGACY=1|2` forces either path on a 1.3 GPU, `PS2HOST_VK_BAKED=1` the states in pipelines.
-3. **Direct3D 11** at feature level 11_0 (Windows). The same renderer runs on `d3d11_vulkan.cpp`, a layer that implements the Vulkan it calls with Direct3D 11. Its shaders are the same GLSL, as HLSL through SPIRV-Cross and fxc. The display is `d3d11_display.cpp`.
+3. **Direct3D 11** at feature level 11_0 (Windows). The same renderer runs on `gfx_d3d11.cpp`, gfx's Direct3D 11 device. Its shaders are the same GLSL, as HLSL through SPIRV-Cross and fxc. The display is `d3d11_display.cpp`.
 4. **GDI** with the software GS.
 
 The window, its input and the screen's refresh are shared by the displays (`window_display.cpp`). `renderer=` in pc_settings.ini (or `PS2HOST_RENDERER`) picks one. Headless runs take `PS2HOST_RENDERER=d3d11` too.
@@ -175,7 +176,7 @@ proved itself in PCSX2's hardware renderers, made smaller:
      the GPU's copy and the other unswizzled from it - on the GPU, waiting
      for nothing;
    * *submission*: each frame's recorded work is handed to the GPU at the
-     frame's end without waiting (`GsRenderer::Kick`, `VulkanGpu::Flush`,
+     frame's end without waiting (`GsRenderer::Kick`, `gfx::Device::Flush`,
      three command buffers in turn, each with its own fence and vertex
      ring), so the GPU draws one frame while the CPU makes the next; a
      read-back still waits, but for little. The race script waited 32-50 s

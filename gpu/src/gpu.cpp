@@ -145,7 +145,6 @@ void VulkanGpu::FillCaps(const VkPhysicalDeviceFeatures& features, bool dual_sou
     caps_.load_none = g_load_op_none;
     caps_.store_none = g_store_op_none;
     caps_.states_in_pipelines = g_vk_baked_states;
-    caps_.copies_host_memory = caps_.clears_whole_images = d3d11_layer;
     caps_.labels = g_vk_labels;
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(gpu, &mp);

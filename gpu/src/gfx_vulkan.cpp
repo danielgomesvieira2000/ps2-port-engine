@@ -311,15 +311,8 @@ void VulkanGpu::Destroy(gfx::Buffer buffer) {
     delete buffer;
 }
 
-void VulkanGpu::HostWrote(gfx::Buffer buffer, std::uint64_t offset, std::uint64_t bytes) {
-    if (!caps_.copies_host_memory) return;
-    // (the layer's host memory is copied to the GPU: these bytes now, and the buffer not at every submission)
-    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-    range.memory = buffer->memory;
-    range.offset = offset;
-    range.size = bytes;
-    vkFlushMappedMemoryRanges(device, 1, &range);
-}
+// (Host memory here is the GPU's to see: kHost is coherent.)
+void VulkanGpu::HostWrote(gfx::Buffer, std::uint64_t, std::uint64_t) {}
 
 /* --------------------------------------------- samplers, shaders, sets */
 
