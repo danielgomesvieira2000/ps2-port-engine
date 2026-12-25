@@ -88,6 +88,8 @@ std::shared_ptr<const Image> FindImage(std::uint64_t key) {
     return found->second.image;
 }
 
+JudgedOnCpu g_judged_on_cpu = nullptr;
+
 bool ImagesReplaced() { return texture_pack::Active(); }
 
 bool ImagesWantNames() {

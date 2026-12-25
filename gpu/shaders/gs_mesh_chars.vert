@@ -25,7 +25,8 @@ layout(set = 3, binding = 0, std430) readonly buffer Mesh {
 layout(set = 3, binding = 1, std430) readonly buffer Header {
     vec4 vf[22];        // vf00-vf21
     vec4 tex[3];        // data memory rows 11-13
-    vec4 misc;          // x, y: XYOFFSET's OFX, OFY (sixteenths); z: the first row below's address; w: vi15 (bits)
+    vec4 misc;          // x, y: XYOFFSET's OFX, OFY (sixteenths); z: the first row below's address (its low 16 bits;
+                        // 16: a blended batch; 17: the triangles judged here, 18: those turned away dropped too); w: vi15 (bits)
     vec4 kept[6];       // the two kept vertices' STQ, RGBAQ, XYZF2, as the packet has them
     vec4 ext[12];       // the enhanced draws' (gs_mesh_enhanced.glsl)
     vec4 row[];         // data memory from misc.z: the matrices
@@ -58,6 +59,67 @@ vec4 Row(uint address) {
     return header.row[min(address - (floatBitsToUint(header.misc.z) & 0xFFFFu), uint(header.row.length()) - 1u)];
 }
 
+#ifndef ENHANCED
+// The mesh's triangles judged here, not on the CPU (misc.z's bit 17; ps2host/scene_draw.h's kPayloadJudged): drawn without
+// indices, three vertices for each place of the strips - a triangle with the two vertices before it, if its mark has one
+// end there. One with a vertex out of the guard band is not drawn, nor - bit 18 - one turned away, as the microcode's
+// OPMULA, OPMSUB and MULW say it (ps2host/native_chars.h's MakeView and FacesAway, the CPU twins).
+#include "gs_mesh_judge.glsl"
+
+// A vertex's place through its matrix, or its four by its weights, as main makes it.
+vec4 PlaceOf(uint at) {
+    const vec4 pos = mesh.quad[at];
+    const uvec4 matrices = floatBitsToUint(mesh.quad[at + 3u]);
+    vec4 m[4];
+    if (((floatBitsToUint(header.misc.z) >> 16) & 1u) != 0u || (matrices.x >> 31) != 0u) {
+        const vec4 w = mesh.quad[at + 4u];
+        const uvec4 of = matrices & 0xFFFFu;
+        for (uint i = 0u; i < 4u; ++i) {
+            const vec4 a = Row(of.x + i), b = Row(of.y + i), c = Row(of.z + i), d = Row(of.w + i);
+            for (int l = 0; l < 4; ++l)
+                m[i][l] = Add(Add(Add(Mul(a[l], w.x), Mul(b[l], w.y)), Mul(c[l], w.z)), Mul(d[l], w.w));
+        }
+    } else {
+        for (uint i = 0u; i < 4u; ++i) m[i] = Row((matrices.x & 0xFFFFu) + i);
+    }
+    vec4 p;
+    for (int l = 0; l < 4; ++l) p[l] = Add(Add(Add(Mul(m[0][l], pos.x), Mul(m[1][l], pos.y)), Mul(m[2][l], pos.z)), m[3][l]);
+    return p;
+}
+
+vec4 Through(int r, vec4 p) {
+    vec4 to;
+    for (int l = 0; l < 4; ++l)
+        to[l] = Add(Add(Add(Mul(header.vf[r][l], p.x), Mul(header.vf[r + 1][l], p.y)), Mul(header.vf[r + 2][l], p.z)), header.vf[r + 3][l]);
+    return to;
+}
+
+// False: nowhere. True: `vertex` of the mesh, as main draws any.
+bool Judged(out uint vertex) {
+    const uint place = uint(gl_VertexIndex) / 3u + 2u, at = place * 5u;
+    vertex = place + uint(gl_VertexIndex) % 3u;
+    Nowhere();
+    if (at + 15u > uint(mesh.quad.length()) || (floatBitsToUint(mesh.quad[at + 10u].w) & 0xFFFFu) != 0u) return false;
+    vec4 p[3];
+    for (uint i = 0u; i < 3u; ++i) {
+        p[i] = PlaceOf(at + 5u * i);
+        if (ClipBits(Through(5, p[i])) != 0u) return false;
+    }
+    if (((floatBitsToUint(header.misc.z) >> 18) & 1u) == 0u) return true;
+    vec2 seen[3];
+    for (int i = 0; i < 3; ++i) {
+        const vec4 cp = Through(1, p[i]);
+        const float q = Recip(cp.w);
+        seen[i] = vec2(Mul(cp.x, q), Mul(cp.y, q));
+    }
+    const float bx = Sub(seen[1].x, seen[0].x), by = Sub(seen[1].y, seen[0].y);
+    const float cx = Sub(seen[2].x, seen[0].x), cy = Sub(seen[2].y, seen[0].y);
+    const float turned = Sub(Mul(cx, by), Mul(bx, cy)), sign = mesh.quad[at + 11u].w;
+    // (0 by a -1 is -0 to the VU: turned away)
+    return turned == 0.0 ? sign >= 0.0 : (turned < 0.0) == (sign < 0.0);
+}
+#endif
+
 #ifdef GENERATED
 // The rigid batch's GS values by the function engine/tools/vutrans derived from the microcode itself
 // (PS2HOST_MESH_GENERATED=1 or chars: a test - the same values as the hand-written arithmetic below, word for word),
@@ -69,7 +131,14 @@ vec4 Row(uint address) {
 #endif
 
 void main() {
-    if (gl_VertexIndex < 2) {
+    uint vertex = uint(gl_VertexIndex);
+#ifndef ENHANCED
+    const bool judged = ((floatBitsToUint(header.misc.z) >> 17) & 1u) != 0u;
+    if (judged && !Judged(vertex)) return;
+#else
+    const bool judged = false;
+#endif
+    if (!judged && gl_VertexIndex < 2) {
         // A kept vertex: as its packet has it.
         const int i = gl_VertexIndex * 3;
         const uvec4 rgbaq = floatBitsToUint(header.kept[i + 1]);
@@ -99,7 +168,7 @@ void main() {
 #endif
         return;
     }
-    const uint at = min(uint(gl_VertexIndex) * 5u, uint(mesh.quad.length()) - 5u);     // (held in the mesh: Row's why)
+    const uint at = min(vertex * 5u, uint(mesh.quad.length()) - 5u);     // (held in the mesh: Row's why)
     const vec4 pos = mesh.quad[at];
     const vec4 nrm = mesh.quad[at + 1u];
     const vec4 tx = mesh.quad[at + 2u];

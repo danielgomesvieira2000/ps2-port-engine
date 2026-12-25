@@ -9,6 +9,7 @@
  * the depth buffer's place.
  */
 
+#include <functional>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -83,6 +84,21 @@ constexpr std::uint32_t kPayloadTriangles = 0x4000;
 constexpr std::uint32_t kTrianglesHead = 6;
 constexpr std::uint32_t kMaterialWords = sizeof(Material) / 4;
 static_assert(sizeof(Material) == 56);
+
+/* A character's mesh's triangles judged on the GPU by its program's rules (gs_mesh_judge.glsl), none chosen on the CPU:
+   each place of its strips drawn that has no vertex out of the guard band and - kPayloadJudgedMore - is not turned away.
+   No indices in the payload. */
+constexpr std::uint32_t kPayloadJudged = 0x80000, kPayloadJudgedMore = 0x100000;
+/* A room's draw with its own indices, some of them triangles across the guard band that the GPU clips (gs_mesh.vert's
+   Clipped): kClippedIndex + kClippedCorners * the triangle's first vertex in the mesh + the corner, three a triangle of
+   the fan left of it. */
+constexpr std::uint32_t kPayloadClipped = 0x200000;
+constexpr std::uint32_t kClippedIndex = 1u << 22, kClippedCorners = 21;
+/* A draw of either the renderer cannot make so (gpu_bridge.cpp's declined): the payloads the port would have sent, their
+   triangles chosen on the CPU - `quads` the mesh's vertices - each given to `send`. The GS's thread. */
+using JudgedOnCpu = void (*)(const std::uint32_t* words, std::uint32_t count, const std::vector<std::uint32_t>& quads,
+                             const std::function<void(const std::uint32_t*, std::uint32_t)>& send);
+extern JudgedOnCpu g_judged_on_cpu;
 
 /* Whether a texture pack (or a port's replacements) could replace an image:
    then the GS's textures, by their names, are the ones to draw. */

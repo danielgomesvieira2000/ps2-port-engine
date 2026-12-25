@@ -373,6 +373,9 @@ public:
         std::size_t header_floats = 0;
         const std::uint32_t* indices = nullptr;
         std::size_t index_count = 0;
+        /* The characters' alone: its triangles judged by the vertex shader (gs_mesh_judge.glsl; the header says by which
+           rules): no indices, so many vertices for each place of the strips (3). 0: by the indices. */
+        std::uint32_t judged = 0;
     };
     virtual void DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) {
         (void)state, (void)key, (void)call;

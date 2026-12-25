@@ -133,7 +133,7 @@ public:
         Track(state);
         std::memcpy(&last_, &state, sizeof state);
         has_last_ = true;
-        const std::uint32_t head[3] = {call.program, std::uint32_t(call.header_floats), std::uint32_t(call.index_count)};
+        const std::uint32_t head[4] = {call.program, std::uint32_t(call.header_floats), std::uint32_t(call.index_count), call.judged};
         Op(kDrawMeshWith, sizeof state + 8 + sizeof head + call.header_floats * 4 + call.index_count * 4);
         Put(&state, sizeof state);
         Put(&key, 8);
@@ -657,6 +657,7 @@ private:
                     c.program = Take<std::uint32_t>(at);
                     c.header_floats = Take<std::uint32_t>(at);
                     c.index_count = Take<std::uint32_t>(at);
+                    c.judged = Take<std::uint32_t>(at);
                     mesh_header_.resize(c.header_floats);
                     std::memcpy(mesh_header_.data(), at, c.header_floats * 4);
                     indices_.resize(c.index_count);
