@@ -176,6 +176,8 @@ public:
     virtual bool TakeCapture() { return false; }
     /* Tab since the last call: the texture pack turned on or off. */
     virtual bool TakeTexturePackToggle() { return false; }
+    /* The files dropped on the window since the last call (paths, UTF-8). */
+    virtual std::vector<std::string> TakeDroppedFiles() { return {}; }
     /* F1 since the last call: the FPS counter turned on or off. */
     virtual bool TakeFpsToggle() { return false; }
 

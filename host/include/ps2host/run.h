@@ -551,6 +551,13 @@ void SetWindowStatus(const std::string& status);
 /* A panel of text over the picture (a game's tool, its menu): the lines,
    the first a heading, one starting with '>' picked out; none when empty. */
 void SetWindowOverlay(const std::vector<std::string>& lines);
+/* The port's own folders of replaced textures (texture_pack.h), the first over the others and the player's "texture pack"
+   folder over all; before the start or while the game runs. */
+void SetTextureFolders(std::vector<std::string> folders);
+/* Told of each file (its path, UTF-8) the player drops on the window, on the window's thread; set before the window is there. */
+void SetFileDropHandler(std::function<void(const std::string& path)> handler);
+/* A few words over the picture for some seconds, as the texture pack's switch has them; from any thread. */
+void ShowWindowNotice(const std::string& words, int seconds = 3);
 /* A few words at the top right, in yellow (a game's state the player should
    see at a glance - Resident Evil Outbreak's LAN skip vote); hidden while a
    panel (SetWindowOverlay) is up; none when empty. */

@@ -624,6 +624,7 @@ struct Pack {
     // in as quickly as they did read whole.
     std::vector<std::thread> readers;
     bool stop = false;
+    u64 ids = 0, opened = 0;            // (never one image's id for another's; the folders opened so many times)
 
     ~Pack() {
         {
@@ -639,6 +640,7 @@ struct Pack {
         for (;;) {
             Name name;
             File file;
+            u64 of = 0;
             {
                 std::unique_lock<std::mutex> hold(lock);
                 wake.wait(hold, [&] { return stop || !queue.empty(); });
@@ -646,6 +648,7 @@ struct Pack {
                 name = queue.front();
                 queue.pop_front();
                 file = files[name];
+                of = opened;
             }
             File material;
             {
@@ -667,6 +670,7 @@ struct Pack {
             }
             std::shared_ptr<const Image> image = loaded;
             std::lock_guard<std::mutex> hold(lock);
+            if (of != opened) continue;             // (other folders meanwhile)
             queued.erase(name);
             if (!image) {
                 failed.insert(name);
@@ -707,7 +711,9 @@ std::string Name::Text() const {
     return text;
 }
 
-std::size_t Open(const std::string& directory) {
+std::size_t Open(const std::string& directory) { return Open(std::vector<std::string>{directory}); }
+
+std::size_t Open(const std::vector<std::string>& directories) {
     namespace fs = std::filesystem;
     Pack& pack = ThePack();
     std::error_code error;
@@ -716,8 +722,12 @@ std::size_t Open(const std::string& directory) {
         std::lock_guard<std::mutex> hold(pack.lock);
         pack.files.clear();
         pack.materials.clear();
-        const fs::path root = fs::u8path(directory);
-        if (fs::is_directory(root, error)) {
+        pack.kept.clear(), pack.lru.clear(), pack.kept_bytes = 0;
+        pack.failed.clear(), pack.queued.clear(), pack.queue.clear();
+        ++pack.opened;
+        for (const std::string& directory : directories) {
+            const fs::path root = fs::u8path(directory);
+            if (directory.empty() || !fs::is_directory(root, error)) continue;
             for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end;
                  it != end; it.increment(error)) {
                 if (error) break;
@@ -730,11 +740,11 @@ std::size_t Open(const std::string& directory) {
                 if (stem.size() > 2 && stem.compare(stem.size() - 2, 2, "_n") == 0) {
                     // a replacement's surface detail (its own ids, past the replacements')
                     if (ParseName(stem.substr(0, stem.size() - 2), &name))
-                        pack.materials.emplace(name, Pack::File{it->path(), (u64(1) << 40) + pack.materials.size() + 1});
+                        pack.materials.emplace(name, Pack::File{it->path(), (u64(1) << 40) + ++pack.ids});
                     continue;
                 }
                 if (!ParseName(stem, &name)) continue;
-                pack.files.emplace(name, Pack::File{it->path(), pack.files.size() + 1});    // the first found, as PCSX2
+                pack.files.emplace(name, Pack::File{it->path(), ++pack.ids});    // the first found, as PCSX2
             }
         }
         count = pack.files.size();
@@ -864,6 +874,18 @@ bool SetOverride(const std::string& text, const std::uint8_t* png, std::size_t b
     if (found != o.images.end() && found->second == image) return true;
     o.images[name] = image;
     IndexOverrides(o);
+    return true;
+}
+
+bool ReadPng(const std::vector<std::uint8_t>& png, std::uint32_t most, std::vector<std::uint32_t>* rgba, std::uint32_t* width, std::uint32_t* height) {
+    int w = 0, h = 0, channels = 0;
+    if (!stbi_info_from_memory(png.data(), int(png.size()), &w, &h, &channels) || w <= 0 || h <= 0 || u32(w) > most || u32(h) > most) return false;
+    unsigned char* data = stbi_load_from_memory(png.data(), int(png.size()), &w, &h, &channels, 4);
+    if (!data) return false;
+    rgba->resize(std::size_t(w) * std::size_t(h));
+    std::memcpy(rgba->data(), data, rgba->size() * 4);
+    stbi_image_free(data);
+    *width = u32(w), *height = u32(h);
     return true;
 }
 

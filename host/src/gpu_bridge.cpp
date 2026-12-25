@@ -3845,6 +3845,8 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
    settings - the release's own folder - or the "texture_pack_dir" setting's,
    or PS2HOST_TEXTURE_PACK's; on unless "texture_pack" is off (Tab). Not for a
    scripted run (no PC settings): it draws the game's own textures. */
+std::vector<std::string> g_texture_folders;          // SetTextureFolders'
+
 void OpenTexturePack() {
     namespace fs = std::filesystem;
     std::string dir = std::getenv("PS2HOST_TEXTURE_PACK") ? std::getenv("PS2HOST_TEXTURE_PACK") : "";
@@ -3852,13 +3854,23 @@ void OpenTexturePack() {
         dir = Setting("texture_pack_dir");
         if (dir.empty()) dir = (fs::path(SettingsPath()).parent_path() / "texture pack").u8string();
     }
-    if (dir.empty()) return;
+    // (the player's own folder first: it goes over the port's)
+    std::vector<std::string> all;
+    if (!dir.empty()) all.push_back(dir);
+    all.insert(all.end(), g_texture_folders.begin(), g_texture_folders.end());
+    if (all.empty() && !texture_pack::Count()) return;
     texture_pack::SetEnabled(SettingOn("texture_pack", true));
     texture_pack::SetBlockCompression(g_bridge->renderer->BlockCompression());
-    const std::size_t files = texture_pack::Open(dir);
+    const std::size_t files = texture_pack::Open(all);
     if (files)
-        std::fprintf(stderr, "[texture pack] %zu textures in %s (%s; Tab turns it on and off)\n", files, dir.c_str(),
-                     texture_pack::Enabled() ? "on" : "off");
+        std::fprintf(stderr, "[texture pack] %zu textures in %s%s (%s; Tab turns it on and off)\n", files, all.front().c_str(),
+                     all.size() > 1 ? (" and " + std::to_string(all.size() - 1) + " more").c_str() : "", texture_pack::Enabled() ? "on" : "off");
+}
+
+void SetTextureFolders(std::vector<std::string> folders) {
+    if (folders == g_texture_folders) return;
+    g_texture_folders = std::move(folders);
+    if (g_bridge && g_bridge->renderer) OpenTexturePack();
 }
 
 namespace {
