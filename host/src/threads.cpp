@@ -50,6 +50,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ps2host/direct_call.h"
 #include "ps2host/host.h"
 #include "ps2host/timeline.h"
 #include "ps2host/iop_vm.h"
@@ -61,6 +62,19 @@
 #include "ps2host/refresh_lock.h"
 
 namespace ps2host {
+
+namespace {
+// The host's stack of each guest thread, and the calls a guest call stack has
+// room for: more than that stack does (each takes over 16 bytes of it), so
+// that no call has to ask.
+constexpr std::size_t kFiberStack = 1u << 20;
+constexpr std::size_t kCallRoom = kFiberStack / 16;
+// The interrupt handlers' calls, and what runs where no thread does. (A plain
+// array: calls may be made before the scheduler is.)
+u32 g_interrupt_calls[kCallRoom];
+}  // namespace
+
+u32* g_call_top = g_interrupt_calls;
 
 namespace {
 
@@ -77,6 +91,13 @@ const char* StateName(State s) {
     return "?";
 }
 
+// A guest call stack: the addresses called, outermost first. Calls write at
+// g_call_top alone.
+struct CallStack {
+    std::unique_ptr<u32[]> first{new u32[kCallRoom]};
+    u32* top = first.get();         // its end, while it is not the one in use (then g_call_top)
+};
+
 struct Thread {
     u32 id = 0;
     u32 entry = 0, stack = 0, stack_size = 0, gp = 0;
@@ -89,13 +110,13 @@ struct Thread {
     bool suspended = false;         // SuspendThread: not run, whatever its state, until resumed
     u64 runs = 0;                   // times the scheduler switched to it, for the report
     lifted::Context context = NewContext();
-    std::vector<u32> calls;         // the guest call stack, for the report
+    CallStack own_calls;            // the guest call stack, for the report
+    CallStack* calls = &own_calls;  // (a coroutine's, while one runs)
     void* fiber = nullptr;         // the fiber it runs on now (a coroutine's, while one runs)
     // Guest coroutines (run.h): the thread's own fiber while one of them runs,
     // which runs, and the thread's own call stack meanwhile.
     void* home = nullptr;
     Coroutine* coroutine = nullptr;
-    std::vector<u32> home_calls;
     // RequestDelivery: its budget was zeroed to deliver an interrupt at its
     // next loop head, and this is what it was.
     bool delivery_requested = false;
@@ -107,7 +128,7 @@ struct Thread {
 struct Coroutine {
     void* fiber = nullptr;
     std::function<void()> body;
-    std::vector<u32> calls;         // its guest call stack, while it is not running
+    CallStack calls;                // its guest call stack
     bool finished = false;
 };
 
@@ -158,7 +179,6 @@ struct Scheduler {
     std::atomic<u32> vblank_owed{0};        // real time: more that came while one was due (TakeVblank)
     std::atomic<bool> timer_due{false};     // an EE timer's interrupt time has come
     std::atomic<lifted::Context*> running{nullptr};     // the thread on the processor
-    std::vector<u32> interrupt_calls;
     // SetAlarm: a callback after a number of horizontal blanks (15,734 a
     // second, NTSC), run in interrupt context when the host clock passes it.
     // The timer thread wakes for the next one, as for a timer interrupt.
@@ -171,6 +191,33 @@ struct Scheduler {
 Scheduler& S() {
     static Scheduler scheduler;
     return scheduler;
+}
+
+// Held while an interrupt handler runs: the calls it makes go on a stack of
+// their own. (Where one stops the run by throwing, all stays as it is, for the
+// report: in_interrupt, and the interrupted thread's stack.)
+bool EnterInterrupt(Scheduler& s) {
+    const bool nested = s.in_interrupt;
+    if (!nested && s.current) {
+        s.current->calls->top = g_call_top;
+        g_call_top = g_interrupt_calls;
+    }
+    s.in_interrupt = true;
+    return nested;
+}
+void LeaveInterrupt(Scheduler& s, bool nested) {
+    s.in_interrupt = nested;
+    if (!nested && s.current) g_call_top = s.current->calls->top;
+}
+
+// `t`'s fiber, until it gives way: its call stack is the one in use meanwhile.
+void RunFiber(Scheduler& s, Thread& t) {
+    s.current = &t;
+    g_call_top = t.calls->top;
+    SwitchToFiber(t.fiber);
+    if (!s.in_interrupt) t.calls->top = g_call_top;
+    s.current = nullptr;
+    if (!s.in_interrupt) g_call_top = g_interrupt_calls;
 }
 
 void MakeReady(Thread& t) {
@@ -230,18 +277,17 @@ bool RunHandlers(const std::map<u32, Handler>& handlers, u32 cause) {
         lifted::Context& c = s.interrupt_context;
         c.r[4] = cause;
         c.r[5] = h.argument;
-        c.r[29] = 0x01F80000u;                  // an interrupt stack clear of the threads'
+        c.r[29] = kInterruptStack;
         c.r[31] = 0;
         // The kernel leaves $gp as the interrupted code had it: the program's.
         if (s.current) c.r[28] = s.current->context.r[28];
         else if (!s.threads.empty()) c.r[28] = s.threads.begin()->second->context.r[28];
         c.budget = StopRequested() ? -1 : s.loop_budget;     // a handler stops too
-        const bool nested = s.in_interrupt;
-        s.in_interrupt = true;
+        const bool nested = EnterInterrupt(s);
         if (census::On())
             census::Count(&handlers == &s.handlers ? census::Kind::IntcHandler : census::Kind::DmacHandler, cause, h.function);
         Dispatch(c, h.function);
-        s.in_interrupt = nested;
+        LeaveInterrupt(s, nested);
         ran = true;
     }
     return ran;
@@ -271,16 +317,15 @@ bool DeliverAlarms() {
         c.r[4] = u64(s64(id));
         c.r[5] = alarm.time;
         c.r[6] = alarm.common;
-        c.r[29] = 0x01F80000u;
+        c.r[29] = kInterruptStack;
         c.r[31] = 0;
         if (s.current) c.r[28] = s.current->context.r[28];
         else if (!s.threads.empty()) c.r[28] = s.threads.begin()->second->context.r[28];
         c.budget = StopRequested() ? -1 : s.loop_budget;
-        const bool nested = s.in_interrupt;
-        s.in_interrupt = true;
+        const bool nested = EnterInterrupt(s);
         if (census::On()) census::Count(census::Kind::Alarm, alarm.callback, alarm.time);
         Dispatch(c, alarm.callback);
-        s.in_interrupt = nested;
+        LeaveInterrupt(s, nested);
         ran = true;
     }
     return ran;
@@ -969,14 +1014,17 @@ int GuestCallsNow(u32* out, int max) {
     Scheduler& s = S();
     Thread* current = s.current;
     if (!current) return 0;
-    const std::vector<u32>& calls = s.in_interrupt ? s.interrupt_calls : current->calls;
-    return ReadCalls(calls.data(), calls.size(), out, max);
+    const u32* const first = s.in_interrupt ? g_interrupt_calls : current->calls->first.get();
+    const u32* const top = g_call_top;
+    // (caught between the two stacks, a switch half done: no answer)
+    if (top < first || top > first + kCallRoom) return 0;
+    return ReadCalls(first, std::size_t(top - first), out, max);
 }
 
-std::vector<u32>& CurrentCalls() {
-    Scheduler& s = S();
-    if (s.in_interrupt || !s.current) return s.interrupt_calls;
-    return s.current->calls;
+GuestCalls CurrentCalls() {
+    const Scheduler& s = S();
+    if (s.in_interrupt || !s.current) return {g_interrupt_calls, g_call_top};
+    return {s.current->calls->first.get(), g_call_top};
 }
 
 namespace {
@@ -999,7 +1047,7 @@ Coroutine* CreateCoroutine(std::function<void()> body) {
     if (!S().current || S().in_interrupt) throw Unimplemented{"a guest coroutine outside a thread"};
     auto* co = new Coroutine;
     co->body = std::move(body);
-    co->fiber = CreateFiber(1 << 20, CoroutineMain, co);
+    co->fiber = CreateFiber(kFiberStack, CoroutineMain, co);
     return co;
 }
 
@@ -1011,8 +1059,9 @@ void SwitchCoroutine(Coroutine* to) {
     if (from == to) return;
     if (!from) t->home = t->fiber;
     // The call stack the report and the sampler show goes with the fiber.
-    (from ? from->calls : t->home_calls) = std::move(t->calls);
-    t->calls = std::move(to ? to->calls : t->home_calls);
+    t->calls->top = g_call_top;
+    t->calls = to ? &to->calls : &t->own_calls;
+    g_call_top = t->calls->top;
     t->coroutine = to;
     t->fiber = to ? to->fiber : t->home;
     SwitchToFiber(t->fiber);
@@ -1034,7 +1083,8 @@ void DeleteCoroutine(Coroutine* co) {
 
 std::vector<u32> InterruptedCalls() {
     Scheduler& s = S();
-    return s.in_interrupt && s.current ? s.current->calls : std::vector<u32>();
+    if (!s.in_interrupt || !s.current) return {};
+    return {s.current->calls->first.get(), s.current->calls->top};
 }
 
 void ForEachContext(void (*visit)(lifted::Context&)) {
@@ -1112,7 +1162,7 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
     main->entry = entry;
     main->context = initial;
     main->context.budget = s.virtual_time ? kSliceIterations : loop_budget;
-    main->fiber = CreateFiber(1 << 20, ThreadMain, main.get());
+    main->fiber = CreateFiber(kFiberStack, ThreadMain, main.get());
     Thread& first = *main;
     s.threads[first.id] = std::move(main);
     MakeReady(first);
@@ -1184,13 +1234,11 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
             continue;
         }
         idle = 0;
-        s.current = next;
         ++next->runs;
         next->state = State::Running;
         s.running = &next->context;
-        SwitchToFiber(next->fiber);
+        RunFiber(s, *next);
         s.running = nullptr;
-        s.current = nullptr;
         if (TakeVblank(s)) DeliverFrame();
         if (s.timer_due.exchange(false)) {
             DeliverTimers();
@@ -1209,10 +1257,11 @@ std::string ThreadReport() {
                       static_cast<unsigned long long>(t->runs));
         out += line;
         // Where it is: the innermost calls of its guest stack.
-        const std::size_t from = t->calls.size() > 10 ? t->calls.size() - 10 : 0;
-        for (std::size_t i = from; i < t->calls.size(); ++i) {
-            const char* name = FunctionName(t->calls[i]);
-            std::snprintf(line, sizeof line, "      0x%08X %s\n", t->calls[i], name ? name : "");
+        const u32* const first = t->calls->first.get();
+        const u32* const top = t.get() == S().current && !S().in_interrupt ? g_call_top : t->calls->top;
+        for (const u32* call = top - first > 10 ? top - 10 : first; call < top; ++call) {
+            const char* name = FunctionName(*call);
+            std::snprintf(line, sizeof line, "      0x%08X %s\n", unsigned(*call), name ? name : "");
             out += line;
         }
     }
@@ -1283,12 +1332,13 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
             t->context.r[28] = t->gp;
             t->context.r[29] = t->stack + t->stack_size - 0x2A0;
             t->context.budget = s.virtual_time ? kSliceIterations : s.loop_budget;
-            t->calls.clear();
+            t->calls = &t->own_calls;
+            t->calls->top = t->calls->first.get();
             if (t->home) t->fiber = t->home;    // a coroutine's fiber stays its owner's
             t->home = nullptr;
             t->coroutine = nullptr;
             if (t->fiber) DeleteFiber(t->fiber);
-            t->fiber = CreateFiber(1 << 20, ThreadMain, t);
+            t->fiber = CreateFiber(kFiberStack, ThreadMain, t);
             MakeReady(*t);
             result = a0;
             Preempt(*t);

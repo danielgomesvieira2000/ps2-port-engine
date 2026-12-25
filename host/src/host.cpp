@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "ps2host/direct_call.h"
 #include "ps2host/disc.h"
 #include "ps2host/first_start.h"
 #include "ps2host/gs.h"
@@ -80,6 +81,29 @@ static u64 ThreadCycles() {
 #else
     return u64(ThreadCpuMs() * 1e6);
 #endif
+}
+
+/* PS2HOST_STEP_COST=FROM-TO: what the EE's thread took from frame FROM to TO:
+   its cycles (its waits are not in them), and the calls through the table
+   where they are counted (PS2HOST_CALL_COUNTS). */
+void StepCost(u64 frame) {
+    static u64 from = 0, to = 0, cycles = 0, calls = 0;
+    static const bool on = [] {
+        const char* text = std::getenv("PS2HOST_STEP_COST");
+        unsigned long long a = 0, b = 0;
+        if (!text || std::sscanf(text, "%llu-%llu", &a, &b) != 2) return false;
+        from = a, to = b;
+        return true;
+    }();
+    if (!on || (frame != from && frame != to)) return;
+    const u64 now = ThreadCycles();
+    u64 made = 0;
+    for (const auto& [address, count] : RunStats().calls) made += count;
+    if (frame == to)
+        std::fprintf(stderr, "[cost] frames %llu-%llu: %.3f M cycles a frame, %.0f calls counted a frame\n",
+                     static_cast<unsigned long long>(from), static_cast<unsigned long long>(to),
+                     double(now - cycles) / 1e6 / double(to - from), double(made - calls) / double(to - from));
+    cycles = now, calls = made;
 }
 
 int GsReplay(const std::string& file, const std::string& out) {
@@ -375,6 +399,7 @@ bool g_watching = false;        // !g_watch.empty(), for Dispatch's fast path (a
 // Each call counted (the report's "most called": a scripted run's, or PS2HOST_CALL_COUNTS=1): the count's
 // increment missed the cache a call - at 144 pictures a second a tenth of the EE's time.
 bool g_count_calls = false;
+bool g_cells_off = false;       // PS2HOST_CALL_COUNTS=1: a port's calls by name (direct_call.h) counted too, so by the table
 std::set<std::string> g_noted;
 
 // Calls already made, by address: the function and its call count, so a call
@@ -447,10 +472,35 @@ std::string Describe(u32 address) {
 // The running thread's guest call stack, kept as the host unwinds through
 // translated code.
 struct Frame {
-    explicit Frame(u32 address) : calls(CurrentCalls()) { calls.push_back(address); }
-    ~Frame() { calls.pop_back(); }
-    std::vector<u32>& calls;
+    explicit Frame(u32 address) : top(g_call_top) {
+        *top = address;
+        g_call_top = top + 1;
+    }
+    ~Frame() { g_call_top = top; }
+    u32* const top;
 };
+
+// The cells filled (direct_call.h), each with what empties it.
+struct FilledCell {
+    u32 address;
+    GuestFunction* cell;
+    GuestFunction empty;
+};
+std::vector<FilledCell> g_filled;
+
+void EmptyCells(bool overlays_only) {
+    const auto stays = [overlays_only](const FilledCell& f) {
+        if (overlays_only) {
+            bool in_overlay = false;
+            for (std::size_t i = 0; i < g_overlay_count && !in_overlay; ++i)
+                in_overlay = f.address >= g_overlays[i].start && f.address < g_overlays[i].end;
+            if (!in_overlay) return true;
+        }
+        *f.cell = f.empty;
+        return false;
+    };
+    g_filled.erase(std::remove_if(g_filled.begin(), g_filled.end(), [&](const FilledCell& f) { return !stays(f); }), g_filled.end());
+}
 
 }  // namespace
 
@@ -532,11 +582,13 @@ bool HasOverlay(const char* name) {
 void CodeChanged() {
     if (!g_overlay_count) return;           // the executable's code never moves
     for (CachedCall& line : g_call_cache) line = CachedCall{};
+    EmptyCells(true);
 }
 
 void Override(u32 address, GuestFunction function, const char* name) {
     g_overrides[address] = FunctionEntry{address, function, name, 0};
     for (CachedCall& line : g_call_cache) line = CachedCall{};
+    EmptyCells(false);
 }
 
 GuestFunction FunctionAt(u32 address) {
@@ -569,6 +621,7 @@ bool OverriddenInOverlay(const char* overlay, u32 address) {
 void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function, const char* name) {
     g_overlay_overrides[{overlay, address}] = FunctionEntry{address, function, name, 0};
     for (CachedCall& line : g_call_cache) line = CachedCall{};
+    EmptyCells(false);
 }
 
 GuestFunction FunctionInOverlay(const char* overlay, u32 address) {
@@ -690,6 +743,20 @@ void Dispatch(lifted::Context& c, u32 address) {
         std::fprintf(stderr, "[watch] %s returned v0=%016llX f0=%08X s0=%08X s1=%08X sp=%08X\n",
                      Describe(address).c_str(), (unsigned long long)c.r[2], c.f[0],
                      unsigned(c.r[16]), unsigned(c.r[17]), unsigned(c.r[29]));
+}
+
+void FirstCall(lifted::Context& c, u32 address, CellFunction* cell) {
+    // (--trace, --watch and counted calls: each call by the table, which does these)
+    if (!g_trace && !g_watching && !g_cells_off) {
+        const FunctionEntry* entry = Find(address);
+        if (entry && entry->function) {
+            g_filled.push_back({address, cell, *cell});
+            *cell = entry->function;
+        }
+    }
+    // The caller has noted the call already, and Dispatch notes it itself.
+    --g_call_top;
+    Dispatch(c, address);
 }
 
 namespace {
@@ -814,7 +881,7 @@ void Report(const Options& options, const std::string& outcome) {
         std::vector<std::pair<u64, u32>> hot;
         for (const auto& [address, count] : stats.calls) hot.push_back({count, address});
         std::sort(hot.rbegin(), hot.rend());
-        std::printf("most called:\n");
+        std::printf(g_filled.empty() ? "most called:\n" : "most called (calls by name not counted: PS2HOST_CALL_COUNTS=1):\n");
         for (std::size_t i = 0; i < hot.size() && i < std::size_t(options.report_limit); ++i)
             std::printf("  %-40s x%llu\n", Describe(hot[i].second).c_str(), (unsigned long long)hot[i].first);
     }
@@ -984,7 +1051,10 @@ int Run(const Options& options) {
         SetFrameDumps(options.frames_dir, options.frames_every, options.frames_limit, u64(options.frames_from));
     g_watch = options.watch;
     g_watching = !g_watch.empty();
-    g_count_calls = (options.virtual_time && !options.real_time_from) || std::getenv("PS2HOST_CALL_COUNTS") != nullptr;
+    // (PS2HOST_CALL_COUNTS=0: a scripted run without them, as a player's)
+    const char* counts = std::getenv("PS2HOST_CALL_COUNTS");
+    g_count_calls = counts ? std::strcmp(counts, "0") != 0 : options.virtual_time && !options.real_time_from;
+    g_cells_off = counts && g_count_calls;
     InstallDevices();
     InstallIopServers();
     if (!options.gs_inline) StartGsThread();

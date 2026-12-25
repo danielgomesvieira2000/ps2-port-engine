@@ -73,8 +73,22 @@ bool NotingAll();
 /* Threads (threads.cpp): run the program's first thread from `entry` under the
    kernel's scheduler; returns only by throwing why the run ended. */
 void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget);
-/* The running thread's guest call stack (or the interrupt handlers'). */
-std::vector<u32>& CurrentCalls();
+/* A guest call stack, outermost first, read in its place: good until the next
+   call or return. As a vector: a copy. */
+struct GuestCalls {
+    const u32* first = nullptr;
+    const u32* last = nullptr;
+    const u32* begin() const { return first; }
+    const u32* end() const { return last; }
+    std::size_t size() const { return std::size_t(last - first); }
+    bool empty() const { return first == last; }
+    u32 back() const { return last[-1]; }
+    u32 operator[](std::size_t i) const { return first[i]; }
+    operator std::vector<u32>() const { return {first, last}; }
+};
+/* The running thread's guest call stack (or the interrupt handlers'). Its end is
+   g_call_top (direct_call.h), which every call moves. */
+GuestCalls CurrentCalls();
 /* The sampler's (profile.cpp): the guest call stack now, innermost first, up
    to max entries, read while the EE's host thread is suspended. */
 int GuestCallsNow(u32* out, int max);
@@ -236,6 +250,8 @@ std::string GpuShadowSummary();
 void SetUntilFrame(u64 frame);
 /* --frame-times N: every N frames, a line with the frame rate over them. */
 void SetFrameTimes(unsigned every);
+/* PS2HOST_STEP_COST=FROM-TO: the EE thread's cycles and calls between two frames (each frame's end asks). */
+void StepCost(u64 frame);
 /* The GS on a thread of its own (gs_thread.cpp; --gs-inline keeps it on the
    EE's): what feeds the GS goes through these, in order; SyncGs waits until
    the GS has taken all of it, before anything reads the GS's state. */
