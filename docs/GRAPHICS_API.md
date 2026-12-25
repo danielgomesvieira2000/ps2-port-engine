@@ -80,8 +80,6 @@ say whether it draws the same.
 
 ## Known limits
 
-- `gs_renderer.cpp` still calls Vulkan itself; it moves over part by part (buffers,
-  images, pipelines and sets, passes).
 - A pass's formats are fixed (RGBA8 and D32S8), and there is one colour target.
   A renderer with targets of its own will want them in `GraphicsDesc` and `Pass`.
 - No indirect draws, no bindless images, no instances: nothing asks for them yet.
