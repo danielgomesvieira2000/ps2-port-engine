@@ -403,7 +403,7 @@ struct CommandBuffer final : gfx::Commands {
                     std::uint64_t bytes) override;
     void CopyToImage(gfx::Buffer from, gfx::Image to, const gfx::BufferImageCopy* copies, std::uint32_t count) override;
     void CopyToBuffer(gfx::Image from, gfx::Buffer to, const gfx::BufferImageCopy& copy) override;
-    void CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area) override;
+    void CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area, gfx::Offset by) override;
     void ClearColour(gfx::Image image, const float colour[4]) override;
     void ClearDepthStencil(gfx::Image image, float depth, std::uint32_t stencil) override;
     void Dispatch(std::uint32_t gx, std::uint32_t gy, std::uint32_t gz) override;
@@ -1939,14 +1939,14 @@ void CommandBuffer::CopyToBuffer(gfx::Image from, gfx::Buffer to, const gfx::Buf
     });
 }
 
-void CommandBuffer::CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area) {
+void CommandBuffer::CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area, gfx::Offset by) {
     Add(render_census::kImageCopies);
     Image* s = Of(from);
     Image* d = Of(to);
-    steps.push_back([s, d, area](Exec&) {
+    steps.push_back([s, d, area, by](Exec&) {
         const UINT x = UINT(area.offset.x), y = UINT(area.offset.y);
         const D3D11_BOX box{x, y, 0, x + area.extent.width, y + area.extent.height, 1};
-        g_gpu->context->CopySubresourceRegion(d->texture, 0, x, y, 0, s->texture, 0, s->depth ? nullptr : &box);
+        g_gpu->context->CopySubresourceRegion(d->texture, 0, x + UINT(by.x), y + UINT(by.y), 0, s->texture, 0, s->depth ? nullptr : &box);
     });
 }
 

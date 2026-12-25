@@ -300,6 +300,20 @@ public:
         depths_.clear();
         last_target_ = last_depth_ = ~std::uint64_t(0);
     }
+    void SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width, std::uint32_t gs_height, std::uint32_t width,
+                         std::uint32_t height) override {
+        Drain(0);
+        inner_->SetTargetPixels(fbp, gs_width, gs_height, width, height);
+        for (auto it = targets_.begin(); it != targets_.end();)     // (its image let go)
+            if (std::uint32_t(it->first >> 32) == fbp) it = targets_.erase(it);
+            else ++it;
+        last_target_ = last_depth_ = ~std::uint64_t(0);
+    }
+    void CopyTarget(const TargetCopy& copy) override {
+        Op(kCopyTarget, sizeof copy);
+        Put(&copy, sizeof copy);
+        End();
+    }
     void RunEffect(const GsEffect& effect) override {
         Op(kRunEffect, sizeof effect);
         Put(&effect, sizeof effect);
@@ -462,7 +476,7 @@ private:
     enum : std::uint32_t {
         kDrawRun, kDraw, kDrawSame, kFlush, kKick, kUploadTexture, kUseReplacement, kUploadDepth, kUploadTarget,
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
-        kClutFromMemory, kClutRows, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
+        kClutFromMemory, kClutRows, kCopyTarget, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kUploadReplacement,
         kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial,
     };
@@ -725,6 +739,12 @@ private:
                     const auto rows = Take<std::uint32_t>(at);
                     std::memcpy(clut_, at, sizeof clut_);
                     r.ClutRows(clut_, rows);
+                    break;
+                }
+                case kCopyTarget: {
+                    TargetCopy copy;
+                    std::memcpy(&copy, at, sizeof copy);
+                    r.CopyTarget(copy);
                     break;
                 }
                 case kReloadKeepsColour: r.ReloadKeepsColour(Take<std::uint32_t>(at) != 0); break;

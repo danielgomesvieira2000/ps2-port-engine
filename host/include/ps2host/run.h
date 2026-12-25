@@ -596,6 +596,8 @@ void PageOverPicture(const std::vector<u32>& page, u32 page_w, u32 page_h, const
                      u32 game_h, std::vector<u32>* out);
 /* The page over the game's picture at the internal resolution, into a file (PS2HOST_PAGE_FRAMES: beside --frames' own). */
 void SavePageFrame(const std::string& path);
+/* The picture shown, every pixel of it, as a BMP (PS2HOST_FULL_FRAMES: beside each frame of --frames). */
+void SaveFullFrame(const std::string& path);
 void SetLoadingScreen(const std::vector<std::string>& lines);
 void SetLoadingPicture(const std::vector<u32>& pixels, u32 width, u32 height);
 bool LoadingScreen(std::vector<u32>* pixels);
@@ -641,6 +643,15 @@ void SendPictureLabels(u32 fbp, std::vector<PictureLabel> labels);
 /* ...those a number stands for, taken once (the GS thread's). */
 std::vector<PictureLabel> TakePictureLabels(u32 number);
 bool WindowPixelSize(u32* width, u32* height);
+/* The size of the picture on the window, in the window's pixels (its shape PictureAspect's), times supersampling's factor;
+   without a window PS2HOST_TEST_PICTURE's (2560x1440), a test's. False: not known. */
+bool ShownPixelSize(u32* width, u32* height);
+/* A port that puts its picture together of parts, each drawn into one target and copied into the one shown: from here on,
+   in its turn among the drawing, the first gs_width x gs_height GS pixels of the target at `fbp` are width x height pixels,
+   whatever the internal resolution (width 0: as the others again). What it held is gone. */
+void SendTargetPixels(u32 fbp, u32 gs_width, u32 gs_height, u32 width, u32 height);
+/* ...and width x height pixels from its corner put into another at (x, y), pixel for pixel. Both `fbw` wide, in `psm`. */
+void SendTargetCopy(u32 from_fbp, u32 to_fbp, u32 fbw, u32 psm, u32 x, u32 y, u32 width, u32 height);
 bool TakePanelMouse(PanelMouseState* state);
 /* The PC settings for a game's own menu (a port's PC SETTINGS screen): each
    one's short name and value in capitals (RESOLUTION, 2X) and a line of help;

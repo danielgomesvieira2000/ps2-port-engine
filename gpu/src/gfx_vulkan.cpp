@@ -832,11 +832,12 @@ void VulkanCommands::CopyToBuffer(gfx::Image from, gfx::Buffer to, const gfx::Bu
     vkCmdCopyImageToBuffer(cmd, Vk(from), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(to), 1, &copy);
 }
 
-void VulkanCommands::CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area) {
+void VulkanCommands::CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area, gfx::Offset by) {
     Add(render_census::kImageCopies);
     VkImageCopy region{};
     region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.srcOffset = region.dstOffset = {area.offset.x, area.offset.y, 0};
+    region.srcOffset = {area.offset.x, area.offset.y, 0};
+    region.dstOffset = {area.offset.x + by.x, area.offset.y + by.y, 0};
     region.extent = {area.extent.width, area.extent.height, 1};
     vkCmdCopyImage(cmd, Vk(from), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(to), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                    &region);

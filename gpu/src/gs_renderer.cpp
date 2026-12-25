@@ -196,6 +196,14 @@ std::uint32_t Features(const FragmentParams& p) {
     return f;
 }
 
+/* How many pixels an image has to a GS pixel, each way: `scale`; or `x` and `y`, a target in a size of its own
+   (SetTargetPixels), `scale` then only what goes by "drawn larger than the GS's" (2 or more). */
+struct Fine {
+    std::uint32_t scale = 1;
+    float x = 0, y = 0;
+    Fine(std::uint32_t s = 1) : scale(s) {}
+};
+
 struct Image {
     gfx::Image image = nullptr;
     gfx::View view = nullptr;
@@ -203,8 +211,17 @@ struct Image {
     std::uint32_t width = 0, height = 0;    // in GS pixels
     std::uint32_t scale = 1;                // the image's pixels to a GS pixel, each way (targets, depth)
     std::uint32_t levels = 1;               // mipmap levels (a texture pack's replacements)
-    std::uint32_t pw() const { return width * scale; }
-    std::uint32_t ph() const { return height * scale; }
+    float own_x = 0, own_y = 0;             // (Fine's x and y)
+    Fine fine() const { Fine f(scale); f.x = own_x, f.y = own_y; return f; }
+    /* A place in GS pixels in the image's own. */
+    std::int32_t Across(std::int32_t x) const { return own_x > 0 ? std::int32_t(std::lround(float(x) * own_x)) : x * std::int32_t(scale); }
+    std::int32_t Down(std::int32_t y) const { return own_y > 0 ? std::int32_t(std::lround(float(y) * own_y)) : y * std::int32_t(scale); }
+    gfx::Rect Pixels(std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1) const {     // (ends exclusive)
+        const std::int32_t l = Across(x0), t = Down(y0);
+        return {{l, t}, {std::uint32_t(std::max(0, Across(x1) - l)), std::uint32_t(std::max(0, Down(y1) - t))}};
+    }
+    std::uint32_t pw() const { return own_x > 0 ? std::max(1u, std::uint32_t(std::ceil(float(width) * own_x - 0.01f))) : width * scale; }
+    std::uint32_t ph() const { return own_y > 0 ? std::max(1u, std::uint32_t(std::ceil(float(height) * own_y - 0.01f))) : height * scale; }
     gfx::State state = gfx::State::kUndefined;
     std::uint32_t use = 0;                  /* gfx::Use, as made (MakeImage) */
     std::uint32_t aspects = gfx::kColour;
@@ -320,6 +337,7 @@ struct SwizzleParams {
     std::uint32_t scale = 1;    // the image's pixels to a GS pixel: one taken to memory, a square filled from it
     std::uint32_t keep_colour = 0;  // from memory: the square's colour kept where memory differs in alpha alone
     std::uint32_t col0 = 0;         // the first column moved (`cols` the end): a write-back of the pages drawn
+    float own_x = 0, own_y = 0;     // (a target in a size of its own)
 };
 
 /* shuffle.comp's push constants (ChannelShuffle). */
@@ -676,6 +694,9 @@ public:
     std::uint32_t Scale() const override { return scale_; }
     void SetScale(std::uint32_t scale) override;
     void SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_end, std::uint32_t max_fbw) override;
+    void SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width, std::uint32_t gs_height, std::uint32_t width,
+                         std::uint32_t height) override;
+    void CopyTarget(const TargetCopy& copy) override;
     void MemoryWrite(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes) override;
     void MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) override;
     void MemoryPatch(const std::uint32_t* words, std::size_t count) override;
@@ -708,11 +729,11 @@ private:
     Image* TargetFor(const GsDrawState& state);
     /* The depth buffer a draw uses: ZBP's, or the target's own when it tests
        nothing (dynamic rendering wants one attachment layout throughout). */
-    Image* DepthFor(std::uint32_t key, std::uint32_t width, std::uint32_t height);
+    Image* DepthFor(std::uint32_t key, std::uint32_t width, std::uint32_t height, std::uint32_t own = 0);
     Image* FeedbackFor(const Image& t);
     /* (`use`: gfx::Use) */
     bool MakeImage(Image& image, std::uint32_t width, std::uint32_t height, std::uint32_t use,
-                   gfx::Format format = gfx::Format::kRgba8, std::uint32_t scale = 1, std::uint32_t levels = 1,
+                   gfx::Format format = gfx::Format::kRgba8, Fine fine = {}, std::uint32_t levels = 1,
                    std::uint32_t samples = 1);
     /* An image, once more after what is spare is let go where the GPU's memory is short. */
     bool NewImage(const gfx::ImageDesc& desc, gfx::Image* image);
@@ -848,6 +869,28 @@ private:
         return width <= 320 || width >= 1024 ? 1u : scale_;
     }
     std::uint32_t rule_begin_ = 0, rule_end_ = 0, rule_max_fbw_ = 0;       // SetScaleRule
+    /* The targets in a size of their own (SetTargetPixels), two at most in use: a target's depth buffer is its own too,
+       by the number (from 1) of its place here. */
+    struct OwnSize { std::uint32_t fbp = 0, gs_width = 0, gs_height = 0, width = 0, height = 0; };
+    std::vector<OwnSize> own_sizes_;
+    std::uint32_t OwnOf(std::uint32_t fbp) const {
+        for (std::size_t i = 0; i < own_sizes_.size(); ++i)
+            if (own_sizes_[i].width && own_sizes_[i].fbp == fbp) return std::uint32_t(i + 1);
+        return 0;
+    }
+    Fine FineOf(std::uint32_t own) const {
+        const OwnSize& s = own_sizes_[own - 1];
+        Fine f(2);
+        f.x = float(s.width) / float(s.gs_width), f.y = float(s.height) / float(s.gs_height);
+        return f;
+    }
+    /* Whether anything is drawn larger than the GS's. */
+    bool Larger() const {
+        for (const OwnSize& s : own_sizes_)
+            if (s.width) return true;
+        return scale_ > 1;
+    }
+    void LetGo(Image& image);
     void DropImages();
     bool ClearsAll(const Image& t, gfx::Rect* area, gfx::ClearValue* colour, gfx::ClearValue* z);
     bool open_cut_ = false;                 // (the open pass's area a clear's: pass_limit_, less than its images)
@@ -856,10 +899,9 @@ private:
     bool open_msaa_ = false;                // (the open pass draws into their twins)
     /* Whether the batch's scissor lets it draw past the open pass's area (pass_limit_), in `t`. */
     bool Reaches(const Image& t) const {
-        const std::int32_t k = std::int32_t(t.scale);
-        const std::int32_t x0 = std::max(0, state_.scissor_x0) * k, y0 = std::max(0, state_.scissor_y0) * k;
-        const std::int32_t x1 = std::min(std::int32_t(t.width), state_.scissor_x1 + 1) * k;
-        const std::int32_t y1 = std::min(std::int32_t(t.height), state_.scissor_y1 + 1) * k;
+        const std::int32_t x0 = t.Across(std::max(0, state_.scissor_x0)), y0 = t.Down(std::max(0, state_.scissor_y0));
+        const std::int32_t x1 = t.Across(std::min(std::int32_t(t.width), state_.scissor_x1 + 1));
+        const std::int32_t y1 = t.Down(std::min(std::int32_t(t.height), state_.scissor_y1 + 1));
         return x0 < pass_limit_.offset.x || y0 < pass_limit_.offset.y ||
                x1 > pass_limit_.offset.x + std::int32_t(pass_limit_.extent.width) ||
                y1 > pass_limit_.offset.y + std::int32_t(pass_limit_.extent.height);
@@ -1109,7 +1151,7 @@ private:
        a sprite or a flat quad (DrawTriangles) - at the PS2's own resolution
        none. */
     bool RangesWanted(const GsDrawState& s) const {
-        return scale_ > 1 && s.textured && (s.sprite || !s.texture_target);
+        return s.textured && (s.sprite || !s.texture_target) && Larger();
     }
     /* Vertex data for what is recorded: appended to chunks of host-visible
        memory, all reusable once the submission that reads them has run. */
@@ -1300,7 +1342,7 @@ gfx::Buffer VulkanGsRenderer::Buffer(std::uint64_t bytes, std::uint32_t use, voi
 }
 
 bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t height, std::uint32_t use,
-                                 gfx::Format format, std::uint32_t scale, std::uint32_t levels,
+                                 gfx::Format format, Fine fine, std::uint32_t levels,
                                  std::uint32_t samples) {
     // Not made, nothing of it is left (an image without its memory or its view, drawn into or read, is a device
     // lost): the caller's `t` empty again, its size too - asked again, tried again.
@@ -1310,7 +1352,8 @@ bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t he
     };
     t.width = width;
     t.height = height;
-    t.scale = std::max(1u, scale);
+    t.scale = std::max(1u, fine.scale);
+    t.own_x = fine.x, t.own_y = fine.y;
     t.levels = std::max(1u, levels);
     t.aspects = format == kDepthFormat ? gfx::kDepth | gfx::kStencil : gfx::kColour;
     t.use = use;
@@ -1343,7 +1386,7 @@ bool VulkanGsRenderer::Twins(Image& t, Image& depth) {
     auto make = [&](Image& image, gfx::Format format, std::uint32_t use) {
         if (image.msaa) return true;
         Image* twin = new Image;
-        if (!MakeImage(*twin, image.width, image.height, use, format, image.scale, 1, msaa_samples_)) {
+        if (!MakeImage(*twin, image.width, image.height, use, format, image.fine(), 1, msaa_samples_)) {
             DestroyImage(*twin);
             delete twin;
             image.msaa_failed = true;
@@ -1992,13 +2035,15 @@ void VulkanGsRenderer::SwizzleImage(gfx::Commands* cmd, const SwizzleParams& par
     const gfx::Set sets[2] = {swizzle_set_, StorageSet(image)};
     if (!sets[0] || !sets[1]) return;      // (no set to be had: nothing bound in its place)
     gfx::Pipeline pipeline = swizzle_image_pipeline_;
-    if (params.depth == 0 && params.to_memory <= 1 && params.scale >= 1 && params.scale <= 4)
+    if (params.depth == 0 && params.to_memory <= 1 && params.scale >= 1 && params.scale <= 4 && image.own_x <= 0)
         for (std::uint32_t f = 0; f < 4; ++f)
             if (params.psm == kSpecialisedFormats[f] && swizzle_image_specialised_[f][params.to_memory][params.scale - 1])
                 pipeline = swizzle_image_specialised_[f][params.to_memory][params.scale - 1];
     cmd->BindPipeline(gfx::Point::kCompute, pipeline);
     cmd->BindSets(gfx::Point::kCompute, swizzle_image_layout_, 0, 2, sets);
-    cmd->Push(swizzle_image_layout_, gfx::kComputeStage, 0, sizeof params, &params);
+    SwizzleParams with = params;
+    with.own_x = image.own_x, with.own_y = image.own_y;
+    cmd->Push(swizzle_image_layout_, gfx::kComputeStage, 0, sizeof with, &with);
     ++g_dispatches;
     cmd->Dispatch((params.cols - params.col0 + 7) / 8, (params.rows + 7) / 8, 1);
     g_.Mark(cmd, kProfSwizzle);
@@ -2305,6 +2350,65 @@ void VulkanGsRenderer::SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_e
     rule_max_fbw_ = max_fbw;
 }
 
+/* An image let go with what is bound for it. (The GPU idle, nothing pending.) */
+void VulkanGsRenderer::LetGo(Image& image) {
+    if (image.sampled) g_.FreeSet(pool_, image.sampled);
+    if (image.storage) g_.FreeSet(storage_pool_, image.storage);
+    if (image.depth_sampled) g_.FreeSet(pool_, image.depth_sampled);
+    DestroyImage(image);
+}
+
+void VulkanGsRenderer::SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width, std::uint32_t gs_height, std::uint32_t width,
+                                       std::uint32_t height) {
+    if (!gs_width || !gs_height || !height) width = 0;
+    std::uint32_t own = OwnOf(fbp);
+    if (!own && !width) return;
+    if (own) {
+        const OwnSize& s = own_sizes_[own - 1];
+        if (width && s.gs_width == gs_width && s.gs_height == gs_height && s.width == width && s.height == height) return;
+    }
+    Flush();
+    g_.Submit();
+    g_.WaitIdle();
+    drawn_ = DrawState{};
+    open_target_ = open_depth_ = nullptr;
+    feedback_ = nullptr;
+    for (auto it = targets_.begin(); it != targets_.end();)
+        if (std::get<0>(it->first) == fbp) LetGo(it->second), it = targets_.erase(it);
+        else ++it;
+    if (own)
+        for (auto it = depths_.begin(); it != depths_.end();)
+            if (std::get<1>(it->first) >> 16 == own) LetGo(it->second), it = depths_.erase(it);
+            else ++it;
+    for (auto& [size, copy] : feedbacks_) LetGo(copy);
+    feedbacks_.clear();
+    effects_.Forget();
+    if (!own) {
+        for (own = 1; own <= own_sizes_.size() && own_sizes_[own - 1].width; ++own) {}
+        if (own > own_sizes_.size()) own_sizes_.push_back({});
+    }
+    own_sizes_[own - 1] = {fbp, gs_width, gs_height, width, height};
+}
+
+void VulkanGsRenderer::CopyTarget(const TargetCopy& c) {
+    Flush();
+    const auto from = targets_.find(Key{c.from_fbp, c.from_fbw, c.from_psm});
+    if (from == targets_.end()) return;
+    GsDrawState state;
+    state.fbp = c.to_fbp, state.fbw = c.to_fbw, state.psm = c.to_psm;
+    state.width = from->second.width, state.height = from->second.height;
+    Image* to = TargetFor(state);
+    if (!to || to == &from->second || c.x >= to->pw() || c.y >= to->ph()) return;
+    const gfx::Rect area{{0, 0}, {std::min({c.width, from->second.pw(), to->pw() - c.x}), std::min({c.height, from->second.ph(), to->ph() - c.y})}};
+    if (!area.extent.width || !area.extent.height) return;
+    g_.Record([&](gfx::Commands* cmd) {
+        Transition(cmd, from->second, gfx::State::kCopyFrom);
+        Transition(cmd, *to, gfx::State::kCopyTo);
+        cmd->CopyImage(from->second.image, to->image, area, gfx::Offset{std::int32_t(c.x), std::int32_t(c.y)});
+        g_.Mark(cmd, kProfFeedback);
+    });
+}
+
 void VulkanGsRenderer::SetScale(std::uint32_t scale) {
     scale = std::min(std::max(1u, scale), kMaxScale);
     if (scale == scale_) return;
@@ -2323,15 +2427,9 @@ void VulkanGsRenderer::DropImages() {
     drawn_ = DrawState{};
     open_target_ = open_depth_ = nullptr;
     feedback_ = nullptr;
-    auto drop = [&](Image& image) {
-        if (image.sampled) g_.FreeSet(pool_, image.sampled);
-        if (image.storage) g_.FreeSet(storage_pool_, image.storage);
-        if (image.depth_sampled) g_.FreeSet(pool_, image.depth_sampled);
-        DestroyImage(image);
-    };
-    for (auto& [key, t] : targets_) drop(t);
-    for (auto& [key, d] : depths_) drop(d);
-    for (auto& [size, copy] : feedbacks_) drop(copy);
+    for (auto& [key, t] : targets_) LetGo(t);
+    for (auto& [key, d] : depths_) LetGo(d);
+    for (auto& [size, copy] : feedbacks_) LetGo(copy);
     targets_.clear();
     depths_.clear();
     feedbacks_.clear();
@@ -3327,10 +3425,11 @@ void VulkanGsRenderer::RetireTexture(Texture texture) {
 Image* VulkanGsRenderer::TargetFor(const GsDrawState& state) {
     Image& t = targets_[Key{state.fbp, state.fbw, state.psm}];
     if (t.image) return &t;
+    const std::uint32_t own = OwnOf(state.fbp);
     if (!MakeImage(t, state.width, state.height,
                    gfx::kUseColour | gfx::kUseCopyFrom |
                        gfx::kUseCopyTo | gfx::kUseSampled | gfx::kUseStorage,
-                   gfx::Format::kRgba8, ScaleOf(state.width, state.fbp))) {
+                   gfx::Format::kRgba8, own ? FineOf(own) : Fine(ScaleOf(state.width, state.fbp)))) {
         // (None: what asked goes without - a draw dropped, not one into an image half made. Asked again next time.)
         targets_.erase(Key{state.fbp, state.fbw, state.psm});
         static int told = 0;
@@ -3356,21 +3455,22 @@ Image* VulkanGsRenderer::FeedbackFor(const Image& t) {
     Image& copy = feedbacks_[{t.pw(), t.ph()}];
     if (copy.image) return &copy;
     if (!MakeImage(copy, t.width, t.height, gfx::kUseSampled | gfx::kUseCopyTo,
-                   gfx::Format::kRgba8, t.scale)) {
+                   gfx::Format::kRgba8, t.fine())) {
         feedbacks_.erase({t.pw(), t.ph()});
         return nullptr;
     }
     return &copy;
 }
 
-Image* VulkanGsRenderer::DepthFor(std::uint32_t key, std::uint32_t width, std::uint32_t height) {
-    Image& d = depths_[Key{key, width, height}];
+Image* VulkanGsRenderer::DepthFor(std::uint32_t key, std::uint32_t width, std::uint32_t height, std::uint32_t own) {
+    const Key place{key, width | own << 16, height};
+    Image& d = depths_[place];
     if (d.image) return &d;
     if (!MakeImage(d, width, height,
                    gfx::kUseDepth | gfx::kUseCopyTo |
                        gfx::kUseCopyFrom | gfx::kUseSampled,
-                   kDepthFormat, ScaleOf(width, key & 0xFFFFu))) {
-        depths_.erase(Key{key, width, height});
+                   kDepthFormat, own ? FineOf(own) : Fine(ScaleOf(width, key & 0xFFFFu)))) {
+        depths_.erase(place);
         static int told = 0;
         if (told++ < 5)
             std::fprintf(stderr, "[ps2gpu] no depth buffer of %ux%u made: what draws with it dropped\n", width, height);
@@ -3561,7 +3661,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             sprites_.push_back(sp);
         }
     }
-    const bool flat = scale_ > 1 && state.textured && !state.sprite && !state.texture_target && count == 3 &&
+    const bool flat = Larger() && state.textured && !state.sprite && !state.texture_target && count == 3 &&
                       v[0].z == v[1].z && v[1].z == v[2].z && v[0].q == v[1].q && v[1].q == v[2].q;
     if (!flat) last_flat_valid_ = false;
     if (flat) {
@@ -3616,7 +3716,7 @@ void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex*
     const bool two_pass = state.alpha_test && state.atst != 1 &&
                           (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
     if (per < 3 || per % 3 || feedback || ShaderBlend(state) || two_pass || state.sprite ||
-        (scale_ > 1 && state.textured && !state.texture_target)) {
+        (state.textured && !state.texture_target && Larger())) {
         for (std::size_t i = 0; i < prims; ++i) DrawTriangles(state, v + i * per, per);
         return;
     }
@@ -3726,7 +3826,7 @@ bool VulkanGsRenderer::ClearsAll(const Image& t, gfx::Rect* area, gfx::ClearValu
     const std::int32_t right = std::min(std::int32_t(t.width), state_.scissor_x1 + 1), bottom = std::min(std::int32_t(t.height), state_.scissor_y1 + 1);
     if (left >= right || top >= bottom) return false;
     const std::int32_t k = std::int32_t(t.scale);
-    *area = {{left * k, top * k}, {std::uint32_t((right - left) * k), std::uint32_t((bottom - top) * k)}};
+    *area = t.Pixels(left, top, right, bottom);
     const PackedVertex* v = pending_.data();
     float reached = float(left);            // (the area covered from the left by whole columns, or all by one)
     for (std::size_t i = 0; i < count; i += 6) {
@@ -3819,7 +3919,7 @@ void VulkanGsRenderer::Flush() {
     // A depth buffer is kDepthRows tall whatever draws with it (a 16-bit
     // target is twice as tall: the same memory), so it is one image.
     Image* depth = DepthFor(state_.depth ? state_.zbp : 0x10000u + state_.fbp, t->width,
-                            state_.depth ? std::min(t->height, kDepthRows) : t->height);
+                            state_.depth ? std::min(t->height, kDepthRows) : t->height, OwnOf(state_.fbp));
     if (!depth) {
         pending_.clear();
         ranges_.clear();
@@ -3953,6 +4053,14 @@ void VulkanGsRenderer::Flush() {
     params.texa = (state_.ta0 & 0xFFu) | (state_.ta1 & 0xFFu) << 8 | (state_.aem ? 1u : 0u) << 16;
     params.image_size = (bound->pw() & 0xFFFFu) | bound->ph() << 16;
     params.scale = source ? source->scale : 1;
+    if (source && source->own_x > 0) {
+        // (one in a size of its own: read as a texture finer than the GS's is, by hand - no edge wrapped to)
+        params.scale = 1;
+        params.tex_format = 0x100u;
+        params.tw = source->width, params.th = source->height;
+        if (params.wms < 2) params.wms = 2, params.minu = 0, params.maxu = source->width - 1;
+        if (params.wmt < 2) params.wmt = 2, params.minv = 0, params.maxv = source->height - 1;
+    }
     params.blend_ops = std::uint32_t(state_.a) | std::uint32_t(state_.b) << 2 | std::uint32_t(state_.c) << 4 |
                        std::uint32_t(state_.d) << 6;
     if (!state_.blend && shader_blend) {
@@ -4016,12 +4124,8 @@ void VulkanGsRenderer::Flush() {
                 gfx::Rect region{{0, 0}, {t->pw(), t->ph()}};
                 if (!read_all) {
                     // The texels it reads and one around (rounding), in the image's pixels.
-                    const int k = int(t->scale);
-                    const int x0 = std::clamp(read_x0 - 1, 0, int(t->width) - 1) * k;
-                    const int y0 = std::clamp(read_y0 - 1, 0, int(t->height) - 1) * k;
-                    const int x1 = (std::clamp(read_x1 + 1, 0, int(t->width) - 1) + 1) * k;
-                    const int y1 = (std::clamp(read_y1 + 1, 0, int(t->height) - 1) + 1) * k;
-                    region = {{x0, y0}, {std::uint32_t(x1 - x0), std::uint32_t(y1 - y0)}};
+                    region = t->Pixels(std::clamp(read_x0 - 1, 0, int(t->width) - 1), std::clamp(read_y0 - 1, 0, int(t->height) - 1),
+                                       std::clamp(read_x1 + 1, 0, int(t->width) - 1) + 1, std::clamp(read_y1 + 1, 0, int(t->height) - 1) + 1);
                 }
                 // (Within both images, whatever their sizes: FeedbackFor's is the target's.)
                 region = Clip(region, gfx::Rect{{0, 0}, {std::min(t->pw(), feedback_->pw()),
@@ -4158,7 +4262,8 @@ void VulkanGsRenderer::Flush() {
                 d.set2 = set2;
                 cmd->BindSets(gfx::Point::kGraphics, layout_, 2, 1, &set2);
             }
-            const gfx::Viewport vp{0, 0, float(t->pw()), float(t->ph()), 0, 1};
+            const gfx::Viewport vp{0, 0, t->own_x > 0 ? float(t->width) * t->own_x : float(t->pw()),
+                                   t->own_y > 0 ? float(t->height) * t->own_y : float(t->ph()), 0, 1};
             if (std::memcmp(&vp, &d.viewport, sizeof vp) != 0) {
                 d.viewport = vp;
                 cmd->SetViewport(vp);
@@ -4166,10 +4271,7 @@ void VulkanGsRenderer::Flush() {
             const std::int32_t x0 = std::max(0, state_.scissor_x0), y0 = std::max(0, state_.scissor_y0);
             const std::int32_t x1 = std::min(std::int32_t(t->width) - 1, state_.scissor_x1);
             const std::int32_t y1 = std::min(std::int32_t(std::min(t->height, depth->height)) - 1, state_.scissor_y1);
-            const std::int32_t k = std::int32_t(t->scale);
-            const gfx::Rect sc = Clip(gfx::Rect{{x0 * k, y0 * k}, {std::uint32_t(std::max(0, x1 - x0 + 1) * k),
-                                                                 std::uint32_t(std::max(0, y1 - y0 + 1) * k)}},
-                                     pass_limit_);
+            const gfx::Rect sc = Clip(t->Pixels(x0, y0, std::max(x0, x1 + 1), std::max(y0, y1 + 1)), pass_limit_);
             if (std::memcmp(&sc, &d.scissor, sizeof sc) != 0) {
                 d.scissor = sc;
                 cmd->SetScissor(sc);
@@ -4408,7 +4510,10 @@ bool VulkanGsRenderer::ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uin
         const std::uint32_t* from = static_cast<const std::uint32_t*>(mapped);
         for (std::uint32_t y = 0; y < t.height; ++y)
             for (std::uint32_t x = 0; x < t.width; ++x)
-                (*pixels)[std::size_t(y) * t.width + x] = from[std::size_t(y * t.scale + t.scale / 2) * t.pw() + x * t.scale + t.scale / 2];
+                (*pixels)[std::size_t(y) * t.width + x] =
+                    t.own_x > 0 ? from[std::size_t(std::min(t.ph() - 1, std::uint32_t((float(y) + 0.5f) * t.own_y))) * t.pw() +
+                                       std::min(t.pw() - 1, std::uint32_t((float(x) + 0.5f) * t.own_x))]
+                                : from[std::size_t(y * t.scale + t.scale / 2) * t.pw() + x * t.scale + t.scale / 2];
     }
     *width = t.width;
     *height = t.height;

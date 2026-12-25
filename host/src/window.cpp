@@ -1154,6 +1154,28 @@ u32 SupersamplingFactor() {
     return mode == "ssaa2" ? 2 : mode == "ssaa4" ? 4 : 1;
 }
 
+/* PS2HOST_TEST_PICTURE=<width>x<height>: the window's size for a run without one. */
+static bool TestPicture(u32* width, u32* height) {
+    static const char* const asked = std::getenv("PS2HOST_TEST_PICTURE");
+    unsigned w = 0, h = 0;
+    if (!asked || std::sscanf(asked, "%ux%u", &w, &h) != 2 || !w || !h) return false;
+    *width = w, *height = h;
+    return true;
+}
+
+bool ShownPixelSize(u32* width, u32* height) {
+    u32 w = 0, h = 0;
+    if (!WindowPixelSize(&w, &h) && !TestPicture(&w, &h)) return false;
+    // (as the display places it: FinishPresent)
+    if (const float aspect = SettingAspect(); aspect > 0.0f) {
+        if (float(w) > float(h) * aspect) w = u32(float(h) * aspect + 0.5f);
+        else h = u32(float(w) / aspect + 0.5f);
+    }
+    const u32 more = std::max(1u, std::min(SupersamplingFactor(), 8192u / std::max({w, h, 1u})));
+    *width = w * more, *height = h * more;
+    return w && h;
+}
+
 float PictureAspect() {
     const float aspect = SettingAspect();
     if (aspect > 0.0f) return aspect;
@@ -1163,6 +1185,8 @@ float PictureAspect() {
         if (window > 0.0f) return window;
     }
 #endif
+    u32 w = 0, h = 0;
+    if (TestPicture(&w, &h)) return float(w) / float(h);
     return 4.0f / 3.0f;
 }
 
