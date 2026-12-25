@@ -199,7 +199,7 @@ struct Image {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     // Where in `memory` (ImageMemory: a piece of a block, of a size class -
     // class 0 its own allocation), and of which memory type.
-    VkDeviceSize offset = 0;
+    std::uint64_t offset = 0;
     std::uint32_t piece_class = 0, memory_type = 0;
     VkImageView view = VK_NULL_HANDLE;
     VkImageView words = VK_NULL_HANDLE;     /* an RGBA8 image's texels as 32-bit words (gs.frag's gather) */
@@ -273,7 +273,7 @@ struct Texture {
     std::uint64_t replacement = 0;
     std::uint32_t replaced = 0;
     std::uint64_t last_used = 0;
-    VkDeviceSize bytes = 0;
+    std::uint64_t bytes = 0;
 };
 
 // What the frames' command buffers hold (RendererCounters, PS2HOST_GPU_LOG).
@@ -353,8 +353,8 @@ struct ShuffleParams {
 };
 
 constexpr std::uint32_t kDepthRows = 512;   // a depth buffer's rows (DrawTriangles; the bridge's)
-constexpr VkDeviceSize kLocalMemory = 4u << 20;
-constexpr VkDeviceSize kLinear = VkDeviceSize(2048) * 1024 * 4;    // the largest image, a value a pixel (at scale 1)
+constexpr std::uint64_t kLocalMemory = 4u << 20;
+constexpr std::uint64_t kLinear = std::uint64_t(2048) * 1024 * 4;    // the largest image, a value a pixel (at scale 1)
 constexpr std::uint32_t kMaxScale = 8;      // 4 the resolution's, twice that supersampled
 
 /* FBMSK as the bits of the target's RGBA bytes it keeps. FBMSK is in RGBA32
@@ -624,7 +624,7 @@ public:
         if (const char* mb = std::getenv("PS2HOST_TEXTURE_BUDGET_MB")) return std::uint64_t(std::atoll(mb)) << 20;
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(g_.gpu, &mp);
-        VkDeviceSize largest = 0;
+        std::uint64_t largest = 0;
         for (std::uint32_t i = 0; i < mp.memoryHeapCount; ++i)
             if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) largest = std::max(largest, mp.memoryHeaps[i].size);
         return std::clamp<std::uint64_t>(largest / 4, std::uint64_t(256) << 20, std::uint64_t(2) << 30);
@@ -736,7 +736,7 @@ private:
        kernel). Larger, an allocation of its own. */
     bool ImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& image);
     bool TryImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& image);
-    void FreeImageMemory(VkDeviceMemory memory, VkDeviceSize offset, std::uint32_t piece_class, std::uint32_t type);
+    void FreeImageMemory(VkDeviceMemory memory, std::uint64_t offset, std::uint32_t piece_class, std::uint32_t type);
     std::map<std::uint64_t, std::vector<std::pair<VkDeviceMemory, VkDeviceSize>>> image_pieces_;   // (type, class) -> free
     std::vector<VkDeviceMemory> image_blocks_;
     /* A block's pieces in use, and its kind's blocks: a block none of whose
@@ -1049,7 +1049,8 @@ private:
     VkDescriptorSet SetFor(Texture& texture, int sampler);
     void RetireTexture(Texture texture);
     void WriteTextureSet(VkDescriptorSet set, VkSampler sampler, const Image& image);
-    bool Buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer* buffer, VkDeviceMemory* memory, void** mapped);
+    /* A mapped buffer (`use`: gfx::Use), let go with g_.Destroy. */
+    gfx::Buffer Buffer(std::uint64_t bytes, std::uint32_t use, void** mapped);
 
     VulkanGpu& g_;
     VkShaderModule vert_ = VK_NULL_HANDLE, frag_ = VK_NULL_HANDLE, frag_blend_ = VK_NULL_HANDLE;
@@ -1068,14 +1069,13 @@ private:
     // Mesh memory: blocks of 32 MB (host visible), meshes placed one after another; a block let go once the
     // meshes in it are (the last, the one filled, kept).
     struct MeshBlock {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        gfx::Buffer buffer = nullptr;
         void* mapped = nullptr;
-        VkDeviceSize size = 0, used = 0;
+        std::uint64_t size = 0, used = 0;
         std::uint32_t live = 0;
     };
     std::vector<MeshBlock*> mesh_blocks_;
-    MeshBlock* MeshPlace(VkDeviceSize bytes, VkDeviceSize* offset);
+    MeshBlock* MeshPlace(std::uint64_t bytes, std::uint64_t* offset);
     void MeshLetGo(MeshBlock* block);
     VkDescriptorPool MeshPool(bool another);
     VkDescriptorSet MeshSet(VkDescriptorPool* pool);
@@ -1083,10 +1083,10 @@ private:
         // Its vertices and indices in a block of mesh memory (MeshBlock): one allocation a block, not two a mesh
         // (a driver's allocations are a few thousand: a scene's meshes went past them).
         struct MeshBlock* block = nullptr;
-        VkDeviceSize vertex_offset = 0, vertex_bytes = 0, index_offset = 0;
+        std::uint64_t vertex_offset = 0, vertex_bytes = 0, index_offset = 0;
         std::uint32_t index_count = 0;
         // Set 3 by the vertex ring's chunk its header is in (a dynamic offset within it), and the header's size.
-        struct Set { VkBuffer chunk; VkDescriptorSet set; VkDescriptorPool pool; };
+        struct Set { gfx::Buffer chunk; VkDescriptorSet set; VkDescriptorPool pool; };
         std::vector<Set> sets;
         std::vector<Set> large_sets;     // (the characters' headers)
     };
@@ -1098,8 +1098,8 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;
         std::uint32_t offset = 0;
         std::uint32_t program = kMeshRoom;
-        VkBuffer indices = VK_NULL_HANDLE;      // this draw's own (else the mesh's)
-        VkDeviceSize index_offset = 0;
+        gfx::Buffer indices = nullptr;          // this draw's own (else the mesh's)
+        std::uint64_t index_offset = 0;
         std::uint32_t index_count = 0;
         std::uint32_t judged = 0;               // so many vertices, no indices (MeshCall::judged)
         bool enhanced = false;                  // (gs_mesh_enhanced.glsl's)
@@ -1161,7 +1161,7 @@ private:
        drawn for the longest go when they come to over kReplacementBudget. */
     std::unordered_map<std::uint64_t, Texture> replacements_;
     std::unordered_map<std::uint64_t, std::uint64_t> materials_;     // a replacement's surface detail (UseMaterial)
-    VkDeviceSize replacement_bytes_ = 0;
+    std::uint64_t replacement_bytes_ = 0;
     // Their ids, for HasReplacement from another thread.
     mutable std::mutex resident_lock_;
     std::unordered_set<std::uint64_t> resident_;
@@ -1171,7 +1171,7 @@ private:
         else resident_.erase(id);
     }
     std::uint64_t frame_ = 0;
-    static constexpr VkDeviceSize kReplacementBudget = VkDeviceSize(1536) << 20;
+    static constexpr std::uint64_t kReplacementBudget = std::uint64_t(1536) << 20;
     void EvictReplacements();
     void DestroyTexture(Texture texture);
     Texture blank_;                 /* bound when nothing is textured */
@@ -1187,21 +1187,20 @@ private:
     /* Vertex data for what is recorded: appended to chunks of host-visible
        memory, all reusable once the submission that reads them has run. */
     struct VertexChunk {
-        VkBuffer buffer;
-        VkDeviceMemory memory;
+        gfx::Buffer buffer;
         void* mapped;
-        VkDeviceSize size;
+        std::uint64_t size;
     };
     // One ring a command buffer slot: a slot's vertices are free again once
     // its submission has run, whatever the others are doing.
     struct VertexRing {
         std::vector<VertexChunk> chunks;
         std::size_t chunk = 0;
-        VkDeviceSize used = 0;
+        std::uint64_t used = 0;
         bool reset_pending = false;
     };
     VertexRing vertex_rings_[VulkanGpu::kSlots];
-    void* Vertices(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceSize* offset);
+    void* Vertices(std::uint64_t bytes, gfx::Buffer* buffer, std::uint64_t* offset);
     /* Upload data, the same way: a slot's chunks, free again once its
        submission has run. A staging buffer an upload, freed (or kept, 64 at
        most, of one size) after the submission, was the driver allocating and
@@ -1214,29 +1213,13 @@ private:
     std::unordered_map<std::uint64_t, std::vector<Texture>> texture_pool_;
     std::size_t pooled_textures_ = 0;
     static constexpr std::size_t kPooledTextures = 1024;
-    void* Staging(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceSize* offset);
-    void* RingAlloc(VertexRing* rings, VkBufferUsageFlags usage, VkDeviceSize bytes, VkBuffer* buffer,
-                    VkDeviceSize* offset);
-    /* A staging buffer, freed once the submission that reads it has run. */
-    void FreeAfterSubmit(VkBuffer buffer, VkDeviceMemory memory);
-    /* Staging buffers for uploads, kept mapped and used again once the GPU
-       is done with them: allocating and freeing one an upload (the race
-       uploads to GPU memory tens of thousands of times) was 3% of the run
-       in the driver. By size class (a power of two, 64 KB at least). */
-    struct Staged {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        void* mapped = nullptr;
-        VkDeviceSize size = 0;
-    };
-    std::vector<Staged> staging_free_;
-    std::unordered_map<VkBuffer, Staged> staging_live_;
-
+    void* Staging(std::uint64_t bytes, gfx::Buffer* buffer, std::uint64_t* offset);
+    void* RingAlloc(VertexRing* rings, std::uint32_t use, std::uint64_t bytes, gfx::Buffer* buffer,
+                    std::uint64_t* offset);
     /* GS local memory on the GPU (swizzle.comp): the memory itself, and the
        linear buffer texture decodes go through (images go to and from
        memory straight: SwizzleImage, DepthOut, DepthIn). */
     bool InitMemory(std::string* error);
-    bool DeviceBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer* buffer, VkDeviceMemory* memory);
     /* A texture image of this size under `key`, made (or made again) if need be. */
     Texture* TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height);
     /* The state a command buffer's draws last set: set again only when it
@@ -1251,18 +1234,16 @@ private:
         VkViewport viewport{};
         VkRect2D scissor{};
         float size[3] = {-1, -1, -1};      // the target's, and gs.vert's edge
-        VkBuffer vertices = VK_NULL_HANDLE;
-        VkBuffer ranges = VK_NULL_HANDLE;   // bound for all the vertices (stride 0), with `vertices`
+        gfx::Buffer vertices = nullptr;
+        gfx::Buffer ranges = nullptr;       // bound for all the vertices (stride 0), with `vertices`
     } drawn_;
     // kNoRange, for a batch whose ranges are read but keep nothing in.
-    VkBuffer no_range_ = VK_NULL_HANDLE;
-    VkDeviceMemory no_range_memory_ = VK_NULL_HANDLE;
+    gfx::Buffer no_range_ = nullptr;
     // The CLUT for the draws (gs.frag's set 1): a target read as PSMT8H.
     VkDescriptorSetLayout clut_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorSet clut_set_ = VK_NULL_HANDLE;
-    VkBuffer gsmem_ = VK_NULL_HANDLE, linear_ = VK_NULL_HANDLE, clut_ = VK_NULL_HANDLE, tables_ = VK_NULL_HANDLE;
-    VkDeviceMemory gsmem_memory_ = VK_NULL_HANDLE, linear_memory_ = VK_NULL_HANDLE, clut_memory_ = VK_NULL_HANDLE,
-                   tables_memory_ = VK_NULL_HANDLE;     // decode.comp's layout tables
+    gfx::Buffer gsmem_ = nullptr, linear_ = nullptr, clut_ = nullptr;
+    gfx::Buffer tables_ = nullptr;          // decode.comp's layout tables
     VkShaderModule decode_ = VK_NULL_HANDLE;
     /* The decode into a texture's own image (storage image, set 1 - the
        swizzle's image layout), each texture's set from texture_storage_pool_;
@@ -1358,22 +1339,18 @@ private:
     }
 };
 
-void* VulkanGsRenderer::Vertices(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceSize* offset) {
+void* VulkanGsRenderer::Vertices(std::uint64_t bytes, gfx::Buffer* buffer, std::uint64_t* offset) {
     // (and a mesh draw's header: read as a storage buffer)
-    return RingAlloc(vertex_rings_,
-                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                     bytes, buffer, offset);
+    return RingAlloc(vertex_rings_, gfx::kUseVertices | gfx::kUseStorage | gfx::kUseIndices, bytes, buffer, offset);
 }
 
-void* VulkanGsRenderer::Staging(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceSize* offset) {
-    // (Not Buffer's pooled staging path: that is for TRANSFER_SRC alone.)
-    return RingAlloc(staging_rings_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, bytes,
-                     buffer, offset);
+void* VulkanGsRenderer::Staging(std::uint64_t bytes, gfx::Buffer* buffer, std::uint64_t* offset) {
+    return RingAlloc(staging_rings_, gfx::kUseCopyFrom | gfx::kUseCopyTo, bytes, buffer, offset);
 }
 
-void* VulkanGsRenderer::RingAlloc(VertexRing* rings, VkBufferUsageFlags usage, VkDeviceSize bytes,
-                                  VkBuffer* buffer, VkDeviceSize* offset) {
-    render_census::Add(usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT ? render_census::kRingBytes : render_census::kStagingBytes, bytes);
+void* VulkanGsRenderer::RingAlloc(VertexRing* rings, std::uint32_t use, std::uint64_t bytes,
+                                  gfx::Buffer* buffer, std::uint64_t* offset) {
+    render_census::Add(use & gfx::kUseVertices ? render_census::kRingBytes : render_census::kStagingBytes, bytes);
     // The slot the commands using these are recorded into.
     VertexRing& ring = rings[g_.slot()];
     if (!ring.reset_pending) {
@@ -1384,16 +1361,15 @@ void* VulkanGsRenderer::RingAlloc(VertexRing* rings, VkBufferUsageFlags usage, V
             ring.reset_pending = false;
         });
     }
-    const VkDeviceSize aligned = (bytes + 255) & ~VkDeviceSize(255);
+    const std::uint64_t aligned = (bytes + 255) & ~std::uint64_t(255);
     while (ring.chunk < ring.chunks.size() && ring.used + aligned > ring.chunks[ring.chunk].size) {
         ++ring.chunk;
         ring.used = 0;
     }
     if (ring.chunk == ring.chunks.size()) {
         VertexChunk chunk{};
-        chunk.size = std::max<VkDeviceSize>(VkDeviceSize(8) << 20, aligned);
-        if (!Buffer(chunk.size, usage, &chunk.buffer, &chunk.memory, &chunk.mapped))
-            return nullptr;
+        chunk.size = std::max<std::uint64_t>(std::uint64_t(8) << 20, aligned);
+        if (!(chunk.buffer = Buffer(chunk.size, use, &chunk.mapped))) return nullptr;
         ring.chunks.push_back(chunk);
         ring.used = 0;
     }
@@ -1405,90 +1381,8 @@ void* VulkanGsRenderer::RingAlloc(VertexRing* rings, VkBufferUsageFlags usage, V
     return at;
 }
 
-void VulkanGsRenderer::FreeAfterSubmit(VkBuffer buffer, VkDeviceMemory memory) {
-    auto live = staging_live_.find(buffer);
-    if (live != staging_live_.end()) {
-        const Staged staged = live->second;
-        staging_live_.erase(live);
-        g_.AfterSubmit([this, staged] {
-            if (staging_free_.size() < 64) {
-                staging_free_.push_back(staged);
-                return;
-            }
-            vkUnmapMemory(g_.device, staged.memory);
-            vkDestroyBuffer(g_.device, staged.buffer, nullptr);
-            vkFreeMemory(g_.device, staged.memory, nullptr);
-        });
-        return;
-    }
-    VkDevice device = g_.device;
-    g_.AfterSubmit([device, buffer, memory] {
-        vkUnmapMemory(device, memory);
-        vkDestroyBuffer(device, buffer, nullptr);
-        vkFreeMemory(device, memory, nullptr);
-    });
-}
-
-bool VulkanGsRenderer::Buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer* buffer,
-                              VkDeviceMemory* memory, void** mapped) {
-    *buffer = VK_NULL_HANDLE;
-    *memory = VK_NULL_HANDLE;
-    *mapped = nullptr;
-    auto unmade = [&] {                 // (not made: nothing of it left, the caller's handles null)
-        if (*buffer) vkDestroyBuffer(g_.device, *buffer, nullptr);
-        if (*memory) vkFreeMemory(g_.device, *memory, nullptr);
-        *buffer = VK_NULL_HANDLE;
-        *memory = VK_NULL_HANDLE;
-        *mapped = nullptr;
-        return false;
-    };
-    if (usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
-        render_census::Add(render_census::kStagingBytes, bytes);
-        VkDeviceSize size = 64 * 1024;
-        while (size < bytes) size *= 2;
-        for (std::size_t i = 0; i < staging_free_.size(); ++i)
-            if (staging_free_[i].size == size) {
-                const Staged staged = staging_free_[i];
-                staging_free_[i] = staging_free_.back();
-                staging_free_.pop_back();
-                staging_live_[staged.buffer] = staged;
-                *buffer = staged.buffer;
-                *memory = staged.memory;
-                *mapped = staged.mapped;
-                return true;
-            }
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = size;
-        bci.usage = usage;
-        if (vkCreateBuffer(g_.device, &bci, nullptr, buffer) != VK_SUCCESS) return unmade();
-        VkMemoryRequirements req;
-        vkGetBufferMemoryRequirements(g_.device, *buffer, &req);
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = g_.FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (vkAllocateMemory(g_.device, &mai, nullptr, memory) != VK_SUCCESS) return unmade();
-        if (vkBindBufferMemory(g_.device, *buffer, *memory, 0) != VK_SUCCESS ||
-            vkMapMemory(g_.device, *memory, 0, size, 0, mapped) != VK_SUCCESS)
-            return unmade();
-        staging_live_[*buffer] = Staged{*buffer, *memory, *mapped, size};
-        return true;
-    }
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = bytes;
-    bci.usage = usage;
-    if (vkCreateBuffer(g_.device, &bci, nullptr, buffer) != VK_SUCCESS) return unmade();
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(g_.device, *buffer, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = g_.FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (vkAllocateMemory(g_.device, &mai, nullptr, memory) != VK_SUCCESS) return unmade();
-    if (vkBindBufferMemory(g_.device, *buffer, *memory, 0) != VK_SUCCESS ||
-        vkMapMemory(g_.device, *memory, 0, bytes, 0, mapped) != VK_SUCCESS)
-        return unmade();
-    return true;
+gfx::Buffer VulkanGsRenderer::Buffer(std::uint64_t bytes, std::uint32_t use, void** mapped) {
+    return g_.MakeBuffer(bytes, use, gfx::Memory::kHost, mapped);
 }
 
 bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t height, VkImageUsageFlags usage,
@@ -1872,11 +1766,11 @@ bool VulkanGsRenderer::ImageMemory(const VkMemoryRequirements& req, std::uint32_
 }
 
 bool VulkanGsRenderer::TryImageMemory(const VkMemoryRequirements& req, std::uint32_t type, Image& t) {
-    constexpr VkDeviceSize kBlock = VkDeviceSize(64) << 20, kLargest = VkDeviceSize(16) << 20;
+    constexpr std::uint64_t kBlock = std::uint64_t(64) << 20, kLargest = std::uint64_t(16) << 20;
     std::uint32_t piece_class = 16;                 // 64 KB
-    while ((VkDeviceSize(1) << piece_class) < std::max(req.size, req.alignment)) ++piece_class;
+    while ((std::uint64_t(1) << piece_class) < std::max(req.size, req.alignment)) ++piece_class;
     t.memory_type = type;
-    if ((VkDeviceSize(1) << piece_class) > kLargest) {
+    if ((std::uint64_t(1) << piece_class) > kLargest) {
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = type;
@@ -1895,8 +1789,8 @@ bool VulkanGsRenderer::TryImageMemory(const VkMemoryRequirements& req, std::uint
         image_blocks_.push_back(block);
         image_block_use_[block] = BlockUse{kind, 0};
         ++image_kind_blocks_[kind];
-        const VkDeviceSize piece = VkDeviceSize(1) << piece_class;
-        for (VkDeviceSize at = kBlock; at >= piece; at -= piece) free.emplace_back(block, at - piece);
+        const std::uint64_t piece = std::uint64_t(1) << piece_class;
+        for (std::uint64_t at = kBlock; at >= piece; at -= piece) free.emplace_back(block, at - piece);
     }
     t.memory = free.back().first;
     t.offset = free.back().second;
@@ -1906,7 +1800,7 @@ bool VulkanGsRenderer::TryImageMemory(const VkMemoryRequirements& req, std::uint
     return true;
 }
 
-void VulkanGsRenderer::FreeImageMemory(VkDeviceMemory memory, VkDeviceSize offset, std::uint32_t piece_class,
+void VulkanGsRenderer::FreeImageMemory(VkDeviceMemory memory, std::uint64_t offset, std::uint32_t piece_class,
                                        std::uint32_t type) {
     if (!piece_class) {
         vkFreeMemory(g_.device, memory, nullptr);
@@ -2161,28 +2055,13 @@ bool VulkanGsRenderer::Init(std::string* error) {
     return true;
 }
 
-bool VulkanGsRenderer::DeviceBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer* buffer,
-                                    VkDeviceMemory* memory) {
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = bytes;
-    bci.usage = usage;
-    if (vkCreateBuffer(g_.device, &bci, nullptr, buffer) != VK_SUCCESS) return false;
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(g_.device, *buffer, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = g_.FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(g_.device, &mai, nullptr, memory) != VK_SUCCESS) return false;
-    return vkBindBufferMemory(g_.device, *buffer, *memory, 0) == VK_SUCCESS;
-}
-
 bool VulkanGsRenderer::InitMemory(std::string* error) {
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (!DeviceBuffer(kLocalMemory, usage, &gsmem_, &gsmem_memory_) ||
-        !DeviceBuffer(kLinear, usage, &linear_, &linear_memory_) ||
-        !DeviceBuffer(1024, usage, &clut_, &clut_memory_) ||
-        !DeviceBuffer(4096, usage, &tables_, &tables_memory_)) {
+    const std::uint32_t use = gfx::kUseStorage | gfx::kUseCopyFrom | gfx::kUseCopyTo;
+    gsmem_ = g_.MakeBuffer(kLocalMemory, use, gfx::Memory::kGpu);
+    linear_ = g_.MakeBuffer(kLinear, use, gfx::Memory::kGpu);
+    clut_ = g_.MakeBuffer(1024, use, gfx::Memory::kGpu);
+    tables_ = g_.MakeBuffer(4096, use, gfx::Memory::kGpu);
+    if (!gsmem_ || !linear_ || !clut_ || !tables_) {
         if (error) *error = "no GPU memory for GS local memory";
         return false;
     }
@@ -2195,7 +2074,7 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
             if (error) *error = "no descriptor set for the CLUT";
             return false;
         }
-        const VkDescriptorBufferInfo info{clut_, 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo info{Vk(clut_), 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = clut_set_;
         write.descriptorCount = 1;
@@ -2231,8 +2110,8 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
         if (error) *error = "no descriptor set for GS local memory";
         return false;
     }
-    VkDescriptorBufferInfo infos[4] = {{gsmem_, 0, VK_WHOLE_SIZE}, {linear_, 0, VK_WHOLE_SIZE},
-                                       {clut_, 0, VK_WHOLE_SIZE}, {tables_, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo infos[4] = {{Vk(gsmem_), 0, VK_WHOLE_SIZE}, {Vk(linear_), 0, VK_WHOLE_SIZE},
+                                       {Vk(clut_), 0, VK_WHOLE_SIZE}, {Vk(tables_), 0, VK_WHOLE_SIZE}};
     VkWriteDescriptorSet writes[4] = {};
     for (int i = 0; i < 4; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2380,7 +2259,7 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
     // Local memory starts as zeros, the CPU's copy too; decode.comp's
     // tables copied to their buffer (mode 2), once.
     g_.Record([&](gfx::Commands* cmd) {
-        vkCmdFillBuffer(Vk(cmd), gsmem_, 0, kLocalMemory, 0);
+        cmd->FillBuffer(gsmem_, 0, kLocalMemory, 0);
         DecodeParams params{};
         params.mode = 2;
         vkCmdBindPipeline(Vk(cmd), VK_PIPELINE_BIND_POINT_COMPUTE, decode_pipeline_);
@@ -2815,17 +2694,16 @@ void VulkanGsRenderer::MemoryWrite(std::uint32_t begin, std::uint32_t end, const
     end = std::min<std::uint32_t>(end, std::uint32_t(kLocalMemory / 256));
     if (end <= begin) return;
     Flush();
-    const VkDeviceSize size = VkDeviceSize(end - begin) * 256;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
+    const std::uint64_t size = std::uint64_t(end - begin) * 256;
+    gfx::Buffer buffer = nullptr;
+    std::uint64_t offset = 0;
     void* mapped = Staging(size, &buffer, &offset);
     if (!mapped) return;
     std::memcpy(mapped, bytes, std::size_t(size));
     // (Local memory: read by decodes, swizzles and reloads, never by a draw.)
     RecordBeside(VK_NULL_HANDLE, false, [&](gfx::Commands* cmd) {
         MemoryBarrier(cmd);
-        const VkBufferCopy copy{offset, VkDeviceSize(begin) * 256, size};
-        vkCmdCopyBuffer(Vk(cmd), buffer, gsmem_, 1, &copy);
+        cmd->CopyBuffer(buffer, offset, gsmem_, std::uint64_t(begin) * 256, size);
         g_.Mark(cmd, kProfMemory);
         MemoryBarrier(cmd);
     });
@@ -2863,22 +2741,18 @@ void VulkanGsRenderer::MemoryRead(std::uint32_t begin, std::uint32_t end, std::u
     }
     if (end <= begin) return;
     Flush();
-    const VkDeviceSize size = VkDeviceSize(end - begin) * 256;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const std::uint64_t size = std::uint64_t(end - begin) * 256;
     void* mapped = nullptr;
-    if (!Buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped)) return;
+    const gfx::Buffer buffer = Buffer(size, gfx::kUseCopyTo, &mapped);
+    if (!buffer) return;
     g_.Run([&](gfx::Commands* cmd) {
         MemoryBarrier(cmd);
-        const VkBufferCopy copy{VkDeviceSize(begin) * 256, 0, size};
-        vkCmdCopyBuffer(Vk(cmd), gsmem_, buffer, 1, &copy);
+        cmd->CopyBuffer(gsmem_, std::uint64_t(begin) * 256, buffer, 0, size);
         g_.Mark(cmd, kProfMemory);
         MemoryBarrier(cmd);
     }, "a memory read-back");
     std::memcpy(bytes, mapped, std::size_t(size));
-    vkUnmapMemory(g_.device, memory);
-    vkDestroyBuffer(g_.device, buffer, nullptr);
-    vkFreeMemory(g_.device, memory, nullptr);
+    g_.Destroy(buffer);
 }
 
 bool VulkanGsRenderer::TargetToMemory(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t cols,
@@ -3757,9 +3631,9 @@ VkDescriptorSet VulkanGsRenderer::SetFor(Texture& texture, int sampler) {
 
 void VulkanGsRenderer::Fill(Texture& texture, const std::uint32_t* pixels) {
     Image& t = texture.image;
-    const VkDeviceSize bytes = VkDeviceSize(t.width) * t.height * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
+    const std::uint64_t bytes = std::uint64_t(t.width) * t.height * 4;
+    gfx::Buffer buffer = nullptr;
+    std::uint64_t offset = 0;
     void* mapped = Staging(bytes, &buffer, &offset);
     if (!mapped) return;
     std::memcpy(mapped, pixels, bytes);
@@ -3770,7 +3644,7 @@ void VulkanGsRenderer::Fill(Texture& texture, const std::uint32_t* pixels) {
         copy.bufferOffset = offset;
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {t.width, t.height, 1};
-        vkCmdCopyBufferToImage(Vk(cmd), buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         g_.Mark(cmd, kProfUpload);
         Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
@@ -3798,11 +3672,11 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
     levels = std::min(8u, std::max(1u, levels));
     // Each level's place in `data`.
     std::vector<VkBufferImageCopy> copies;
-    VkDeviceSize at = 0;
+    std::uint64_t at = 0;
     for (std::uint32_t n = 0; n < levels; ++n) {
         const std::uint32_t w = std::max(1u, width >> n), h = std::max(1u, height >> n);
-        const VkDeviceSize size = format == 0 ? VkDeviceSize(w) * h * 4
-                                              : VkDeviceSize((w + 3) / 4) * ((h + 3) / 4) * (format == 1 ? 8 : 16);
+        const std::uint64_t size = format == 0 ? std::uint64_t(w) * h * 4
+                                              : std::uint64_t((w + 3) / 4) * ((h + 3) / 4) * (format == 1 ? 8 : 16);
         if (at + size > bytes) break;
         VkBufferImageCopy copy{};
         copy.bufferOffset = at;
@@ -3826,8 +3700,8 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
         DestroyTexture(texture);
         return false;
     }
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
+    gfx::Buffer buffer = nullptr;
+    std::uint64_t offset = 0;
     void* mapped = Staging(at, &buffer, &offset);
     if (!mapped) {
         DestroyTexture(texture);
@@ -3839,7 +3713,7 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
     g_.Record([&](gfx::Commands* cmd) {
         Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
-        vkCmdCopyBufferToImage(Vk(cmd), buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                std::uint32_t(copies.size()), copies.data());
         g_.Mark(cmd, kProfUpload);
         Transition(cmd, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
@@ -3955,12 +3829,12 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
     const VkDescriptorSet direct =
         decode_image_pipeline_ && (t.usage & VK_IMAGE_USAGE_STORAGE_BIT) ? TextureStorageSet(t) : VK_NULL_HANDLE;
     // (Through the linear buffer otherwise: no level larger than it holds.)
-    if (!direct && VkDeviceSize(d.tw) * d.th * 4 > kLinear) return;
+    if (!direct && std::uint64_t(d.tw) * d.th * 4 > kLinear) return;
     if (direct) {
         RecordBeside(t.image, d.clut != nullptr, [&](gfx::Commands* cmd) {
             MemoryBarrier(cmd);
             if (d.clut) {
-                vkCmdUpdateBuffer(Vk(cmd), clut_, 0, 1024, d.clut);
+                cmd->UpdateBuffer(clut_, 0, 1024, d.clut);
                 MemoryBarrier(cmd);
             }
             drawn_ = DrawState{};
@@ -4004,7 +3878,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
     }
     RecordBeside(t.image, d.clut != nullptr, [&](gfx::Commands* cmd) {
         MemoryBarrier(cmd);
-        if (d.clut) vkCmdUpdateBuffer(Vk(cmd), clut_, 0, 1024, d.clut);
+        if (d.clut) cmd->UpdateBuffer(clut_, 0, 1024, d.clut);
         MemoryBarrier(cmd);
         drawn_ = DrawState{};
         std::uint32_t y = 0;
@@ -4028,7 +3902,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copy.imageOffset = {0, std::int32_t(y), 0};
             copy.imageExtent = {std::min(w, t.width), std::min(h, t.height - y), 1};
-            vkCmdCopyBufferToImage(Vk(cmd), linear_, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            vkCmdCopyBufferToImage(Vk(cmd), Vk(linear_), t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             g_.Mark(cmd, kProfDecode);
             y += h;
             // The next level's decode writes where this copy reads.
@@ -4071,7 +3945,7 @@ void VulkanGsRenderer::ClutRows(const std::uint32_t* clut, std::uint32_t rows) {
             }
             std::uint32_t e = r;
             while (e < 16 && (rows >> e & 1)) ++e;
-            vkCmdUpdateBuffer(Vk(cmd), clut_, VkDeviceSize(r) * 64, VkDeviceSize(e - r) * 64, clut + r * 16);
+            cmd->UpdateBuffer(clut_, std::uint64_t(r) * 64, std::uint64_t(e - r) * 64, clut + r * 16);
             r = e;
         }
         MemoryBarrier(cmd);
@@ -4090,9 +3964,9 @@ void VulkanGsRenderer::UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::u
     Image* t = TargetFor(state);
     if (!t) return;
     const std::uint32_t w = std::min(width, t->width), h = std::min(height, t->height);
-    const VkDeviceSize bytes = VkDeviceSize(w) * h * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
+    const std::uint64_t bytes = std::uint64_t(w) * h * 4;
+    gfx::Buffer buffer = nullptr;
+    std::uint64_t offset = 0;
     void* mapped = Staging(bytes, &buffer, &offset);
     if (!mapped) return;
     for (std::uint32_t y = 0; y < h; ++y)
@@ -4105,7 +3979,7 @@ void VulkanGsRenderer::UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::u
         copy.bufferOffset = offset;
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {w, h, 1};
-        vkCmdCopyBufferToImage(Vk(cmd), buffer, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         g_.Mark(cmd, kProfUpload);
     });
 }
@@ -4125,8 +3999,8 @@ void VulkanGsRenderer::UploadMesh(std::uint64_t key, const void* quads, std::siz
     ReleaseMesh(key);
     Mesh mesh;
     // (the vertices, then the indices, in one place: 256-byte aligned, a storage buffer's offset)
-    const VkDeviceSize vertex_bytes = quad_count * 16, index_at = (vertex_bytes + 255) & ~VkDeviceSize(255);
-    VkDeviceSize offset = 0;
+    const std::uint64_t vertex_bytes = quad_count * 16, index_at = (vertex_bytes + 255) & ~std::uint64_t(255);
+    std::uint64_t offset = 0;
     mesh.block = MeshPlace(index_at + index_count * 4, &offset);
     if (!mesh.block) {
         static int told = 0;
@@ -4136,14 +4010,8 @@ void VulkanGsRenderer::UploadMesh(std::uint64_t key, const void* quads, std::siz
     std::uint8_t* at = static_cast<std::uint8_t*>(mesh.block->mapped) + offset;
     std::memcpy(at, quads, vertex_bytes);
     if (index_count) std::memcpy(at + index_at, indices, index_count * 4);
-    if (g_.d3d11_layer) {
-        // (the layer's host memory is copied to the GPU: these bytes now, and the block not at every submission)
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-        range.memory = mesh.block->memory;
-        range.offset = offset;
-        range.size = index_at + index_count * 4;
-        vkFlushMappedMemoryRanges(g_.device, 1, &range);
-    }
+    // (these bytes now, and the block not at every submission, where the host's memory is copied to the GPU)
+    g_.HostWrote(mesh.block->buffer, offset, index_at + index_count * 4);
     render_census::Mesh(key, quads, quad_count);
     render_census::Add(render_census::kMeshes);
     render_census::Add(render_census::kMeshBytes, vertex_bytes + index_count * 4);
@@ -4200,16 +4068,14 @@ VkDescriptorSet VulkanGsRenderer::MeshSet(VkDescriptorPool* pool) {
     return VK_NULL_HANDLE;
 }
 
-VulkanGsRenderer::MeshBlock* VulkanGsRenderer::MeshPlace(VkDeviceSize bytes, VkDeviceSize* offset) {
-    const VkDeviceSize aligned = (bytes + 255) & ~VkDeviceSize(255);
+VulkanGsRenderer::MeshBlock* VulkanGsRenderer::MeshPlace(std::uint64_t bytes, std::uint64_t* offset) {
+    const std::uint64_t aligned = (bytes + 255) & ~std::uint64_t(255);
     MeshBlock* block = mesh_blocks_.empty() ? nullptr : mesh_blocks_.back();
     if (!block || block->used + aligned > block->size) {
         block = new MeshBlock;
-        block->size = std::max<VkDeviceSize>(VkDeviceSize(32) << 20, aligned);
-        if (!Buffer(block->size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &block->buffer,
-                    &block->memory, &block->mapped)) {
-            if (block->buffer) vkDestroyBuffer(g_.device, block->buffer, nullptr);
-            if (block->memory) vkFreeMemory(g_.device, block->memory, nullptr);
+        block->size = std::max<std::uint64_t>(std::uint64_t(32) << 20, aligned);
+        block->buffer = Buffer(block->size, gfx::kUseStorage | gfx::kUseIndices, &block->mapped);
+        if (!block->buffer) {
             delete block;
             return nullptr;
         }
@@ -4225,8 +4091,7 @@ VulkanGsRenderer::MeshBlock* VulkanGsRenderer::MeshPlace(VkDeviceSize bytes, VkD
 void VulkanGsRenderer::MeshLetGo(MeshBlock* block) {
     if (--block->live || block == mesh_blocks_.back()) return;
     mesh_blocks_.erase(std::find(mesh_blocks_.begin(), mesh_blocks_.end(), block));
-    vkDestroyBuffer(g_.device, block->buffer, nullptr);
-    vkFreeMemory(g_.device, block->memory, nullptr);
+    g_.Destroy(block->buffer);
     delete block;
 }
 
@@ -4254,10 +4119,10 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     // characters' kMeshHeaderMost floats' worth (the descriptor's range; what is written, the header's own).
     // (RenderWare's headers fit the room's range - but a skinned batch's, with its palette)
     const bool large = call.program == kMeshCharacters || (call.program == kMeshRenderWare && call.header_floats > kMeshHeaderFloats);
-    const VkDeviceSize range = large ? kMeshHeaderMost * 4 : kMeshHeaderFloats * 4;
+    const std::uint64_t range = large ? kMeshHeaderMost * 4 : kMeshHeaderFloats * 4;
     const std::size_t floats = std::min<std::size_t>(call.header_floats, range / 4);
-    VkBuffer chunk = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
+    gfx::Buffer chunk = nullptr;
+    std::uint64_t offset = 0;
     void* at = Vertices(range, &chunk, &offset);
     if (!at) return;
     std::memcpy(at, call.header, floats * 4);
@@ -4278,8 +4143,8 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
             if (told++ < 5) std::fprintf(stderr, "[ps2gpu] a mesh draw dropped: no descriptor set (%zu meshes)\n", meshes_.size());
             return;
         }
-        const VkDescriptorBufferInfo vertices{mesh.block->buffer, mesh.vertex_offset, mesh.vertex_bytes};
-        const VkDescriptorBufferInfo head{chunk, 0, range};
+        const VkDescriptorBufferInfo vertices{Vk(mesh.block->buffer), mesh.vertex_offset, mesh.vertex_bytes};
+        const VkDescriptorBufferInfo head{Vk(chunk), 0, range};
         VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         writes[0].dstSet = set;
         writes[0].dstBinding = 0;
@@ -4422,9 +4287,9 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     Flush();
     Image* d = DepthFor(zbp, width, height);
     if (!d) return;
-    const VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
+    const std::uint64_t bytes = std::uint64_t(width) * height * 4;
+    gfx::Buffer buffer = nullptr;
+    std::uint64_t offset = 0;
     void* mapped = Staging(bytes, &buffer, &offset);
     if (!mapped) return;
     float* out = static_cast<float*>(mapped);
@@ -4436,7 +4301,7 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
         copy.bufferOffset = offset;
         copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
         copy.imageExtent = {width, height, 1};
-        vkCmdCopyBufferToImage(Vk(cmd), buffer, d->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyBufferToImage(Vk(cmd), Vk(buffer), d->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         g_.Mark(cmd, kProfUpload);
     });
 }
@@ -4803,9 +4668,9 @@ void VulkanGsRenderer::Flush() {
     const Mesh* mesh = mesh_draw_.mesh;      // (DrawMesh's: its mesh, not pending_)
     if (pending_.empty() && !mesh) return;
     const render_census::Timed timed(render_census::kRenderer, state_.part);
-    const VkDeviceSize bytes = pending_.size() * sizeof(PackedVertex);
-    VkBuffer vertex_buffer = VK_NULL_HANDLE;
-    VkDeviceSize vertex_offset = 0;
+    const std::uint64_t bytes = pending_.size() * sizeof(PackedVertex);
+    gfx::Buffer vertex_buffer = nullptr;
+    std::uint64_t vertex_offset = 0;
     if (!mesh) {
         void* vertex_data = Vertices(bytes, &vertex_buffer, &vertex_offset);
         if (!vertex_data) {
@@ -4826,12 +4691,12 @@ void VulkanGsRenderer::Flush() {
     // all its vertices (stride 0). Elsewhere nothing reads them: the
     // vertices' own buffer stands in (stride 0), bound with them once a
     // chunk of the ring as before.
-    VkBuffer range_buffer = vertex_buffer;      // (stride 0: one for all)
-    VkDeviceSize range_offset = 0;
+    gfx::Buffer range_buffer = vertex_buffer;   // (stride 0: one for all)
+    std::uint64_t range_offset = 0;
     const bool ranges_read = !mesh && state_.textured && t->scale > 1;
     const bool own_ranges = ranges_read && !ranges_.empty() && ranges_.size() == pending_.size();
     if (own_ranges) {
-        const VkDeviceSize range_bytes = ranges_.size() * sizeof(VertexRange);
+        const std::uint64_t range_bytes = ranges_.size() * sizeof(VertexRange);
         void* range_data = Vertices(range_bytes, &range_buffer, &range_offset);
         if (!range_data) {
             pending_.clear();
@@ -4842,7 +4707,7 @@ void VulkanGsRenderer::Flush() {
     } else if (ranges_read) {
         if (!no_range_) {
             void* mapped = nullptr;
-            if (Buffer(sizeof kNoRange, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &no_range_, &no_range_memory_, &mapped))
+            if ((no_range_ = Buffer(sizeof kNoRange, gfx::kUseVertices, &mapped)))
                 std::memcpy(mapped, &kNoRange, sizeof kNoRange);
         }
         range_buffer = no_range_ ? no_range_ : vertex_buffer;     // (none made: the vertices' own stands in)
@@ -5282,33 +5147,31 @@ void VulkanGsRenderer::Flush() {
             std::uint32_t first = 0;
             if (mesh) {
                 // The mesh's vertices and header (set 3), its triangles by index.
-                d.vertices = d.ranges = VK_NULL_HANDLE;
+                d.vertices = d.ranges = nullptr;
                 vkCmdBindDescriptorSets(Vk(cmd), VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 3, 1, &mesh_draw_.set, 1,
                                         &mesh_draw_.offset);
                 if (mesh_draw_.judged)
                     ;
                 else if (mesh_draw_.indices)
-                    vkCmdBindIndexBuffer(Vk(cmd), mesh_draw_.indices, mesh_draw_.index_offset, VK_INDEX_TYPE_UINT32);
+                    cmd->BindIndices(mesh_draw_.indices, mesh_draw_.index_offset);
                 else
-                    vkCmdBindIndexBuffer(Vk(cmd), mesh->block->buffer, mesh->index_offset, VK_INDEX_TYPE_UINT32);
+                    cmd->BindIndices(mesh->block->buffer, mesh->index_offset);
             } else if (!own_ranges) {
                 if (d.vertices != vertex_buffer || d.ranges != range_buffer) {
                     d.vertices = vertex_buffer;
                     d.ranges = range_buffer;
-                    const VkBuffer buffers[2] = {vertex_buffer, range_buffer};
-                    const VkDeviceSize offsets[2] = {0, 0};
-                    const VkDeviceSize strides[2] = {sizeof(PackedVertex), 0};
-                    if (baked) vkCmdBindVertexBuffers(Vk(cmd), 0, 2, buffers, offsets);
-                    else vkCmdBindVertexBuffers2(Vk(cmd), 0, 2, buffers, offsets, nullptr, strides);
+                    const gfx::Buffer buffers[2] = {vertex_buffer, range_buffer};
+                    const std::uint64_t offsets[2] = {0, 0};
+                    const std::uint64_t strides[2] = {sizeof(PackedVertex), 0};
+                    cmd->BindVertexBuffers(2, buffers, offsets, baked ? nullptr : strides);
                 }
                 first = std::uint32_t(vertex_offset / sizeof(PackedVertex));
             } else {
-                d.vertices = d.ranges = VK_NULL_HANDLE;
-                const VkBuffer buffers[2] = {vertex_buffer, range_buffer};
-                const VkDeviceSize offsets[2] = {vertex_offset, range_offset};
-                const VkDeviceSize strides[2] = {sizeof(PackedVertex), sizeof(VertexRange)};
-                if (baked) vkCmdBindVertexBuffers(Vk(cmd), 0, 2, buffers, offsets);
-                else vkCmdBindVertexBuffers2(Vk(cmd), 0, 2, buffers, offsets, nullptr, strides);
+                d.vertices = d.ranges = nullptr;
+                const gfx::Buffer buffers[2] = {vertex_buffer, range_buffer};
+                const std::uint64_t offsets[2] = {vertex_offset, range_offset};
+                const std::uint64_t strides[2] = {sizeof(PackedVertex), sizeof(VertexRange)};
+                cmd->BindVertexBuffers(2, buffers, offsets, baked ? nullptr : strides);
             }
             // PABE splits each pass again: blended where As >= 0x80 (the shader's
             // pabe 1), not blended below (pabe 2, the pipeline without blending).
@@ -5390,18 +5253,17 @@ bool VulkanGsRenderer::ReadDepth(std::uint32_t zbp, std::uint32_t width, std::ui
     auto found = depths_.find(Key{zbp, width, height});
     if (found == depths_.end()) return false;
     Image& d = found->second;
-    const VkDeviceSize bytes = VkDeviceSize(d.pw()) * d.ph() * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const std::uint64_t bytes = std::uint64_t(d.pw()) * d.ph() * 4;
     void* mapped = nullptr;
-    if (!Buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped)) return false;
+    const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
+    if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
         Transition(cmd, d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
         copy.imageExtent = {d.pw(), d.ph(), 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vkCmdCopyImageToBuffer(Vk(cmd), d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
         g_.Mark(cmd, kProfReadback);
     }, "a depth read-back");
     // Back to the GS's Z, a GS pixel each (the middle of each square).
@@ -5411,33 +5273,28 @@ bool VulkanGsRenderer::ReadDepth(std::uint32_t zbp, std::uint32_t width, std::ui
         for (std::uint32_t x = 0; x < width; ++x)
             (*z)[std::size_t(y) * width + x] =
                 ZOfDepth(in[std::size_t(y * d.scale + d.scale / 2) * d.pw() + x * d.scale + d.scale / 2]);
-    vkUnmapMemory(g_.device, memory);
-    vkDestroyBuffer(g_.device, buffer, nullptr);
-    vkFreeMemory(g_.device, memory, nullptr);
+    g_.Destroy(buffer);
     return true;
 }
 
 bool VulkanGsRenderer::ReadImage(Image& t, std::vector<std::uint32_t>* pixels) {
     Flush();
-    const VkDeviceSize bytes = VkDeviceSize(t.width) * t.height * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const std::uint64_t bytes = std::uint64_t(t.width) * t.height * 4;
     void* mapped = nullptr;
-    if (!Buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped)) return false;
+    const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
+    if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
         Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {t.width, t.height, 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
         g_.Mark(cmd, kProfReadback);
     }, "a texture read-back");
     pixels->assign(std::size_t(t.width) * t.height, 0);
     std::memcpy(pixels->data(), mapped, bytes);
-    vkUnmapMemory(g_.device, memory);
-    vkDestroyBuffer(g_.device, buffer, nullptr);
-    vkFreeMemory(g_.device, memory, nullptr);
+    g_.Destroy(buffer);
     return true;
 }
 
@@ -5457,27 +5314,24 @@ bool VulkanGsRenderer::ReadTargetFull(std::uint32_t fbp, std::uint32_t fbw, std:
     auto found = targets_.find(Key{fbp, fbw, psm});
     if (found == targets_.end()) return false;
     Image& t = found->second;
-    const VkDeviceSize bytes = VkDeviceSize(t.pw()) * t.ph() * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const std::uint64_t bytes = std::uint64_t(t.pw()) * t.ph() * 4;
     void* mapped = nullptr;
-    if (!Buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped)) return false;
+    const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
+    if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
         Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {t.pw(), t.ph(), 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
         g_.Mark(cmd, kProfReadback);
     }, "a target read-back");
     const std::uint32_t* from = static_cast<const std::uint32_t*>(mapped);
     pixels->assign(from, from + std::size_t(t.pw()) * t.ph());
     *width = t.pw();
     *height = t.ph();
-    vkUnmapMemory(g_.device, memory);
-    vkDestroyBuffer(g_.device, buffer, nullptr);
-    vkFreeMemory(g_.device, memory, nullptr);
+    g_.Destroy(buffer);
     return true;
 }
 
@@ -5487,18 +5341,17 @@ bool VulkanGsRenderer::ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uin
     auto found = targets_.find(Key{fbp, fbw, psm});
     if (found == targets_.end()) return false;
     Image& t = found->second;
-    const VkDeviceSize bytes = VkDeviceSize(t.pw()) * t.ph() * 4;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const std::uint64_t bytes = std::uint64_t(t.pw()) * t.ph() * 4;
     void* mapped = nullptr;
-    if (!Buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory, &mapped)) return false;
+    const gfx::Buffer buffer = Buffer(bytes, gfx::kUseCopyTo, &mapped);
+    if (!buffer) return false;
     g_.Run([&](gfx::Commands* cmd) {
         Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {t.pw(), t.ph(), 1};
-        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vkCmdCopyImageToBuffer(Vk(cmd), t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Vk(buffer), 1, &copy);
         g_.Mark(cmd, kProfReadback);
     }, "a target read-back");
     pixels->assign(std::size_t(t.width) * t.height, 0);
@@ -5510,9 +5363,7 @@ bool VulkanGsRenderer::ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uin
     }
     *width = t.width;
     *height = t.height;
-    vkUnmapMemory(g_.device, memory);
-    vkDestroyBuffer(g_.device, buffer, nullptr);
-    vkFreeMemory(g_.device, memory, nullptr);
+    g_.Destroy(buffer);
     return true;
 }
 
@@ -5545,18 +5396,10 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     image_pieces_.clear();
     image_block_use_.clear();
     image_kind_blocks_.clear();
-    for (const auto& [buffer, staged] : staging_live_) staging_free_.push_back(staged);     // (handed out still)
-    staging_live_.clear();
-    for (const Staged& staged : staging_free_) {
-        vkUnmapMemory(g_.device, staged.memory);
-        vkDestroyBuffer(g_.device, staged.buffer, nullptr);
-        vkFreeMemory(g_.device, staged.memory, nullptr);
-    }
     for (VertexRing* rings : {vertex_rings_, staging_rings_})
         for (int slot = 0; slot < VulkanGpu::kSlots; ++slot)
         for (VertexChunk& chunk : rings[slot].chunks) {
-            vkDestroyBuffer(g_.device, chunk.buffer, nullptr);
-            vkFreeMemory(g_.device, chunk.memory, nullptr);
+            g_.Destroy(chunk.buffer);
         }
     for (auto& [key, pipeline] : pipelines_) vkDestroyPipeline(g_.device, pipeline, nullptr);
     for (auto& [key, pipeline] : baked_pipelines_) vkDestroyPipeline(g_.device, pipeline, nullptr);
@@ -5570,8 +5413,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     if (clut_set_layout_) vkDestroyDescriptorSetLayout(g_.device, clut_set_layout_, nullptr);
     if (mesh_set_layout_) vkDestroyDescriptorSetLayout(g_.device, mesh_set_layout_, nullptr);
     for (MeshBlock* block : mesh_blocks_) {
-        vkDestroyBuffer(g_.device, block->buffer, nullptr);
-        vkFreeMemory(g_.device, block->memory, nullptr);
+        g_.Destroy(block->buffer);
         delete block;
     }
     for (VkDescriptorPool pool : mesh_pools_) vkDestroyDescriptorPool(g_.device, pool, nullptr);
@@ -5617,12 +5459,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     if (swizzle_) vkDestroyShaderModule(g_.device, swizzle_, nullptr);
     if (decode_pipeline_) vkDestroyPipeline(g_.device, decode_pipeline_, nullptr);
     if (decode_) vkDestroyShaderModule(g_.device, decode_, nullptr);
-    for (auto [buffer, memory] : {std::pair{gsmem_, gsmem_memory_}, std::pair{linear_, linear_memory_},
-                                  std::pair{clut_, clut_memory_}, std::pair{tables_, tables_memory_},
-                                  std::pair{no_range_, no_range_memory_}}) {
-        if (buffer) vkDestroyBuffer(g_.device, buffer, nullptr);
-        if (memory) vkFreeMemory(g_.device, memory, nullptr);
-    }
+    for (gfx::Buffer buffer : {gsmem_, linear_, clut_, tables_, no_range_}) g_.Destroy(buffer);
 }
 
 }  // namespace
