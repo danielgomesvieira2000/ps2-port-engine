@@ -1779,6 +1779,8 @@ def main(argv=None) -> int:
                         help="check just this function (hex address); repeatable")
     parser.add_argument("--emit", action="store_true",
                         help="write the port's list of verified decompiled functions")
+    parser.add_argument("--add", action="store_true",
+                        help="with --file or --only: take these outcomes into the kept ones and the port's list, nothing else checked")
     parser.add_argument("--cases", type=int, default=CASES,
                         help="native cases per function (default %(default)s)")
     parser.add_argument("--jobs", type=int, default=6,
@@ -1960,6 +1962,14 @@ def main(argv=None) -> int:
             json.dump(report, handle, indent=1)
         import shutil
         shutil.rmtree(work, ignore_errors=True)
+    if args.add and not args.sources:
+        kept = os.path.join(game.path(game.build), "decomp_outcomes.json")
+        with open(kept, encoding="utf-8") as handle:
+            outcomes = json.load(handle)
+        outcomes.update(report)
+        with open(kept, "w", encoding="utf-8") as handle:
+            json.dump(outcomes, handle, indent=1)
+        print("wrote %s" % write_verified(game, sorted(int(x, 16) for x, o in outcomes.items() if o["decompiled"])))
     if args.only or args.file or args.sources:
         return 0 if len(verified) == len(declared) else 1
     import shutil
