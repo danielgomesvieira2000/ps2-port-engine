@@ -1438,6 +1438,15 @@ void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height) {
     g_movie_height = h;
 }
 
+void SetFittedPicture(const std::vector<u32>& pixels, u32 width, u32 height) {
+    if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    g_movie_picture = pixels;
+    g_page_over = false;
+    g_movie_width = width;
+    g_movie_height = height;
+}
+
 void ClearMoviePicture() {
     std::lock_guard<std::mutex> lock(g_movie_mutex);
     g_movie_picture.clear();

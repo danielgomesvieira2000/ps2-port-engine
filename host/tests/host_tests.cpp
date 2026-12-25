@@ -41,6 +41,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/vif.h"
 #include "ps2host/path3.h"
+#include "ps2host/picture_fit.h"
 #include "ps2host/texture_pack.h"
 #include "ps2host/vu.h"
 #include "ps2host/vu_core.h"
@@ -64,6 +65,45 @@ void Check(bool ok, const char* what) {
         std::printf("FAIL: %s\n", what);
         ++g_failures;
     }
+}
+
+/* A film on a picture (picture_fit.h): the same scale both ways for every film and picture shape, whatever is cut or kept. */
+void FilmsAreNeverStretched() {
+    struct Film { double w, h, pixel; ps2host::FitBox box, keep; };
+    const Film films[] = {
+        {512, 320, 1.25, {0, 0, 512, 320}, {}}, {512, 320, 1.25, {0, 0, 512, 319}, {}}, {512, 368, 1.25, {0, 4, 512, 364}, {}},
+        {512, 448, 1.25, {0, 74, 512, 374}, {}}, {512, 448, 7.0 / 6, {0, 0, 512, 448}, {}}, {512, 416, 7.0 / 6, {0, 0, 512, 416}, {}},
+        {512, 320, 1.25, {0, 0, 512, 320}, {56, 10, 446, 310}}, {512, 448, 7.0 / 6, {0, 0, 512, 448}, {20, 20, 500, 440}},
+        {1920, 1080, 1, {0, 0, 1920, 1080}, {}}, {640, 480, 1, {0, 0, 640, 480}, {}}, {1080, 1920, 1, {0, 0, 1080, 1920}, {}},
+        {3840, 1600, 1, {0, 0, 3840, 1600}, {}}, {17, 5, 1, {0, 0, 17, 5}, {}}};
+    const double shapes[] = {0.25, 0.5, 9.0 / 16, 1, 1.2, 1.25, 4.0 / 3, 1.5, 1.6, 16.0 / 9, 2, 21.0 / 9, 2.39, 3, 32.0 / 9, 5, 12};
+    bool even = true, inside = true, full = true, half = true, kept = true, middle = true;
+    for (const Film& f : films)
+        for (const double shape : shapes) {
+            const ps2host::PictureFit fit = ps2host::FitPicture(f.box, f.pixel, shape, f.keep);
+            const auto &a = fit.from, &b = fit.to;
+            even = even && std::abs(ps2host::ShownPixel(fit, shape) / f.pixel - 1) < 1e-9;
+            inside = inside && a.x0 >= f.box.x0 - 1e-9 && a.x1 <= f.box.x1 + 1e-9 && a.y0 >= f.box.y0 - 1e-9 && a.y1 <= f.box.y1 + 1e-9 &&
+                     b.x0 >= -1e-9 && b.x1 <= 1 + 1e-9 && b.y0 >= -1e-9 && b.y1 <= 1 + 1e-9;
+            half = half && a.Width() > f.box.Width() * 0.4999 && a.Height() > f.box.Height() * 0.4999;
+            // (one way is always filled; both, unless more than half would go or something is kept)
+            const bool across = b.Width() > 1 - 1e-9, down = b.Height() > 1 - 1e-9;
+            const double own = f.box.Width() * f.pixel / f.box.Height(), apart = own > shape ? own / shape : shape / own;
+            full = full && (across || down) && ((across && down) || apart > 2 - 1e-9 || f.keep.Width() > 0);
+            if (f.keep.Width() > 0)
+                kept = kept && a.x0 <= f.keep.x0 + 1e-9 && a.x1 >= f.keep.x1 - 1e-9 && a.y0 <= f.keep.y0 + 1e-9 && a.y1 >= f.keep.y1 - 1e-9;
+            else
+                middle = middle && std::abs(a.x0 + a.x1 - f.box.x0 - f.box.x1) < 1e-6 && std::abs(a.y0 + a.y1 - f.box.y0 - f.box.y1) < 1e-6;
+        }
+    Check(even, "a film's pixel keeps its shape at every picture shape");
+    Check(inside, "a film's part is in the film, its place in the picture");
+    Check(full, "a film fills the picture");
+    Check(half, "no more than half of a film is cut");
+    Check(kept, "what must be seen of a film is");
+    Check(middle, "a film's middle is seen");
+    const ps2host::PictureFit same = ps2host::FitPicture({0, 0, 512, 448}, 7.0 / 6, 4.0 / 3);
+    Check(std::abs(same.from.x0) < 1e-9 && std::abs(same.from.x1 - 512) < 1e-9 && std::abs(same.from.y1 - 448) < 1e-9 && same.to.x0 < 1e-9,
+          "a film of the picture's shape is shown whole");
 }
 
 void MirrorsReachTheSameRam() {
@@ -2822,6 +2862,7 @@ int main(int argc, char** argv) {
     BindingsKeepAndSwap();
     CustomSongsScanAndName();
     HudAnchorsAndPlaces();
+    FilmsAreNeverStretched();
     LibnetSendsDatagrams();
     OverlaysRunWhatIsLoaded();
     CallsByName();

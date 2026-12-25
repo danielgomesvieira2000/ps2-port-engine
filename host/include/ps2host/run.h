@@ -569,6 +569,9 @@ void SetWindowBadge(const std::string& text);
    until ClearMoviePicture. MoviePicture gives it as it is shown (the
    presenters' and the frame dumps'), false when there is none. */
 void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height);
+/* The same, by a port that has cut the film to the picture's shape itself (picture_fit.h): shown over the whole picture as
+   it is, no black added. (Its pixels need not be square.) */
+void SetFittedPicture(const std::vector<u32>& pixels, u32 width, u32 height);
 void ClearMoviePicture();
 bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height);
 /* A page of a port's own over the game's picture, which goes on being drawn
