@@ -1618,7 +1618,14 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
     mc.program = rw ? ps2gpu::GsRenderer::kMeshRenderWare : ps2gpu::GsRenderer::kMeshCharacters;
     mc.header = header.data();
     mc.header_floats = header.size();
-    if (indices || !(n.words[0] & scene::kPayloadMeshIndices)) {       // (else the mesh's own)
+    if (n.words[0] & scene::kPayloadJudged) {
+        // (gs_mesh_chars.vert's misc.z)
+        u32 z;
+        std::memcpy(&z, &header[misc * 4 + 2], 4);
+        z |= 1u << 17 | (n.words[0] & scene::kPayloadJudgedMore ? 1u << 18 : 0);
+        std::memcpy(&header[misc * 4 + 2], &z, 4);
+        mc.judged = 3;
+    } else if (indices || !(n.words[0] & scene::kPayloadMeshIndices)) {       // (else the mesh's own)
         mc.indices = n.words + 7 + quads * 4;
         mc.index_count = indices;
     }
@@ -3077,9 +3084,73 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
     return true;
 }
 
+/* The part of a pass's own buffer its triangles reach, a pixel around it, as SCISSOR's fields (x0, x1, y0, y1), of the
+   shadows' pass alone (0x00395240, 0x003954D0): its buffer cleared to grey, the volumes' faces added and taken, 0x40 added
+   and 0xC0 taken over all of it, and what is left - nothing, where no face was - taken from the picture. Outside the reach
+   that leaves the picture's colour as it is and its alpha 0, which is all that is then done there (DrawPass;
+   docs/native/RENDERER.md 19). False: not that pass to the letter, or a payload not whole. */
+bool PassReach(const gs::Gs::NativeCall& call, std::int32_t reach[4]) {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_SHADOW_REACH");
+        return e && *e && *e != '0';
+    }();
+    if (!on || !call.words[1] || (call.texa & 0xFF)) return false;
+    static constexpr u32 kColours[3] = {0x808080, 0x404040, 0xC0C0C0};      // (the buffer's sprites, in turn)
+    u32 sprites = 0;
+    bool down = false;
+    float low[2] = {1e30f, 1e30f}, high[2] = {-1e30f, -1e30f};
+    u32 at = scene::kPassHead;
+    for (u32 d = 0; d < call.words[5]; ++d) {
+        scene::PassDraw draw;
+        if (at + scene::kPassDrawWords > call.count) return false;
+        std::memcpy(&draw, call.words + at, sizeof draw);
+        at += scene::kPassDrawWords;
+        if (at + draw.vertices * scene::kVertexWords > call.count) return false;
+        // (nothing after it is put down; every draw blended as its place asks, by what the packet itself says)
+        const u32 type = draw.prim & 7;
+        const bool own = (draw.set >> scene::kPassFrame & 1) && Bits(draw.value[scene::kPassFrame], 0, 9) == call.words[1] - 1;
+        const u32 blend = u32(draw.value[scene::kPassAlpha] & 0xFF);
+        if (down || !(draw.set >> scene::kPassFrame & 1) || (type != 3 && (type != 6 || draw.vertices != 2))) return false;
+        if (!own) {
+            const u64 tex0 = draw.value[scene::kPassTex0];
+            // (a decal with the texel's alpha, of 16 bits: 0 where the buffer is black)
+            if (type != 6 || sprites != 3 || (draw.prim & 0x50) != 0x50 || blend != 0x62 || (Bits(tex0, 20, 6) != 0x0A) ||
+                Bits(tex0, 34, 3) != 3)
+                return false;
+            down = true;
+        } else if (draw.prim & 0x10) {
+            return false;
+        } else if (type == 6) {
+            if (sprites == 3 || (call.words[at + 2] & 0xFFFFFF) != kColours[sprites] ||
+                (sprites && (!(draw.prim & 0x40) || blend != (sprites == 1 ? 0x68u : 0xA1u))))
+                return false;
+            ++sprites;
+        }
+        if (type == 3)
+            for (u32 v = 0; v < draw.vertices; ++v) {
+                const u32 xy = call.words[at + v * scene::kVertexWords];
+                const float p[2] = {(float(xy & 0xFFFF) - float(call.ofx)) / 16.0f, (float(xy >> 16) - float(call.ofy)) / 16.0f};
+                for (int k = 0; k < 2; ++k) low[k] = std::min(low[k], p[k]), high[k] = std::max(high[k], p[k]);
+            }
+        at += draw.vertices * scene::kVertexWords;
+    }
+    if (!down) return false;
+    if (low[0] > high[0]) {                 // (no volume: nothing of the buffer is of use)
+        reach[0] = reach[2] = 1, reach[1] = reach[3] = 0;
+        return true;
+    }
+    for (int k = 0; k < 2; ++k) {
+        reach[k * 2] = std::max(0, std::int32_t(std::floor(std::clamp(low[k], -4096.0f, 4096.0f))) - 1);
+        reach[k * 2 + 1] = std::min(2047, std::int32_t(std::ceil(std::clamp(high[k], -4096.0f, 4096.0f))) + 1);
+    }
+    return true;
+}
+
 /* A pass (scene_2d.h): its draws in turn, each in the registers' context with
    what the packet says in place. */
 bool DrawPass(const gs::Gs::NativeCall& call) {
+    std::int32_t reach[4];
+    const bool within = PassReach(call, reach);
     u32 at = scene::kPassHead;
     struct Own {                        // (its registers name a place in memory: no draw before or after is this state's)
         explicit Own(u32 word) { if (word) g_own_buffer = word - 1, ++g_mutations; }
@@ -3099,8 +3170,45 @@ bool DrawPass(const gs::Gs::NativeCall& call) {
                                                     &context.fba, &context.frame, &context.zbuf};
         for (u32 i = 0; i < scene::kPassRegisters; ++i)
             if (draw.set >> i & 1) *fields[i] = draw.value[i];
-        ++generation;
         const u32 type = draw.prim & 7, each = type == 6 || type == 1 ? 2 : 3;
+        if (within) {
+            // (the buffer put down: around the reach its alpha alone, 0, by the same sprite)
+            if (Bits(context.frame, 0, 9) != call.words[1] - 1) {
+                const u64 whole = context.scissor, frame = context.frame;
+                const std::int32_t sx0 = std::int32_t(Bits(whole, 0, 11)), sx1 = std::int32_t(Bits(whole, 16, 11));
+                const std::int32_t sy0 = std::int32_t(Bits(whole, 32, 11)), sy1 = std::int32_t(Bits(whole, 48, 11));
+                const bool none = reach[0] > reach[1] || reach[2] > reach[3];
+                const std::int32_t top = none ? sy1 + 1 : std::clamp(reach[2], sy0, sy1 + 1);
+                const std::int32_t bottom = none ? sy1 : std::clamp(reach[3], sy0 - 1, sy1);
+                const std::int32_t around[4][4] = {{sx0, sx1, sy0, top - 1}, {sx0, sx1, bottom + 1, sy1},
+                                                   {sx0, reach[0] - 1, top, bottom}, {reach[1] + 1, sx1, top, bottom}};
+                context.frame |= u64(0x00FFFFFF) << 32;
+                for (const auto& r : around) {
+                    const std::int32_t x0 = std::max(r[0], sx0), x1 = std::min(r[1], sx1);
+                    if (x0 > x1 || r[2] > r[3]) continue;
+                    context.scissor = u64(x0) | u64(x1) << 16 | u64(r[2]) << 32 | u64(r[3]) << 48;
+                    gs::Vertex v[2];
+                    for (u32 k = 0; k < 2; ++k) {
+                        v[k] = VertexOf(call, call.words + at + k * scene::kVertexWords);
+                        v[k].r = v[k].g = v[k].b = v[k].a = 0;
+                    }
+                    ++generation;
+                    OnDraw(gs::Gs::DrawCall{draw.prim & ~0x50u, &context, call.texa, v, 2, call.fogcol, call.pabe,
+                                            ~0ull - (u64(1) << 61) - generation});
+                }
+                context.scissor = whole, context.frame = frame;
+            }
+            const std::int32_t x0 = std::max(reach[0], std::int32_t(Bits(context.scissor, 0, 11)));
+            const std::int32_t x1 = std::min(reach[1], std::int32_t(Bits(context.scissor, 16, 11)));
+            const std::int32_t y0 = std::max(reach[2], std::int32_t(Bits(context.scissor, 32, 11)));
+            const std::int32_t y1 = std::min(reach[3], std::int32_t(Bits(context.scissor, 48, 11)));
+            if (x0 > x1 || y0 > y1) {                   // (nothing of it in the picture)
+                at += draw.vertices * scene::kVertexWords;
+                continue;
+            }
+            context.scissor = u64(x0) | u64(x1) << 16 | u64(y0) << 32 | u64(y1) << 48;
+        }
+        ++generation;
         for (u32 i = 0; i + each <= draw.vertices; i += each) {
             gs::Vertex v[3];
             for (u32 k = 0; k < each; ++k) v[k] = VertexOf(call, call.words + at + (i + k) * scene::kVertexWords);
@@ -3228,7 +3336,8 @@ bool OnNative(const gs::Gs::NativeCall& given) {
                 nv.meshes[key].assign(call.words + kNativeHead, call.words + kNativeHead + 2 + quads * 4 + indices);
         }
     }
-    if (g_native_verify && !(flags & 0x100) && !triangles_given) {
+    const bool judged = (flags & (scene::kPayloadJudged | scene::kPayloadClipped)) != 0;
+    if (g_native_verify && !(flags & 0x100) && !triangles_given && !judged) {
         // (the VU's rounding: toward zero)
         const unsigned mode = _MM_GET_ROUNDING_MODE();
         _MM_SET_ROUNDING_MODE(_MM_ROUND_TOWARD_ZERO);
@@ -3274,6 +3383,25 @@ bool OnNative(const gs::Gs::NativeCall& given) {
             }
             OnDraw(gs::Gs::DrawCall{call.prim, drawn_in, call.texa, t, 3, drawn_fogcol, call.pabe, ~0ull - ++generation});
         }
+        return true;
+    }
+    if (judged && !draw.drawn) {
+        // (its triangles chosen on the CPU after all: payloads as of a mesh cut there)
+        auto found = TheVerify().meshes.find(key);
+        if (found == TheVerify().meshes.end() || !scene::g_judged_on_cpu) return false;
+        const std::vector<u32>& held = found->second;
+        const bool chars = (flags & 0x100) != 0;
+        static std::vector<u32> quads;          // (a room's copy has its upload's two counts before them, its indices after)
+        if (chars) quads = held;
+        else quads.assign(held.begin() + 2, held.begin() + 2 + std::size_t(held[0]) * 4);
+        gs::Gs::NativeCall one = given;
+        scene::g_judged_on_cpu(given.words, given.count, quads, [&](const u32* words, u32 count) {
+            one.words = words, one.count = count, one.prim = u64(words[3]) | u64(words[4]) << 32;
+            OnNative(one);
+        });
+        static u64 made = 0;
+        if (++made % 10000 == 1)
+            std::fprintf(stderr, "[gpu] judged draws: %llu declined, their triangles chosen on the CPU\n", (unsigned long long)made);
         return true;
     }
     if (no_packet && (flags & 0x200) && !draw.drawn) {

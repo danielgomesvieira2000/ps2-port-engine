@@ -81,7 +81,96 @@ float Dot(int r, vec4 p, int lane) {
                    Mul(header.row[r + 2][lane], p.z)), header.row[r + 3][lane]);
 }
 
+#ifndef ENHANCED
+// A triangle across the guard band, clipped here as the microcode's clipper clips it (0x0538; games/re_outbreak2/port/
+// vu_native_room.cpp's ClipTriangle, its CPU twin): the six planes in turn, then a fan. Its vertices are named by an index
+// past the mesh's own: kClipped, and so many for each triangle - a strip's place, a vertex with the two before it - as the
+// polygon can have (the port leaves out the fan's triangles there cannot be). The port finds the triangles; one draw has
+// both, in the program's order.
+#include "gs_mesh_judge.glsl"
+
+const int kClipped = 1 << 22;           // (ps2host/scene_draw.h's kClippedIndex; an index may be 2^24 - 1 on every device)
+const uint kClippedCorners = 21u;       // (seven triangles: nine corners at most, three and one more a plane)
+const int kMostCorners = 9;
+struct Corner {
+    vec4 g, c;                          // its guard place, its colour (the RGBA's integers, as floats)
+    vec3 t;                             // its texture coordinates before Q
+};
+
+ivec4 ColourOf(vec4 p, vec4 nrm, vec4 col);
+void Show(vec4 cp, float q, vec3 stq, uvec4 rgba, float fog);
+
+vec4 GuardPlace(vec4 p) { return vec4(Dot(7, p, 0), Dot(7, p, 1), Dot(7, p, 2), Dot(7, p, 3)); }
+
+Corner CornerOf(uint at, vec4 g) {
+    const vec4 p = mesh.quad[at], nrm = mesh.quad[at + 1u], col = mesh.quad[at + 2u], tx = mesh.quad[at + 3u];
+    Corner v;
+    v.g = g;
+    v.t = vec3(Add(Add(Mul(header.row[15].x, tx.x), Mul(header.row[16].x, tx.y)), header.row[17].x),
+               Add(Add(Mul(header.row[15].y, tx.x), Mul(header.row[16].y, tx.y)), header.row[17].y), tx.z);
+    v.c = vec4(ColourOf(p, nrm, col));
+    return v;
+}
+
+// `prev` and `cur` on two sides of a plane: where the edge cuts it (0x0E00).
+Corner Cut(Corner prev, Corner cur, int lane, float s) {
+    const float dp = Sub(prev.g[lane], prev.g.w * s), dc = Sub(cur.g[lane], cur.g.w * s);
+    const float t = abs(Div(dp, Sub(dc, dp)));
+    Corner r;
+    for (int l = 0; l < 4; ++l) {
+        r.g[l] = Add(Mul(Sub(cur.g[l], prev.g[l]), t), prev.g[l]);
+        r.c[l] = Add(Mul(Sub(cur.c[l], prev.c[l]), t), prev.c[l]);
+    }
+    for (int l = 0; l < 3; ++l) r.t[l] = Add(Mul(Sub(cur.t[l], prev.t[l]), t), prev.t[l]);
+    return r;
+}
+
+void Clipped(uint index) {
+    const uint place = index / kClippedCorners, corner = index % kClippedCorners;
+    Nowhere();
+    const uint at = place * 4u;
+    if (at + 12u > uint(mesh.quad.length())) return;
+    Corner from[kMostCorners], to[kMostCorners];
+    int count = 3;
+    for (uint i = 0u; i < 3u; ++i) from[i] = CornerOf(at + 4u * i, GuardPlace(mesh.quad[at + 4u * i]));
+    for (int plane = 0; plane < 6; ++plane) {
+        // -z, +z, -x, +x, -y, +y
+        const int lane = plane < 2 ? 2 : plane < 4 ? 0 : 1;
+        const float s = (plane & 1) == 0 ? -1.0 : 1.0;
+        const uint bit = ((plane & 1) == 0 ? 2u : 1u) << (2 * lane);
+        int made = 0;
+        for (int e = 0; e < count; ++e) {
+            const Corner prev = from[e], cur = from[e + 1 == count ? 0 : e + 1];
+            const bool prev_out = (ClipBits(prev.g) & bit) != 0u, cur_out = (ClipBits(cur.g) & bit) != 0u;
+            if (!prev_out && made < kMostCorners) to[made++] = prev;
+            if (prev_out != cur_out && made < kMostCorners) to[made++] = Cut(prev, cur, lane, s);
+        }
+        count = made;
+        if (count == 0) return;
+        for (int e = 0; e < count; ++e) from[e] = to[e];
+    }
+    const int fan = int(corner) / 3, of = int(corner) % 3;
+    if (fan + 2 >= count) return;
+    const Corner v = from[of == 0 ? 0 : fan + of];
+    // through rows 11-14 to the GS's place
+    vec4 sp;
+    for (int l = 0; l < 4; ++l)
+        sp[l] = Add(Add(Add(Mul(header.row[11][l], v.g.x), Mul(header.row[12][l], v.g.y)), Mul(header.row[13][l], v.g.z)),
+                    Mul(header.row[14][l], v.g.w));
+    const float q = Recip(sp.w);
+    const uvec4 rgba = uvec4(ivec4(min(v.c.xyz, vec3(128.0)), v.c.w)) & 0xFFu;
+    const float fog = max(min(Mul(Mul(Sub(header.row[2].x, sp.w), header.row[2].y), 255.0), 255.0), 0.0);
+    Show(sp, q, vec3(Mul(v.t.x, q), Mul(v.t.y, q), Mul(v.t.z, q)), rgba, fog);
+}
+#endif
+
 void main() {
+#ifndef ENHANCED
+    if (gl_VertexIndex >= kClipped) {
+        Clipped(uint(gl_VertexIndex - kClipped));
+        return;
+    }
+#endif
     if (header.offset.z != 0.0 && gl_VertexIndex < 2) {
         // A kept vertex: as its packet has it (the batch before's, under its own header); never culled by itself.
         const int i = gl_VertexIndex * 3;
@@ -200,3 +289,34 @@ void main() {
     lit_eye = EyeOf(header.row[3], header.row[4], header.row[5], header.row[6]);
 #endif
 }
+
+#ifndef ENHANCED
+// The clipped triangles' vertices, by main's arithmetic.
+ivec4 ColourOf(vec4 p, vec4 nrm, vec4 col) {
+    const float lx = Sub(header.k[4].x, p.x), ly = Sub(header.k[5].x, p.y), lz = Sub(header.k[6].x, p.z);
+    const float rs = Rsqrt(Add(Add(Mul(lx, lx), Mul(ly, ly)), Mul(lz, lz)));
+    const float atten = min(Mul(header.k[1].x, rs), 1.0);
+    const float nx = Mul(lx, rs), ny = Mul(ly, rs), nz = Mul(lz, rs);
+    const float lambert = max(Add(Add(Mul(nx, nrm.x), Mul(ny, nrm.y)), Mul(nz, nrm.z)), 0.0);
+    vec4 c;
+    for (int l = 0; l < 3; ++l) {
+        const float lit = Add(Mul(header.k[2][l], lambert), Mul(header.k[3][l], col[l]));
+        c[l] = Add(Mul(lit, atten), Mul(header.row[0][l], col[l]));
+    }
+    c.w = col.w;
+    for (int l = 0; l < 4; ++l) c[l] = Mul(min(c[l], 128.0), header.row[1][l]);
+    return ivec4(c);
+}
+
+// A vertex as XYZF2 and RGBAQ take it, from its place before the divide.
+void Show(vec4 cp, float q, vec3 stq, uvec4 rgba, float fog) {
+    const uint x = uint(Ftoi(Mul(cp.x, q) * 16.0)) & 0xFFFFu;
+    const uint y = uint(Ftoi(Mul(cp.y, q) * 16.0)) & 0xFFFFu;
+    const uint z = (uint(Ftoi(Mul(cp.z, q) * 16.0)) >> 4) & 0xFFFFFFu;
+    const vec2 position = (vec2(float(x), float(y)) - header.offset.xy) / 16.0;
+    gl_Position = vec4((position + 0.5) / target.size * 2.0 - 1.0, DepthOfZ(z), 1.0);
+    shade = vec4(Unorm8(rgba.r), Unorm8(rgba.g), Unorm8(rgba.b), Unorm8(rgba.a));
+    coordinate = stq;
+    fog_out = Unorm8((uint(Ftoi(fog * 16.0)) >> 4) & 0xFFu);
+}
+#endif

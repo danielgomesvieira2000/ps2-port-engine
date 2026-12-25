@@ -238,6 +238,17 @@ constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
 constexpr std::uint32_t kDepthTop = 0xFF800000u;
 constexpr double kDepthTopAt = 0.4990234375;    // kDepthTop / 2^33
 
+/* A draw that only clears its whole target, first in its pass: made the pass's own clear (its load operation), which a GPU
+   does without touching the pixels. PS2HOST_PASS_CLEARS=1 (docs/native/RENDERER.md 19). */
+bool PassClears() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_PASS_CLEARS");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+std::uint64_t g_pass_clears = 0;
+
 float DepthOfZ(std::uint32_t z) {
     return z < kDepthTop ? float(double(z) / 8589934592.0) : float(kDepthTopAt + double(z - kDepthTop) / 16777216.0);
 }
@@ -872,9 +883,21 @@ private:
     }
     std::uint32_t rule_begin_ = 0, rule_end_ = 0, rule_max_fbw_ = 0;       // SetScaleRule
     void DropImages();
+    bool ClearsAll(const Image& t, VkRect2D* area, VkClearValue* colour, VkClearValue* z);
+    bool open_cut_ = false;                 // (the open pass's area a clear's: pass_limit_, less than its images)
     Image* open_target_ = nullptr;
     Image* open_depth_ = nullptr;
     bool open_msaa_ = false;                // (the open pass draws into their twins)
+    /* Whether the batch's scissor lets it draw past the open pass's area (pass_limit_), in `t`. */
+    bool Reaches(const Image& t) const {
+        const std::int32_t k = std::int32_t(t.scale);
+        const std::int32_t x0 = std::max(0, state_.scissor_x0) * k, y0 = std::max(0, state_.scissor_y0) * k;
+        const std::int32_t x1 = std::min(std::int32_t(t.width), state_.scissor_x1 + 1) * k;
+        const std::int32_t y1 = std::min(std::int32_t(t.height), state_.scissor_y1 + 1) * k;
+        return x0 < pass_limit_.offset.x || y0 < pass_limit_.offset.y ||
+               x1 > pass_limit_.offset.x + std::int32_t(pass_limit_.extent.width) ||
+               y1 > pass_limit_.offset.y + std::int32_t(pass_limit_.extent.height);
+    }
     /* MSAA (SetGpuMsaa): the samples now (1 none); the pair's twins made (false: not this pair - too small,
        no sampled depth, no memory); a stale twin filled again from its image (its own pass, before the
        pass that draws into it); the samples changed - the twins and multisampled pipelines let go. */
@@ -1078,6 +1101,7 @@ private:
         VkBuffer indices = VK_NULL_HANDLE;      // this draw's own (else the mesh's)
         VkDeviceSize index_offset = 0;
         std::uint32_t index_count = 0;
+        std::uint32_t judged = 0;               // so many vertices, no indices (MeshCall::judged)
         bool enhanced = false;                  // (gs_mesh_enhanced.glsl's)
         std::uint32_t alpha_low = 1, alpha_high = 0;    // (its vertices' alpha, for render_census.h; not known)
     };
@@ -4284,7 +4308,12 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
             draw.alpha_low = draw.alpha_high = draw.alpha_low & 0xFF;
         }
     }
-    if (call.indices) {
+    if (call.judged) {
+        // (all its vertices but the two kept and the strips' first two, which end no triangle)
+        const std::uint32_t vertices = std::uint32_t(mesh.vertex_bytes / 80);
+        if (vertices < 5) return;
+        draw.judged = (vertices - 4) * call.judged;
+    } else if (call.indices) {
         if (!call.index_count) return;
         void* idx = Vertices(call.index_count * 4, &draw.indices, &draw.index_offset);
         if (!idx) return;
@@ -4725,6 +4754,48 @@ void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
     }
 }
 
+/* The batch, one of a clear's state (Flush), is one colour and one Z over all its scissor lets it reach - `area`, in the
+   target's own pixels: what it writes, as a pass's clear. Its triangles: rectangles of two, as sprites come (each three corners of the same box), laid side by side or
+   one, that cover the area by its size - none over another. */
+bool VulkanGsRenderer::ClearsAll(const Image& t, VkRect2D* area, VkClearValue* colour, VkClearValue* z) {
+    const std::size_t count = pending_.size();
+    if (!count || count % 6 || count > 6 * 64) return false;
+    const std::int32_t left = std::max(0, state_.scissor_x0), top = std::max(0, state_.scissor_y0);
+    const std::int32_t right = std::min(std::int32_t(t.width), state_.scissor_x1 + 1), bottom = std::min(std::int32_t(t.height), state_.scissor_y1 + 1);
+    if (left >= right || top >= bottom) return false;
+    const std::int32_t k = std::int32_t(t.scale);
+    *area = {{left * k, top * k}, {std::uint32_t((right - left) * k), std::uint32_t((bottom - top) * k)}};
+    const PackedVertex* v = pending_.data();
+    float reached = float(left);            // (the area covered from the left by whole columns, or all by one)
+    for (std::size_t i = 0; i < count; i += 6) {
+        float x0 = v[i].x, x1 = x0, y0 = v[i].y, y1 = y0;
+        for (std::size_t k = 0; k < 6; ++k) {
+            const PackedVertex& p = v[i + k];
+            if (p.r != v[0].r || p.g != v[0].g || p.b != v[0].b || p.a != v[0].a || p.z != v[0].z) return false;
+            x0 = std::min(x0, p.x), x1 = std::max(x1, p.x), y0 = std::min(y0, p.y), y1 = std::max(y1, p.y);
+        }
+        std::uint32_t corners[2] = {};
+        for (std::size_t k = 0; k < 6; ++k) {
+            const PackedVertex& p = v[i + k];
+            if ((p.x != x0 && p.x != x1) || (p.y != y0 && p.y != y1)) return false;
+            corners[k / 3] |= 1u << ((p.x == x1 ? 1 : 0) + (p.y == y1 ? 2 : 0));
+        }
+        // (two halves of one box: three corners each, and all four between them, the diagonal shared)
+        const std::uint32_t both = corners[0] & corners[1];
+        if ((corners[0] | corners[1]) != 0xFu || (both != 0x9u && both != 0x6u)) return false;
+        // (the first row and column of a larger picture: gs.vert's reach, or a rectangle from before 0)
+        const float edge = k > 1 && !GpuEdgeReach() ? -0.5f : 0.0f;
+        if (y0 > float(top) + (top ? -0.5f : edge) || y1 < float(bottom) || x0 > (i ? reached : float(left) + (left ? -0.5f : edge))) return false;
+        reached = std::max(reached, x1);
+    }
+    if (reached < float(right)) return false;
+    std::uint8_t c[3] = {v[0].r, v[0].g, v[0].b};
+    for (int k = 0; k < 3; ++k) colour->color.float32[k] = float(Is16Bit(state_.psm) ? c[k] & 0xF8 : c[k]) / 255.0f;
+    colour->color.float32[3] = float(v[0].a) / 255.0f;
+    z->depthStencil = {DepthOfZ(v[0].z), 0};
+    return true;
+}
+
 void VulkanGsRenderer::Flush() {
     RecordShuffle();
     drawn_any_ = false;
@@ -4939,7 +5010,7 @@ void VulkanGsRenderer::Flush() {
     params.blend_ops |= std::uint32_t(Blender16(state_)) << 17;     // gs.frag: S for the blender
     if (material_set) params.blend_ops |= 1u << 27;                 // gs.frag: the surface detail in set 2
     const std::uint32_t count = !mesh ? std::uint32_t(pending_.size())
-                                : mesh_draw_.indices ? mesh_draw_.index_count : mesh->index_count;
+                                : mesh_draw_.judged ? mesh_draw_.judged : mesh_draw_.indices ? mesh_draw_.index_count : mesh->index_count;
     if (render_census::On()) {
         std::uint32_t low = mesh_draw_.alpha_low, high = mesh_draw_.alpha_high;
         if (!mesh) low = 255, high = 0;
@@ -4949,6 +5020,13 @@ void VulkanGsRenderer::Flush() {
                                                t->scale, mesh && mesh_draw_.indices, shader_blend, copy_first,
                                                mesh && mesh_draw_.enhanced, bound->width, bound->height, low, high});
     }
+    // (a clear by its state: one colour over all, nothing of the target kept or asked - SetPassClears)
+    const bool clears = PassClears() && !mesh && !params.textured && !shader_blend && !state_.date && source_only &&
+                        !state_.pabe && !state_.fog && !(state_.tag & 7u) && !paint_mask_ && passes.size() == 1 &&
+                        passes[0].mode == 2 && (!state_.depth || state_.ztst == 1);
+    // (its colour too: every bit written - of a pass's own 16-bit buffer, whose other bits are 0 from its start, those it
+    // has. A frame's own clear keeps red's lowest bit, FBMSK 1: its colour is drawn, its depth cleared)
+    const bool clears_colour = clears && (kept == 0 || (state_.fbp >= 512 && Is16Bit(state_.psm) && kept == ~0x80F8F8F8u));
     static int complaints = 0;
     if (!set && complaints < 5) {
         ++complaints;
@@ -4963,7 +5041,8 @@ void VulkanGsRenderer::Flush() {
                               !copy_first && !shader_blend && source != t && Twins(*t, *depth);
             const bool outside = state_.date || copy_first ||
                                  (source && source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            if (outside || open_target_ != t || open_depth_ != depth || open_msaa_ != msaa)
+            const bool past = open_target_ && open_cut_ && Reaches(*t);
+            if (outside || open_target_ != t || open_depth_ != depth || open_msaa_ != msaa || past)
                 EndPass(cmd, state_.date ? kEndDate : copy_first ? kEndFeedback : outside ? kEndSource
                              : open_target_ != t ? kEndTarget : kEndDepth);
             if (state_.date) DateSetup(cmd, *t, *depth, state_.datm);
@@ -5011,6 +5090,8 @@ void VulkanGsRenderer::Flush() {
             if (source && source != t)
                 Transition(cmd, *source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            // (a clear with no pass open yet: the pass's own, below - and nothing left to draw)
+            bool cleared = false, depth_cleared = false;
             if (!open_target_) {
             if (msaa && (t->msaa_stale || depth->msaa_stale)) ExpandTwins(cmd, *t, *depth);
             if (!msaa) {
@@ -5064,6 +5145,23 @@ void VulkanGsRenderer::Flush() {
             ri.pDepthAttachment = &z;
             ri.pStencilAttachment = &z;
             pass_limit_ = ri.renderArea = Within(ri);   // (a deferred pass's draws too, before it is begun)
+            VkRect2D area{};
+            VkClearValue clear_colour{}, clear_z{};
+            open_cut_ = false;
+            if ((clears_colour || (clears && depth_write)) && !msaa && ClearsAll(*t, &area, &clear_colour, &clear_z)) {
+                // (Direct3D 11 clears a whole image: a pass's own buffer, of use only where it is cleared, or all of one)
+                area = Clip(area, ri.renderArea);
+                const bool all = std::memcmp(&area, &ri.renderArea, sizeof area) == 0;
+                if (area.extent.width && area.extent.height && (all || !g_.d3d11_layer || (state_.fbp >= 512 && !depth_write))) {
+                    cleared = clears_colour, depth_cleared = depth_write;
+                    if (cleared) colour.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, colour.clearValue = clear_colour;
+                    // (the stencil with it, to 0: the destination alpha test sets it anew where it is used)
+                    if (depth_cleared) z.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, z.clearValue = clear_z;
+                    pass_limit_ = ri.renderArea = area;
+                    open_cut_ = !all;
+                    ++g_pass_clears;
+                }
+            }
             ++g_passes;
             if (defer_passes_)
                 pass_cmd_ = g_.BeginSecondary(VK_FORMAT_R8G8B8A8_UNORM, kDepthFormat, CompatiblePass(true));
@@ -5074,14 +5172,26 @@ void VulkanGsRenderer::Flush() {
                 pass_x0_ = pass_y0_ = INT32_MAX;
                 pass_x1_ = pass_y1_ = INT32_MIN;
                 pass_drew_ = pass_depth_read_ = pass_depth_written_ = false;
+                if (cleared || depth_cleared) {
+                    // (its images' whole as before; the area the clear's, which no draw after it goes past - open_cut_)
+                    pass_area_ = {{0, 0}, {std::min(t->pw(), depth->pw()), std::min(t->ph(), depth->ph())}};
+                    pass_x0_ = area.offset.x, pass_y0_ = area.offset.y;
+                    pass_x1_ = area.offset.x + std::int32_t(area.extent.width), pass_y1_ = area.offset.y + std::int32_t(area.extent.height);
+                    pass_drew_ = true, pass_depth_written_ = depth_cleared;
+                }
                 pass_sampled_.clear();
                 drawn_ = DrawState{};           // (a secondary inherits no state)
             } else {
-                BeginRendering(cmd, ri, ri.renderArea.extent);
+                BeginRendering(cmd, ri, {std::min(t->pw(), depth->pw()), std::min(t->ph(), depth->ph())});
             }
             open_target_ = t;
             open_depth_ = depth;
             open_msaa_ = msaa;
+            }
+            if (cleared) {
+                ++g_draws;
+                g_.MarkDraw(cmd, tag);
+                return;
             }
             // The pass's draws into its own command buffer, when deferred.
             if (pass_cmd_) cmd = pass_cmd_;
@@ -5181,7 +5291,9 @@ void VulkanGsRenderer::Flush() {
                 d.vertices = d.ranges = VK_NULL_HANDLE;
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 3, 1, &mesh_draw_.set, 1,
                                         &mesh_draw_.offset);
-                if (mesh_draw_.indices)
+                if (mesh_draw_.judged)
+                    ;
+                else if (mesh_draw_.indices)
                     vkCmdBindIndexBuffer(cmd, mesh_draw_.indices, mesh_draw_.index_offset, VK_INDEX_TYPE_UINT32);
                 else
                     vkCmdBindIndexBuffer(cmd, mesh->block->buffer, mesh->index_offset, VK_INDEX_TYPE_UINT32);
@@ -5237,7 +5349,7 @@ void VulkanGsRenderer::Flush() {
                             (!mesh ? 0u : mesh_draw_.program == kMeshCharacters ? kMeshCharactersKey
                                         : mesh_draw_.program == kMeshRenderWare ? kMeshRenderWareKey : kMeshVertices) |
                             (mesh && mesh_draw_.enhanced ? kMeshEnhancedKey : 0u) | (msaa ? kMsaaKey : 0u);
-                        const int depth_write = pass.depth_write && op != 1 ? 1 : 0;
+                        const int depth_write = pass.depth_write && op != 1 && !depth_cleared ? 1 : 0;
                         const VkPipeline chosen =
                             baked ? BakedPipelineFor(full_key, Baked(depth_test, depth_write, compare, stencil_test, own_ranges))
                                   : PipelineFor(full_key);
@@ -5264,7 +5376,7 @@ void VulkanGsRenderer::Flush() {
                         // SwiftShader, then times the CPU's side, not its own).
                         static const bool no_draw = std::getenv("PS2HOST_GPU_NO_DRAW") != nullptr;
                         if (!no_draw) {
-                            if (mesh) vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
+                            if (mesh && !mesh_draw_.judged) vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
                             else vkCmdDraw(cmd, count, 1, first, 0);
                         }
                         g_.MarkDraw(cmd, tag);
@@ -5577,13 +5689,19 @@ std::string RendererCounters() {
                   (unsigned long long)(now[6] - last[6]));
     for (int i = 0; i < 7; ++i) last[i] = now[i];
     static std::uint64_t last_ends[kEndWhys] = {};
-    char ends[160];
+    char ends[200];
     std::snprintf(ends, sizeof ends, "; passes ended by: alpha test %llu, own copy %llu, a source %llu, target %llu, "
                   "depth %llu, other work %llu",
                   (unsigned long long)(g_pass_ends[0] - last_ends[0]), (unsigned long long)(g_pass_ends[1] - last_ends[1]),
                   (unsigned long long)(g_pass_ends[2] - last_ends[2]), (unsigned long long)(g_pass_ends[3] - last_ends[3]),
                   (unsigned long long)(g_pass_ends[4] - last_ends[4]), (unsigned long long)(g_pass_ends[5] - last_ends[5]));
     for (int i = 0; i < kEndWhys; ++i) last_ends[i] = g_pass_ends[i];
+    static std::uint64_t last_clears = 0;
+    if (g_pass_clears != last_clears) {
+        const std::size_t at = std::strlen(ends);
+        std::snprintf(ends + at, sizeof ends - at, "; %llu clears", (unsigned long long)(g_pass_clears - last_clears));
+        last_clears = g_pass_clears;
+    }
     char deferred[256] = "";
     if (g_area_whole)
         std::snprintf(deferred, sizeof deferred, "; deferred passes: %.0f%% of their area drawn, depth not stored %llu, "

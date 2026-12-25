@@ -84,6 +84,16 @@ float OneLess(float a, float b) {
     return d;
 }
 #endif
+// m < r * d, exactly (all of them over 0).
+bool LessThanProduct(float m, float r, float d) {
+    precise float p = r * d;
+#ifdef NO_FMA
+    precise float e = ProductError(r, d, p);
+#else
+    precise float e = fma(r, d, -p);
+#endif
+    return p > m || (p == m && e > 0.0);
+}
 float Mul(float a, float b) {
     precise float r = a * b;
 #ifdef NO_FMA
