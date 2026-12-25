@@ -67,6 +67,12 @@ void Check(bool ok, const char* what) {
     }
 }
 
+/* A test's folder or file in the temporary folder, of this run alone: several trees run these tests at once. */
+std::filesystem::path OwnTestPath(const char* name) {
+    static const std::string run = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    return std::filesystem::temp_directory_path() / (run + "_" + name);
+}
+
 /* A film on a picture (picture_fit.h): the same scale both ways for every film and picture shape, all of the video in the
    picture, as large as that allows; on 4:3 what the console shows. */
 void FilmsAreNeverStretched() {
@@ -708,7 +714,7 @@ void TexturePackNamesAsPcsx2() {
     Check(texture_pack::NameOf(game).bits == 0, "no name for an image cut short");
     // A pack's files by name, in a folder of their own: the forms PCSX2 reads.
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "ps2host_texture_pack_test";
+    const fs::path dir = OwnTestPath("ps2host_texture_pack_test");
     fs::remove_all(dir);
     fs::create_directories(dir / "sub");
     for (const char* file : {"c7671cbbc91ae787-c31b5682050eba5e-00005994.dds", "sub/1a2b-00001980.png",
@@ -1154,7 +1160,7 @@ void VuLanesAreTheModel() {
 void MemoryCardKeepsSaves() {
     namespace mc2 = ps2host::mc2;
     namespace fs = std::filesystem;
-    const fs::path card = fs::temp_directory_path() / "ps2host_tests_memcard";
+    const fs::path card = OwnTestPath("ps2host_tests_memcard");
     std::error_code error;
     fs::remove_all(card, error);
     mc2::SetCardDirectory(card.u8string());
@@ -2449,7 +2455,7 @@ void BlanksLockToTheScreen() {
 
 void CustomSongsScanAndName() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "ps2host_custom_songs_test";
+    const fs::path dir = OwnTestPath("ps2host_custom_songs_test");
     std::error_code ignored;
     fs::remove_all(dir, ignored);
     fs::create_directories(dir);
@@ -2500,7 +2506,7 @@ void BindingsKeepAndSwap() {
 // is the setting's, not the mark's (then the run's settings again: none, and
 // nowhere to write them).
 void SettingsReadPastAByteOrderMark() {
-    const std::filesystem::path path = std::filesystem::temp_directory_path() / "ps2host_settings_bom.ini";
+    const std::filesystem::path path = OwnTestPath("ps2host_settings_bom.ini");
     {
         std::ofstream out(path, std::ios::binary);
         out << "\xEF\xBB\xBF" "disc=C:\\games\\disc.iso\r\nfullscreen=on\r\n";
