@@ -3617,7 +3617,21 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
         }
         // The coordinate at a's position along an axis: its first or last
         // pixel's, `out` pixels further out.
-        auto at = [](float a0, float a1, float c0, float c1, bool last_end, float out) {
+        // On a target with a size of its own the picture is drawn for the pixels it is seen with, and a sprite may well be
+        // smaller on it than its texture (letters a third as wide as the game made them, in a wide view): the pixels of
+        // the GS are then several texels apart, and what lay before the first and behind the last - a letter's upright
+        // strokes - was cut off. There: the whole of what the sprite names, but the texel its far edge begins.
+        const std::uint32_t own = OwnOf(state.fbp);
+        const Fine fine = own ? FineOf(own) : Fine();
+        const float texel_s = 1.0f / float(state.tw ? state.tw : 2048), texel_t = 1.0f / float(state.th ? state.th : 2048);
+        auto at = [&](float a0, float a1, float c0, float c1, bool last_end, float out) {
+            if (own) {
+                if (!last_end || out > 0.0f) return last_end ? c1 : c0;
+                const bool across = a0 == sp.x0 && a1 == sp.x1 && c0 == sp.s0 && c1 == sp.s1;
+                const float per = a1 > a0 ? std::fabs(c1 - c0) / (a1 - a0) : 0.0f;
+                const float back = std::max(per / (across ? fine.x : fine.y), std::min(per, across ? texel_s : texel_t));
+                return c1 - std::copysign(std::min(back, std::fabs(c1 - c0)), c1 - c0);
+            }
             const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
             const float per = a1 > a0 ? (c1 - c0) / (a1 - a0) : 0.0f;
             return last_end ? c0 + (last + out - a0) * per : c0 + (first - out - a0) * per;
