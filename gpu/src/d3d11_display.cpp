@@ -38,6 +38,7 @@
 #include <initializer_list>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -109,6 +110,7 @@ private:
     bool EnsurePicture(std::uint32_t width, std::uint32_t height);
     /* The picture (an SRV, width x height of it used) and the overlay into the
        back buffer, and presented. */
+    void WaitForScreen();
     bool Show(ID3D11ShaderResourceView* picture, std::uint32_t width, std::uint32_t height,
               std::uint32_t texture_width, std::uint32_t texture_height);
     void DrawOverlay(std::uint32_t target_width, std::uint32_t target_height);
@@ -148,6 +150,7 @@ private:
     IDXGISwapChain1* swapchain_ = nullptr;
     ID3D11RenderTargetView* back_ = nullptr;
     HANDLE waitable_ = nullptr;
+    bool waited_ = false;                   // for the next present already (WaitForScreen)
     std::uint32_t back_width_ = 0, back_height_ = 0;
     bool tearing_ = false;                  // DXGI_FEATURE_PRESENT_ALLOW_TEARING
     std::atomic<bool> vsync_{false}, vrr_{false};
@@ -172,7 +175,7 @@ private:
        over them next), shown by a thread of the display's at their time - the
        newest winning: one still waiting when the next comes is dropped. One
        held (HoldImage) until ShowHeld gives it its time. */
-    static constexpr int kPaced = 4;
+    static constexpr int kPaced = 5;          // (two waiting, one being shown, one held: HoldImage, one filled)
     struct Paced {
         ID3D11Texture2D* texture = nullptr;
         ID3D11ShaderResourceView* view = nullptr;
@@ -182,7 +185,8 @@ private:
     Paced paced_[kPaced];
     std::mutex paced_lock_;                 // ready_, held_, taken_, stop_, observer_
     std::condition_variable paced_wake_;
-    int ready_ = -1, held_ = -1, taken_ = -1;
+    std::deque<int> ready_;                 // pictures waiting to be shown, oldest first: two at the most
+    int held_ = -1, taken_ = -1;
     bool stop_ = false;
     std::thread present_thread_;
     PresentObserver observer_;
@@ -353,12 +357,20 @@ bool D3D11Display::PresentImage(std::uint64_t image, int layout, std::uint32_t w
     return Show(view, width, height, texture_width, texture_height);
 }
 
+/* Until the swapchain has room for a picture: once a present (under present_lock_). */
+void D3D11Display::WaitForScreen() {
+    if (waited_ || !waitable_ || Minimized()) return;
+    WaitForSingleObjectEx(waitable_, 100, TRUE);
+    waited_ = true;
+}
+
 bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, std::uint32_t height,
                         std::uint32_t texture_width, std::uint32_t texture_height) {
     if (closed_) return false;
     if (Minimized()) return true;
     if (!EnsureSwapchain()) return false;
-    if (waitable_) WaitForSingleObjectEx(waitable_, 100, TRUE);
+    WaitForScreen();
+    waited_ = false;
     ID3D11DeviceContext* c = gpu_.context;
     const float black[4] = {0, 0, 0, 1};
     c->ClearRenderTargetView(back_, black);
@@ -664,7 +676,7 @@ int D3D11Display::CopyPaced(std::uint64_t image, std::uint32_t width, std::uint3
     {
         std::lock_guard<std::mutex> hold(paced_lock_);
         for (int i = 0; i < kPaced && slot < 0; ++i)
-            if (i != ready_ && i != held_ && i != taken_) slot = i;
+            if (i != held_ && i != taken_ && std::find(ready_.begin(), ready_.end(), i) == ready_.end()) slot = i;
     }
     if (slot < 0) return -1;
     Paced& p = paced_[slot];
@@ -707,12 +719,15 @@ void D3D11Display::Ready(int slot, std::uint64_t due_ns) {
     std::uint64_t dropped_due = 0;
     {
         std::lock_guard<std::mutex> hold(paced_lock_);
-        if (ready_ >= 0) {                  // (the newest wins)
-            dropped_due = paced_[ready_].due_ns;
+        // Two wait at the most, as Vulkan's (FrameDue holds a picture back up to two periods of the blanks): with room
+        // for one, each picture held back longer than a period was dropped by the next - every second one, for good.
+        if (ready_.size() >= 2) {
+            dropped_due = paced_[ready_.front()].due_ns;
+            ready_.pop_front();
             observer = observer_;
         }
         paced_[slot].due_ns = due_ns;
-        ready_ = slot;
+        ready_.push_back(slot);
     }
     if (observer) observer(dropped_due, 0, true);
     paced_wake_.notify_all();
@@ -755,9 +770,9 @@ void D3D11Display::PresentLoop() {
         std::uint64_t due_ns;
         {
             std::unique_lock<std::mutex> hold(paced_lock_);
-            paced_wake_.wait(hold, [&] { return stop_ || ready_ >= 0; });
+            paced_wake_.wait(hold, [&] { return stop_ || !ready_.empty(); });
             if (stop_) return;
-            due_ns = paced_[ready_].due_ns;
+            due_ns = paced_[ready_.front()].due_ns;
         }
         // Asleep until just before it is due, the last moment spun (Windows'
         // sleeps end a millisecond or more late).
@@ -771,14 +786,16 @@ void D3D11Display::PresentLoop() {
         {
             std::lock_guard<std::mutex> hold(paced_lock_);
             if (stop_) return;
-            if (ready_ < 0) continue;
-            slot = ready_;
-            ready_ = -1;
+            if (ready_.empty()) continue;
+            slot = ready_.front();
+            ready_.pop_front();
             taken_ = slot;
             observer = observer_;
         }
         {
             std::lock_guard<std::mutex> hold(present_lock_);
+            // (the wait for the screen before the context is taken: the renderer draws on it meanwhile)
+            WaitForScreen();
             std::lock_guard<std::mutex> context(gpu_.context_lock);
             const Paced& p = paced_[slot];
             Show(p.view, p.width, p.height, p.texture_width, p.texture_height);
