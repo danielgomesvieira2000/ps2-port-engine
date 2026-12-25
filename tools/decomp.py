@@ -1492,6 +1492,28 @@ ORIGINAL_CHECK_VERSION = "2026-12-19.1 callees stood in for"
 # file's (a change to one leaves the rest as they are).
 OWN_KEY_HEADERS = ("ps2rt/vu_vec.h",)
 
+# A game's shared headers in a folder of this name (decomp/include/<any>/structs/)
+# are the same: they key the files that include them, themselves or by another of
+# them. Every other header of decomp/include is part of every file's key.
+OWN_KEY_FOLDER = "/structs/"
+
+
+def own_key_headers(text: str, directories) -> list:
+    """The headers of OWN_KEY_FOLDER that a source includes, with those they include."""
+    found, todo = {}, re.findall(r'#include "([^"]+)"', text)
+    while todo:
+        name = todo.pop()
+        if OWN_KEY_FOLDER not in "/" + name or name in found:
+            continue
+        for directory in directories:
+            path = os.path.join(directory, *name.split("/"))
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    found[name] = handle.read()
+                todo += re.findall(r'#include "([^"]+)"', found[name])
+                break
+    return [(name, found[name]) for name in sorted(found)]
+
 # The VU0 registers a native case starts with; keys the outcomes of functions
 # whose lifted form has VU0 code (for the others nothing reads them).
 VF_VERSION = "2026-12-22.1 VF0 as the hardware's, the others random"
@@ -1505,7 +1527,8 @@ def common_key(game, cases: int) -> bytes:
     for g in (game, game.base):
         if g is None:
             continue
-        paths += _tree(g.path(os.path.join("decomp", "include")), (".h", ".hpp", ".inc"))
+        paths += [p for p in _tree(g.path(os.path.join("decomp", "include")), (".h", ".hpp", ".inc"))
+                  if OWN_KEY_FOLDER not in p.replace(os.sep, "/")]
         seeds = g.path(os.path.join("decomp", "interpreter.json"))
         if os.path.exists(seeds):
             paths.append(seeds)
@@ -1537,6 +1560,8 @@ def file_key(common: bytes, text: str, forms: dict, addresses, inputs=(), inputs
     own = [os.path.join(ENGINE, "runtime", "include", *h.split("/")) for h in OWN_KEY_HEADERS if '"%s"' % h in text]
     if own:
         _hash_files(digest, own)
+    for name, body in own_key_headers(text, cppcheck.EXTRA_INCLUDES):
+        digest.update(name.encode("utf-8") + code_only(body).encode("utf-8"))
     return digest.hexdigest()
 
 

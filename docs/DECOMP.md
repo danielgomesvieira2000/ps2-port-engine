@@ -211,7 +211,9 @@ verifies nothing.
 own (`--jobs` at a time) and keeps its outcome under a key of the file's code
 (comments and blank lines left out, so editing notes re-checks nothing), the
 forms it is compared with, the headers, the image, the database, the case
-count and `CHECK_VERSION` - not the tools' own bytes. Change `CHECK_VERSION`
+count and `CHECK_VERSION` - not the tools' own bytes. A header in a folder named `structs`
+(`decomp/include/<game>/structs/`) is part of the key of the files that include it
+only; every other header of `decomp/include` of all of them. Change `CHECK_VERSION`
 with any edit that can change an outcome, or run `--recheck`. Separately, a
 function found untestable keeps that verdict under its machine code, the image
 and `CHECK_VERSION` (`build/decomp_cache/untestable/`): it is learnt from the
