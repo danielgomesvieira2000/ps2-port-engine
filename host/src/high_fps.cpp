@@ -916,9 +916,9 @@ void SpeedPicture() {
     const double seconds = std::chrono::duration<double>(now - from).count();
     if (seconds < 1.0) return;
     const unsigned steps = g_speed_steps.load(std::memory_order_relaxed);
-    std::fprintf(stderr, "[speed] %.2f steps, %.1f pictures, %.1f blanks a second (%llu lost), at %.0f; longest %.0f ms, drawn %.0f ms, %llu late\n",
+    std::fprintf(stderr, "[speed] %.2f steps, %.1f pictures, %.1f blanks a second (%llu lost), at %.0f; longest %.0f ms, drawn %.0f ms, %.0f ms after, %llu late\n",
                  (steps - steps_from) / seconds, (pictures - pictures_from) / seconds, (FrameNumber() - blanks_from) / seconds,
-                 static_cast<unsigned long long>(LostVblanks() - lost_from), g_rate, longest, HighFpsDrawnGap(), static_cast<unsigned long long>(LatePictures() - late_from));
+                 static_cast<unsigned long long>(LostVblanks() - lost_from), g_rate, longest, HighFpsDrawnGap(), HighFpsDrawnBehind(), static_cast<unsigned long long>(LatePictures() - late_from));
     late_from = LatePictures();
     from = now, steps_from = steps, pictures_from = pictures, blanks_from = FrameNumber(), lost_from = LostVblanks(), longest = 0;
 }

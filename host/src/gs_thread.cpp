@@ -86,6 +86,9 @@ std::function<void(u64)> g_frame_handler;
 std::atomic<u64> g_frame_pictures[256];
 std::atomic<u64> g_pictures_sent{0}, g_pictures_drawn{0};
 std::atomic<u64> g_drawn_gap{0};         // the longest between two of them (HighFpsDrawnGap)
+std::atomic<u64> g_picture_sent_ns[64];  // when each was sent, and the longest until it was drawn (HighFpsDrawnBehind)
+std::atomic<u64> g_drawn_behind{0};
+std::atomic<u64> g_drawn_usually{0};     // ... their mean of late (HighFpsDrawnUsually)
 
 // When the EE ended each of the last frames (GsFrame), by frame number.
 std::atomic<u64> g_frame_ended[256];
@@ -356,6 +359,10 @@ void FrameEnd(const u32* e) {
         const u64 now = u64(std::chrono::steady_clock::now().time_since_epoch().count()), gap = last ? now - last : 0;
         last = now;
         if (gap > g_drawn_gap.load(std::memory_order_relaxed)) g_drawn_gap.store(gap, std::memory_order_relaxed);
+        const u64 sent = g_picture_sent_ns[pictures & 63].load(std::memory_order_relaxed), behind = sent && now > sent ? now - sent : 0;
+        const u64 mean = g_drawn_usually.load(std::memory_order_relaxed);
+        g_drawn_usually.store(mean + (behind >> 4) - (mean >> 4), std::memory_order_relaxed);
+        if (behind > g_drawn_behind.load(std::memory_order_relaxed)) g_drawn_behind.store(behind, std::memory_order_relaxed);
         g_pictures_drawn.store(pictures, std::memory_order_release);
     }
     if (g_hitch) HitchFrame(frame, took, ClockNs());
@@ -643,7 +650,13 @@ void GsNativeEnd(u32 count) {
 void SetGsFrameHandler(std::function<void(u64)> handler) { g_frame_handler = std::move(handler); }
 
 
-void HighFpsPictureSent() { g_pictures_sent.fetch_add(1, std::memory_order_relaxed); }
+void HighFpsPictureSent() {
+    g_picture_sent_ns[(g_pictures_sent.load(std::memory_order_relaxed) + 1) & 63].store(
+        u64(std::chrono::steady_clock::now().time_since_epoch().count()), std::memory_order_relaxed);
+    g_pictures_sent.fetch_add(1, std::memory_order_relaxed);
+}
+double HighFpsDrawnUsually() { return double(g_drawn_usually.load(std::memory_order_relaxed)) / 1e6; }
+double HighFpsDrawnBehind() { return double(g_drawn_behind.exchange(0)) / 1e6; }
 double HighFpsDrawnGap() { return double(g_drawn_gap.exchange(0)) / 1e6; }
 unsigned HighFpsQueued() {
     if (!g_feed) return 0;

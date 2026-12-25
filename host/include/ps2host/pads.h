@@ -25,6 +25,13 @@ void TakePadReports(u32 port);
 bool PadConnected(u32 port);
 /* The last frame's report; false while there is none yet. */
 bool PadReport(u32 port, u8* report);
+/* The same for a game's step, which reads it once. In steady time
+   (high_fps.h) steps and frames are apart - a slow PC's picture takes several
+   frames, its steps are then made at once -: the reports made since the last
+   step's are gone through, but a button's change is not passed over by the
+   next one of the same button, which waits for the next step (half a second
+   at most). So a press between two steps is seen, once. */
+bool PadReportForStep(u32 port, u8* report);
 /* A port's motors: the large one's force, the small one 0 or 255. */
 void SetPadMotors(u32 port, u8 large, u8 small);
 

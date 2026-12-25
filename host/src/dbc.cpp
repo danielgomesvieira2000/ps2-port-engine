@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -50,6 +51,7 @@
 #include "ps2host/host.h"
 #include "ps2host/memory.h"
 #include "ps2host/bindings.h"
+#include "ps2host/high_fps.h"
 #include "ps2host/pads.h"
 #include "ps2host/run.h"
 
@@ -721,6 +723,32 @@ struct PortReport {
     u8 data[kDataBytes];
 };
 PortReport g_reports[kPadPorts];
+
+// PadReportForStep's: the reports no step has read yet, the oldest first.
+struct Unread {
+    struct One {
+        u64 at = 0;
+        u8 data[kDataBytes];
+    };
+    std::deque<One> line;
+    bool valid = false;
+    u8 last[kDataBytes];
+};
+Unread g_unread[kPadPorts];
+constexpr u64 kUnreadNs = 500'000'000;
+
+void KeepUnread(u32 port) {
+    Unread& u = g_unread[port];
+    if (!HighFpsSteady() || !g_reports[port].valid) {
+        u.line.clear(), u.valid = false;
+        return;
+    }
+    Unread::One one;
+    one.at = ClockNs();
+    std::memcpy(one.data, g_reports[port].data, kDataBytes);
+    u.line.push_back(one);
+    while (u.line.front().at + kUnreadNs < one.at) u.line.pop_front();
+}
 }  // namespace
 
 static_assert(kPadReportBytes == kDataBytes);
@@ -734,6 +762,25 @@ bool PadConnected(u32 port) { return Present(port); }
 bool PadReport(u32 port, u8* report) {
     if (port >= kPadPorts || !g_reports[port].valid) return false;
     std::memcpy(report, g_reports[port].data, kDataBytes);
+    return true;
+}
+
+bool PadReportForStep(u32 port, u8* report) {
+    if (!PadReport(port, report)) return false;
+    Unread& u = g_unread[port];
+    if (u.line.empty() && !u.valid) return true;            // (not in steady time)
+    const auto buttons = [](const u8* data) { return u16(u32(data[0]) | u32(data[1]) << 8); };
+    if (!u.valid) std::memcpy(u.last, u.line.front().data, kDataBytes), u.valid = true;
+    // (while the pad is held, SetPadHold, no step comes: nothing is read for it)
+    u16 changed = 0;
+    while (!g_pad_hold && !u.line.empty()) {
+        const u16 change = u16(buttons(u.last) ^ buttons(u.line.front().data));
+        if (change & changed) break;
+        changed |= change;
+        std::memcpy(u.last, u.line.front().data, kDataBytes);
+        u.line.pop_front();
+    }
+    std::memcpy(report, u.last, kDataBytes);
     return true;
 }
 
@@ -756,6 +803,7 @@ void DbcFrame() {
         if (!r.taken) continue;
         r.valid = Present(port);
         if (r.valid) PadData(port, r.data), made[port] = true;
+        KeepUnread(port);
     }
     for (auto& [id, s] : d.sockets) {
         const bool present = Present(s.port);

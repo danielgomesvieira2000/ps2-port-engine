@@ -163,6 +163,11 @@ void HighFpsPictureSent();
 unsigned HighFpsQueued();
 /* The longest time between two drawn since this was asked last, ms. */
 double HighFpsDrawnGap();
+/* The longest a picture took from being sent to being drawn since this was
+   asked last, ms: how far a film's picture is behind its sound. */
+double HighFpsDrawnBehind();
+/* ... and the mean of the last some sixteen. */
+double HighFpsDrawnUsually();
 
 /* PS2HOST_SPEED_LOG=1: a line each real second - the game's steps, the
    pictures made, the blanks and how many were lost. A game's hooks count its
