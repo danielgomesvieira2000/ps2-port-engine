@@ -39,6 +39,12 @@ constexpr u32 kIopRamBase = 0x1C000000u, kIopRamSize = 2u << 20;
 constexpr u32 kBiosBase = 0x1FC00000u, kBiosSize = 4u << 20;
 constexpr u32 kPortDataBase = 0x18000000u, kPortDataSize = 16u << 20;
 
+/* The top of the stack interrupt handlers run on. The first megabyte is the
+   kernel's on the console, no game's: a stack among the game's own memory writes
+   over what lies there. (Ports keep things of theirs from 0x00040000 up,
+   so 0x00010000 to here is left to it; with UseRam each memory has its own.) */
+constexpr u32 kInterruptStack = 0x0003FF00u;
+
 /* A guest access that hits no memory. */
 struct MemoryFault {
     u32 address;

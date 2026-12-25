@@ -277,7 +277,7 @@ bool RunHandlers(const std::map<u32, Handler>& handlers, u32 cause) {
         lifted::Context& c = s.interrupt_context;
         c.r[4] = cause;
         c.r[5] = h.argument;
-        c.r[29] = 0x01F80000u;                  // an interrupt stack clear of the threads'
+        c.r[29] = kInterruptStack;
         c.r[31] = 0;
         // The kernel leaves $gp as the interrupted code had it: the program's.
         if (s.current) c.r[28] = s.current->context.r[28];
@@ -317,7 +317,7 @@ bool DeliverAlarms() {
         c.r[4] = u64(s64(id));
         c.r[5] = alarm.time;
         c.r[6] = alarm.common;
-        c.r[29] = 0x01F80000u;
+        c.r[29] = kInterruptStack;
         c.r[31] = 0;
         if (s.current) c.r[28] = s.current->context.r[28];
         else if (!s.threads.empty()) c.r[28] = s.threads.begin()->second->context.r[28];
