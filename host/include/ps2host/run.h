@@ -436,6 +436,8 @@ u64 FrameEndedNs(u64 frame);
    rather than as each happened to come through VIF1's worker and the GS
    thread. The display's own thread waits for it (Display::PresentImageAt). */
 u64 FrameDue(u64 frame);
+/* When that was for `frame`, any thread; 0: not known (not reached yet, or its pictures are not timed). */
+u64 FrameWasDue(u64 frame);
 /* How long the GS thread has worked, in all (microseconds). */
 u64 GsBusyMicroseconds();
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;
@@ -783,6 +785,9 @@ struct HostMouseState {
     float dx = 0.0f, dy = 0.0f;     // its moves since the last call, in pixels (captured too: SetMouseCaptured)
 };
 bool TakeHostMouse(HostMouseState* state);
+/* Only how far a captured mouse has moved since either was asked, added to `dx`, `dy`: its buttons and the rest wait for
+   TakeHostMouse. For a picture's view, between the game's own reads. */
+void TakeHostMouseMove(float* dx, float* dy);
 /* The mouse captured (hidden, held in the window, its moves alone read:
    HostMouseState::dx, dy) - a game's mouse look; let go whenever the window
    has not the focus. */

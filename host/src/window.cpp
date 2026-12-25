@@ -10,6 +10,7 @@
  * (FrameDone).
  */
 
+#include "ps2host/latency.h"
 #include "ps2host/platform.h"
 #include "stb_easy_font.h"      // the overlay's text where there is no GDI; the loading screen's
 #ifndef _WIN32
@@ -296,6 +297,7 @@ void NoteRefreshes(std::uint64_t shown_ns) {
    PS2HOST_REFRESH_LOG, each 600 pictures: blank to shown (the screen's next
    refresh after done), what a press waits for beyond the game. */
 void NoteGpuDone(std::uint64_t tag, std::uint64_t done_ns) {
+    latency::Note("done", done_ns, "%llu", (unsigned long long)tag);
     if (done_ns <= tag) return;
     double period = 0;
     u64 anchor = 0;
@@ -410,6 +412,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
                 timeline::NameThread("present");
                 named = true;
             }
+            latency::Note(dropped ? "dropped" : "shown", shown_ns, "%llu", (unsigned long long)due_ns);
             if (dropped) timeline::Dropped(due_ns);
             else timeline::Presented(due_ns, shown_ns);
             // A picture dropped, or shown more than a period and a half
@@ -516,11 +519,33 @@ void HostRumble(u8 large, u8 small) {
 #endif
 }
 
+#ifdef PS2HOST_VULKAN
+// What came with a move taken by itself (TakeHostMouseMove), for the next TakeHostMouse.
+ps2gpu::Display::MouseState g_mouse_waits;
+#endif
+
+void TakeHostMouseMove(float* dx, float* dy) {
+#ifdef PS2HOST_VULKAN
+    ps2gpu::Display::MouseState m;
+    if (!g_display || !g_display->TakeMouse(&m)) return;
+    *dx += m.dx, *dy += m.dy;
+    g_mouse_waits.pressed |= m.pressed;
+    g_mouse_waits.wheel += m.wheel;
+    g_mouse_waits.moved |= m.moved;
+#else
+    (void)dx, (void)dy;
+#endif
+}
+
 bool TakeHostMouse(HostMouseState* state) {
     if (ScriptedMouse(state)) return true;      // --mouse
 #ifdef PS2HOST_VULKAN
     ps2gpu::Display::MouseState m;
     if (g_display && g_display->TakeMouse(&m)) {
+        m.pressed |= g_mouse_waits.pressed;
+        m.wheel += g_mouse_waits.wheel;
+        m.moved |= g_mouse_waits.moved;
+        g_mouse_waits = {};
         state->over = m.over;
         state->x = m.x;
         state->y = m.y;

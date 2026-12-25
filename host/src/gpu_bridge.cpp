@@ -68,6 +68,7 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
+#include "ps2host/latency.h"
 #include "ps2host/gs.h"
 #include "ps2host/gs_blend.h"
 #include "ps2host/profile.h"
@@ -4153,6 +4154,15 @@ void PresentWaiting() {
         // (Its blank, for the GPU's done time: the locked blanks' lead, NoteGpuDone.)
         if (!pace && !VirtualClock()) display->SetPresentTag(FrameEndedNs(g_present_frame));
         const u64 due = pace ? FrameDue(g_present_frame) : 0;
+        if (latency::On()) {
+            u32 fbp = 0, fbw = 0, psm = 0;
+            gs::TheGs().Displayed(&fbp, &fbw, &psm);
+            double period = 0;
+            u64 blank = 0;
+            WindowRefreshTiming(&period, &blank);
+            latency::Note("given", 0, "%llu,%X,%llu,%llu,%llu,%.0f", (unsigned long long)g_present_frame, fbp, (unsigned long long)due,
+                          (unsigned long long)FrameEndedNs(g_present_frame), (unsigned long long)blank, period);
+        }
         std::vector<u32> cover;
         u32 movie_w = 0, movie_h = 0;
         if (g_held >= 0 && !PageShown() && !LoadingScreen(&cover) && !MoviePicture(&cover, &movie_w, &movie_h)) {

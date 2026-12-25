@@ -74,6 +74,7 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/bindings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/prompt_art.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/timeline.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/latency.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_thread.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_draw.cpp

@@ -672,7 +672,21 @@ u64 SteadyNowNs() {
                    std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+std::atomic<u64> g_frame_due[256], g_frame_due_of[256];
+u64 FrameWasDue(u64 frame) {
+    return g_frame_due_of[frame & 255].load(std::memory_order_acquire) == frame ? g_frame_due[frame & 255].load(std::memory_order_relaxed) : 0;
+}
+namespace {
+u64 DueOf(u64 frame);
+}
 u64 FrameDue(u64 frame) {
+    const u64 due = DueOf(frame);
+    g_frame_due[frame & 255].store(due, std::memory_order_relaxed);
+    g_frame_due_of[frame & 255].store(frame, std::memory_order_release);
+    return due;
+}
+namespace {
+u64 DueOf(u64 frame) {
     // The delay each frame came with, the longest of the last 120 (two
     // seconds: a race's heavy moments come together) the one
     // every frame keeps to (and half a millisecond more), so frames go out
@@ -722,6 +736,7 @@ u64 FrameDue(u64 frame) {
     if (timeline::On()) timeline::Instant("due after its blank (us)", timeline::Now(), (due - ended) / 1000);
     return due;
 }
+}  // namespace
 
 u64 GsBusyMicroseconds() { return g_gs_busy_us.load(std::memory_order_relaxed); }
 
