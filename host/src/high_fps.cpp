@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +57,7 @@ double g_time = 1.0;
 // How far the picture is behind the last step the game ran (see above), and
 // the picture's place between its last two steps: 1 less that.
 double g_behind = 0.0;
+bool g_steps_asked = false;             // HighFpsSteps keeps the time (since the rate changed)
 float g_picture_time = 1.0f;
 bool g_counted = false;                 // g_step_count holds the game's (since the rate changed)
 u32 g_step_count = 0;
@@ -721,7 +723,7 @@ void HighFpsFrameStart() { PutBack(); }
 bool HighFpsFrameSteps(u32 steps_so_far, unsigned blanks) {
     g_blanks_since = 0;
     ++g_frames;
-    if (g_rate > 0.0) KeepUp();
+    if (g_rate > 0.0 && !HighFpsSteady()) KeepUp();
     g_frame_steps = g_counted ? steps_so_far - g_step_count : 1;
     g_frame_blanks = blanks;
     g_step_count = steps_so_far;
@@ -730,6 +732,8 @@ bool HighFpsFrameSteps(u32 steps_so_far, unsigned blanks) {
         g_behind += double(g_frame_steps) - g_per_picture * std::max(1u, blanks);
         if (g_behind >= 1.0) g_behind -= std::floor(g_behind);
         if (g_behind < 0.0) g_behind = 0.0;
+        // (steps of several blanks: from the time they are asked by, which a picture that took long has not rounded)
+        if (HighFpsSteady() && g_steps_asked) g_behind = std::clamp(1.0 - g_time, 0.0, 1.0);
         g_picture_time = float(1.0 - g_behind);
     } else {
         g_picture_time = 1.0f;
@@ -832,6 +836,7 @@ int HighFpsSteps(unsigned blanks, int most) {
         steps = most;
         g_time = 1.0;
     }
+    g_steps_asked = true;
     return steps;
 }
 
@@ -857,6 +862,64 @@ void HighFpsLeave(const char* why) {
 void HighFpsLate(unsigned pictures) { g_late_made += pictures; }
 
 void HighFpsKeepLimit(bool on) { g_cap_kept = on, g_cap = 0.0, g_cap_minutes = 3; }
+
+bool HighFpsSteady() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_STEADY_TIME");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on && !VirtualClock();
+}
+u64 HighFpsBlanks() { return FrameNumber() + (HighFpsSteady() ? LostVblanks() : 0); }
+
+namespace {
+std::atomic<unsigned> g_speed_steps{0}, g_speed_pictures{0};
+}
+void SpeedStep() { g_speed_steps.fetch_add(1, std::memory_order_relaxed); }
+void SpeedPicture() {
+    const unsigned pictures = g_speed_pictures.fetch_add(1, std::memory_order_relaxed) + 1;
+    static const bool on = std::getenv("PS2HOST_SPEED_LOG") != nullptr;
+    if (!on || VirtualClock()) return;
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point from = Clock::now(), last = from;
+    static unsigned steps_from = 0, pictures_from = 0;
+    static u64 blanks_from = 0, lost_from = 0, late_from = 0;
+    static double longest = 0;
+    const Clock::time_point now = Clock::now();
+    longest = std::max(longest, std::chrono::duration<double, std::milli>(now - last).count());
+    last = now;
+    const double seconds = std::chrono::duration<double>(now - from).count();
+    if (seconds < 1.0) return;
+    const unsigned steps = g_speed_steps.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[speed] %.2f steps, %.1f pictures, %.1f blanks a second (%llu lost), at %.0f; longest %.0f ms, drawn %.0f ms, %llu late\n",
+                 (steps - steps_from) / seconds, (pictures - pictures_from) / seconds, (FrameNumber() - blanks_from) / seconds,
+                 static_cast<unsigned long long>(LostVblanks() - lost_from), g_rate, longest, HighFpsDrawnGap(), static_cast<unsigned long long>(LatePictures() - late_from));
+    late_from = LatePictures();
+    from = now, steps_from = steps, pictures_from = pictures, blanks_from = FrameNumber(), lost_from = LostVblanks(), longest = 0;
+}
+void TestSlow(const char* where) {
+    struct Slow {
+        std::string where;
+        double ms = 0, other = 0;
+        int every = 0;
+    };
+    static const Slow slow = [] {
+        Slow s;
+        const char* e = std::getenv("PS2HOST_TEST_SLOW");
+        const char* colon = e ? std::strchr(e, ':') : nullptr;
+        if (colon && std::sscanf(colon + 1, "%lf,%lf,%d", &s.ms, &s.other, &s.every) >= 1) s.where.assign(e, colon);
+        return s;
+    }();
+    if (slow.where != where || VirtualClock()) return;
+    static unsigned seen = 0;               // (one thread's: the one named)
+    const unsigned pictures = g_speed_pictures.load(std::memory_order_relaxed);
+    if (pictures == seen) return;           // (a blank with no new picture)
+    double ms = 0;                          // (each of those made since: all are drawn, shown or not)
+    for (seen = pictures - std::min(pictures - seen, 8u); seen != pictures;) ms += slow.every > 0 && ++seen % unsigned(slow.every) == 0 ? slow.other : slow.ms, seen += slow.every > 0 ? 0 : 1;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(ms));
+    while (until - std::chrono::steady_clock::now() > std::chrono::milliseconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
+}
 
 double HighFpsRate() { return g_rate; }
 

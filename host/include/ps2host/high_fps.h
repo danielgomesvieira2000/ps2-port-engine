@@ -143,6 +143,34 @@ double HighFpsRate();
    itself (from its display lists: ps2host/display_list.h). */
 float HighFpsPictureTime();
 
+/* The game's speed kept whatever the PC manages (PS2HOST_STEADY_TIME, on
+   unless 0; never in virtual time): FRAME RATE is then a limit. The blanks
+   that were lost count (HighFpsBlanks), a picture may take several steps
+   (HighFpsSteps' `most`: kHighFpsMostSteps; past them the time is let go, no
+   rush after a stop), and the rate is not stepped down for late pictures.
+   The game steps those before the last without drawing them, and makes no
+   picture while two are waiting to be drawn (HighFpsQueued). */
+bool HighFpsSteady();
+constexpr int kHighFpsMostSteps = 7;
+/* The blanks that have come since the start, those lost with them. */
+u64 HighFpsBlanks();
+/* A picture's lists have all been sent; those not yet drawn, by the frames'
+   ends that have gone after them. */
+void HighFpsPictureSent();
+unsigned HighFpsQueued();
+/* The longest time between two drawn since this was asked last, ms. */
+double HighFpsDrawnGap();
+
+/* PS2HOST_SPEED_LOG=1: a line each real second - the game's steps, the
+   pictures made, the blanks and how many were lost. A game's hooks count its
+   steps and its pictures here. */
+void SpeedStep();
+void SpeedPicture();
+/* A test's slow PC: PS2HOST_TEST_SLOW=WHERE:MS[,MS2,N] - each picture held up
+   MS more (every Nth MS2), "ee" in the game's thread, "gs" in the drawing's.
+   Called there with its name; nothing without the switch or in virtual time. */
+void TestSlow(const char* where);
+
 /* The game's own picture rate (60, 30) - 0 when it has not configured a
    high frame rate (HighFpsConfigure): the F9 panel's FRAME RATE row. */
 double HighFpsOwnRate();

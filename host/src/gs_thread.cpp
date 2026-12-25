@@ -44,6 +44,7 @@
 #endif
 
 #include "ps2host/gs.h"
+#include "ps2host/high_fps.h"
 #include "gs_decode.h"
 #include "ps2host/timeline.h"
 #include "ps2host/profile.h"
@@ -79,6 +80,12 @@ std::atomic<u64> g_gs_busy_us{0};       // the GS thread at work, not waiting fo
 
 // GsFrame's work, on the GS thread at the frame's place in the stream.
 std::function<void(u64)> g_frame_handler;
+
+// The pictures the EE had sent as each of the last frames ended, and how many
+// of them this thread has drawn (HighFpsQueued).
+std::atomic<u64> g_frame_pictures[256];
+std::atomic<u64> g_pictures_sent{0}, g_pictures_drawn{0};
+std::atomic<u64> g_drawn_gap{0};         // the longest between two of them (HighFpsDrawnGap)
 
 // When the EE ended each of the last frames (GsFrame), by frame number.
 std::atomic<u64> g_frame_ended[256];
@@ -342,7 +349,15 @@ void FrameEnd(const u32* e) {
     if (!g_frame_handler) return;
     const u64 frame = Value(e + 1);
     const u64 took = g_hitch ? ClockNs() : 0;
+    TestSlow("gs");
     g_frame_handler(frame);
+    if (const u64 pictures = g_frame_pictures[frame & 255].load(std::memory_order_relaxed); pictures != g_pictures_drawn.load(std::memory_order_relaxed)) {
+        static u64 last = 0;
+        const u64 now = u64(std::chrono::steady_clock::now().time_since_epoch().count()), gap = last ? now - last : 0;
+        last = now;
+        if (gap > g_drawn_gap.load(std::memory_order_relaxed)) g_drawn_gap.store(gap, std::memory_order_relaxed);
+        g_pictures_drawn.store(pictures, std::memory_order_release);
+    }
     if (g_hitch) HitchFrame(frame, took, ClockNs());
 }
 
@@ -628,6 +643,13 @@ void GsNativeEnd(u32 count) {
 void SetGsFrameHandler(std::function<void(u64)> handler) { g_frame_handler = std::move(handler); }
 
 
+void HighFpsPictureSent() { g_pictures_sent.fetch_add(1, std::memory_order_relaxed); }
+double HighFpsDrawnGap() { return double(g_drawn_gap.exchange(0)) / 1e6; }
+unsigned HighFpsQueued() {
+    if (!g_feed) return 0;
+    return unsigned(g_pictures_sent.load(std::memory_order_relaxed) - g_pictures_drawn.load(std::memory_order_acquire));
+}
+
 u64 FrameEndedNs(u64 frame) { return g_frame_ended[frame & 255].load(std::memory_order_relaxed); }
 
 /* The steady clock, as the vertical blank's timer and the display keep time
@@ -697,6 +719,7 @@ bool GsFrame(u64 frame) {
         // apart however late the EE took each (a long loop runs on to its
         // next loop head first).
         const u64 blank = VirtualClock() ? 0 : LastVblankNs();
+        g_frame_pictures[frame & 255].store(g_pictures_sent.load(std::memory_order_relaxed), std::memory_order_relaxed);
         g_frame_ended[frame & 255].store(blank ? blank : SteadyNowNs(), std::memory_order_relaxed);
         if (g_hitch) {
             g_way[frame & 255].ee.store(ClockNs(), std::memory_order_relaxed);
