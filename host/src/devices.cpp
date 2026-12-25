@@ -483,10 +483,10 @@ namespace {
 std::string g_frames_dir;
 
 /* A 640 x 448 picture (LoadingScreen's) as a frame dump, as Gs::WriteBmp writes the GS's. */
-bool WriteCoverBmp(const std::string& path, const std::vector<u32>& pixels) {
+bool WriteCoverBmp(const std::string& path, const std::vector<u32>& pixels, u32 w = 640, u32 h = 448) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
-    const u32 w = 640, h = 448, data = w * h * 4;
+    const u32 data = w * h * 4;
     u8 header[54] = {'B', 'M'};
     auto put32 = [&](int at, u32 v) { std::memcpy(header + at, &v, 4); };
     put32(2, 54 + data);
@@ -498,7 +498,7 @@ bool WriteCoverBmp(const std::string& path, const std::vector<u32>& pixels) {
     header[28] = 32;
     put32(34, data);
     std::fwrite(header, 1, 54, f);
-    std::fwrite(pixels.data(), 4, pixels.size(), f);
+    std::fwrite(pixels.data(), 4, std::min<std::size_t>(pixels.size(), std::size_t(w) * h), f);
     std::fclose(f);
     return true;
 }
@@ -699,6 +699,12 @@ void FinishCapture(u64 frame) {
         g.trace_out = stderr;
     }
     const std::string screen = GpuCaptureScreen(g_capture_dir);
+    // What a port shows in the game's place or over it (its own page, a film,
+    // a loading screen): not in the GS, so a picture of its own.
+    std::vector<u32> shown;
+    u32 shown_w = 640, shown_h = 448;
+    if (LoadingScreen(&shown) || MoviePicture(&shown, &shown_w, &shown_h) || PagePicture(&shown, &shown_w, &shown_h))
+        WriteCoverBmp(g_capture_dir + "/shown.bmp", shown, shown_w, shown_h);
     g.Finish();
     if (g.on_memory) g.on_memory(0, 16384, false);      // the GPU's drawing, back in memory
     if (std::FILE* f = std::fopen((g_capture_dir + "/gsmem.bin").c_str(), "wb")) {
@@ -708,7 +714,7 @@ void FinishCapture(u64 frame) {
     if (std::FILE* f = std::fopen((g_capture_dir + "/info.txt").c_str(), "w")) {
         std::fprintf(f, "frame %llu\n%s\nresolution setting: %s\n", static_cast<unsigned long long>(frame),
                      screen.c_str(), Setting("resolution", "original").c_str());
-        std::fprintf(f, "files: screen.bmp (as drawn, at the internal resolution), screen_1x.bmp (the PS2's "
+        std::fprintf(f, "files: shown.bmp (the port's own page, film or loading screen, if one was up), screen.bmp (as drawn, at the internal resolution), screen_1x.bmp (the PS2's "
                         "640x448), passes/ (each target as a pass left it, at 1x), gsmem.bin (GS local memory "
                         "after the frame: engine/tools/gsmem.py), trace.txt (the frame's GS packets and "
                         "primitives), replay.bin (the frames' GS stream: --gs-replay, PS2HOST_REPLAY_GPU, "
