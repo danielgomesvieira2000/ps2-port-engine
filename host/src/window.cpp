@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -639,6 +640,28 @@ void SetMouseCaptured(bool on) {
 void RaiseWindow() {
 #ifdef PS2HOST_VULKAN
     if (g_display) g_display->Raise();
+#endif
+}
+
+void WindowPressesRead(u64 frame) {
+#ifdef PS2HOST_VULKAN
+    if (!g_display) return;
+    g_display->PressesRead();
+    /* A test's: PS2HOST_TEST_TAPS=BUTTON@FRAME,... - a controller of its own in the window, its buttons (SDL's numbers: 0
+       Cross, 1 Circle, 6 Start) pressed and let go between two frames. */
+    static std::multimap<u64, int> taps = [] {
+        std::multimap<u64, int> all;
+        const char* at = std::getenv("PS2HOST_TEST_TAPS");
+        int button, used;
+        unsigned long long when;
+        for (; at && std::sscanf(at, "%d@%llu%n", &button, &when, &used) == 2; at += used + (at[used] == ',')) all.emplace(when, button);
+        return all;
+    }();
+    static bool there = false;
+    if (!taps.empty() && !there) there = true, g_display->TestTap(-1);
+    while (!taps.empty() && taps.begin()->first <= frame) g_display->TestTap(taps.begin()->second), taps.erase(taps.begin());
+#else
+    (void)frame;
 #endif
 }
 

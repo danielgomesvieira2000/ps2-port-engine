@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -749,7 +750,96 @@ void KeepUnread(u32 port) {
     u.line.push_back(one);
     while (u.line.front().at + kUnreadNs < one.at) u.line.pop_front();
 }
+
+// HostDevicePadForStep's and HostKeysForStep's: the same for a device or the keyboard as it was each frame.
+template <class State, class Bits>
+struct StepLine {
+    struct One {
+        u64 at;
+        State state;
+    };
+    std::deque<One> line;
+    bool valid = false;
+    State last{};
+
+    void Keep(const State& now) {
+        const u64 at = ClockNs();
+        line.push_back({at, now});
+        while (line.front().at + kUnreadNs < at) line.pop_front();
+    }
+    void Clear() { line.clear(), valid = false; }
+    void Now() {
+        if (!line.empty()) last = line.back().state, valid = true, line.clear();
+    }
+    bool There() const { return valid || !line.empty(); }
+    template <class BitsOf>
+    void Step(BitsOf bits) {
+        if (!valid) last = line.front().state, valid = true;
+        Bits changed{};
+        while (!g_pad_hold && !line.empty()) {
+            const Bits change = bits(last) ^ bits(line.front().state);
+            if ((change & changed) != Bits{}) break;
+            changed |= change;
+            last = line.front().state;
+            line.pop_front();
+        }
+    }
+};
+using Keys = std::bitset<256>;
+std::map<std::pair<u32, u32>, StepLine<HostPadState, u32>> g_step_pads;     // by reader and device
+struct StepKeys : StepLine<Keys, Keys> {
+    bool asked = false;
+} g_step_keys[kStepReaders];
+
+void KeepStepDevices() {
+    // (PS2HOST_STEP_DEVICES=0, a test's: the devices as they are now, as before there were lines)
+    static const bool off = [] { const char* e = std::getenv("PS2HOST_STEP_DEVICES"); return e && *e == '0'; }();
+    const bool steady = HighFpsSteady() && !off;
+    for (auto& [who, line] : g_step_pads) {
+        HostPadState now;
+        if (steady && HostDevicePad(who.second, &now)) line.Keep(now);
+        else line.Clear();
+    }
+    Keys now;
+    bool read = false;
+    for (StepKeys& k : g_step_keys) {
+        if (!steady || !k.asked) {
+            k.Clear();
+            continue;
+        }
+        if (!read)
+            for (int key = 1; key < 256; ++key) now[std::size_t(key)] = HostKeyDown(key);
+        read = true;
+        k.Keep(now);
+    }
+}
 }  // namespace
+
+bool HostDevicePadForStep(u32 reader, u32 id, HostPadState* state) {
+    if (!HostDevicePad(id, state)) return false;
+    auto& line = g_step_pads[{reader, id}];
+    if (!line.There()) return true;                         // (its first read, or not in steady time)
+    line.Step([](const HostPadState& pad) { return u32(pad.buttons); });
+    *state = line.last;
+    return true;
+}
+
+void HostKeysForStep(u32 reader) {
+    if (reader >= kStepReaders) return;
+    g_step_keys[reader].asked = true;
+    if (g_step_keys[reader].There()) g_step_keys[reader].Step([](const Keys& keys) { return keys; });
+}
+
+bool HostStepKeyDown(u32 reader, int key) {
+    if (reader >= kStepReaders || key <= 0 || key >= 256 || !g_step_keys[reader].valid) return HostKeyDown(key);
+    return g_step_keys[reader].last[std::size_t(key)];
+}
+
+void StepDevicesNow(u32 reader) {
+    for (auto& [who, line] : g_step_pads)
+        if (who.first == reader) line.Now();
+    if (reader < kStepReaders) g_step_keys[reader].Now();
+}
 
 static_assert(kPadReportBytes == kDataBytes);
 
@@ -805,6 +895,7 @@ void DbcFrame() {
         if (r.valid) PadData(port, r.data), made[port] = true;
         KeepUnread(port);
     }
+    KeepStepDevices();
     for (auto& [id, s] : d.sockets) {
         const bool present = Present(s.port);
         if (d.work) m.Write(d.work + 4 * u32(id), present ? 1 : 0, 4);
@@ -829,6 +920,7 @@ void DbcFrame() {
         for (u32 i = 0; i < kProfileBytes; ++i) m.Write(b + 0x1C + kDataBytes + i, profile[i], 1);
         m.Write(b + 0x7C, ++s.counter, 4);
     }
+    WindowPressesRead(g_frame);
 }
 
 void InstallDbc() {

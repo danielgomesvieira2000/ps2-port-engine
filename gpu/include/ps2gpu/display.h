@@ -222,6 +222,13 @@ public:
     };
     virtual std::vector<ControllerInfo> Controllers() const { return {}; }
     virtual bool PadOf(std::uint32_t id, PadState* state) const { (void)id, (void)state; return false; }
+    /* A key or a button that went down reads as down until this is called,
+       though it was let go meanwhile: a press between two of the game's
+       frames, when a slow PC loses some, is in the next one's report. */
+    virtual void PressesRead() {}
+    /* A test's: a controller of its own, and a button (an SDL_GamepadButton)
+       pressed and let go between two frames. */
+    virtual void TestTap(int button) { (void)button; }
     /* The controller's motors, 0-65535 each (the low-frequency, large one;
        the high-frequency, small one), until set again - 0, 0 stops them.
        Taken up by the window's own thread (Pump). SetRumble sets every

@@ -763,6 +763,8 @@ void SetPortsSplit(bool on);
    (none: every one). */
 std::vector<HostDevice> WindowControllers();
 bool WindowControllerPad(u32 id, HostPadState* state);
+/* Frame `frame`'s reports are made: what went down before them is not held any longer (Display::PressesRead). */
+void WindowPressesRead(u64 frame);
 void HostRumbleOf(u32 id, u8 large, u8 small);
 void HostTriggerTargets(const std::vector<u32>& ids);
 void ResetPortDevices();

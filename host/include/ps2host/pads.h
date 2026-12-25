@@ -17,6 +17,8 @@
 
 namespace ps2host {
 
+struct HostPadState;                    // run.h
+
 constexpr u32 kPadReportBytes = 18;
 
 /* From now on port `port`'s report is made each frame. */
@@ -32,6 +34,17 @@ bool PadReport(u32 port, u8* report);
    next one of the same button, which waits for the next step (half a second
    at most). So a press between two steps is seen, once. */
 bool PadReportForStep(u32 port, u8* report);
+/* The same for one device (run.h's HostDevicePad) and for the keyboard, for a
+   game that reads its players' own devices - a split screen's. Each reader (a
+   number of the game's, up to kStepReaders) goes through all that was pressed
+   on its own: what one has read another still sees. A device is kept for a
+   reader from its first read on; outside steady time both read the device as
+   it is now. StepDevicesNow: what the reader has not read yet is let go. */
+constexpr u32 kStepReaders = 4;
+bool HostDevicePadForStep(u32 reader, u32 id, HostPadState* state);
+void HostKeysForStep(u32 reader);                   // the keyboard goes on to this step's
+bool HostStepKeyDown(u32 reader, int key);          // ... a key in it (HostKeyDown's)
+void StepDevicesNow(u32 reader);
 /* A port's motors: the large one's force, the small one 0 or 255. */
 void SetPadMotors(u32 port, u8 large, u8 small);
 

@@ -407,6 +407,49 @@ bool SdlWindowDisplay::Fullscreen() const {
     return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
 }
 
+namespace {
+// SDL's buttons by position (south is the DualShock's cross) to DualShock 2 inputs.
+constexpr std::pair<SDL_GamepadButton, int> kButtons[] = {
+    {SDL_GAMEPAD_BUTTON_BACK, 0}, {SDL_GAMEPAD_BUTTON_LEFT_STICK, 1}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, 2},
+    {SDL_GAMEPAD_BUTTON_START, 3}, {SDL_GAMEPAD_BUTTON_DPAD_UP, 4}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, 5},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, 6}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, 7},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 10}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 11},
+    {SDL_GAMEPAD_BUTTON_NORTH, 12}, {SDL_GAMEPAD_BUTTON_EAST, 13}, {SDL_GAMEPAD_BUTTON_SOUTH, 14},
+    {SDL_GAMEPAD_BUTTON_WEST, 15}};
+constexpr int kTriggerPressed = 8192;       // of 32767: L2 and R2 are pressed past a quarter of their travel
+
+std::uint16_t InputOf(SDL_GamepadButton button) {
+    for (const auto& [b, input] : kButtons)
+        if (b == button) return std::uint16_t(1u << input);
+    return 0;
+}
+std::uint16_t TriggerInput(SDL_GamepadAxis axis, int value) {
+    if (value <= kTriggerPressed) return 0;
+    return axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? 1u << 8 : axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ? 1u << 9 : 0u;
+}
+}  // namespace
+
+void SdlWindowDisplay::TestTap(int button) {
+    if (!test_pad_) {
+        if (!g_use_controllers) {               // (a scripted run reads no other: SDL_EVENT_GAMEPAD_ADDED)
+            SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
+            if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) std::fprintf(stderr, "[window] no test controller: %s\n", SDL_GetError());
+        }
+        SDL_VirtualJoystickDesc pad;
+        SDL_INIT_INTERFACE(&pad);
+        pad.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        pad.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        pad.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        pad.name = "Test controller";
+        const SDL_JoystickID id = SDL_AttachVirtualJoystick(&pad);
+        test_pad_ = id ? SDL_OpenJoystick(id) : nullptr;
+        if (!test_pad_) std::fprintf(stderr, "[window] no test controller: %s\n", SDL_GetError());
+        return;
+    }
+    if (button < 0) return;
+    for (const bool down : {true, false}) SDL_SetJoystickVirtualButton(test_pad_, button, down), SDL_UpdateJoysticks();
+}
+
 bool SdlWindowDisplay::Pump() {
     {
         std::lock_guard<std::mutex> hold(title_lock_);
@@ -455,8 +498,24 @@ bool SdlWindowDisplay::Pump() {
         }
     }
     ApplyPlacement();
+    if (presses_read_.exchange(false)) {
+        for (auto& key : tapped_keys_) key.store(false, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> hold(pads_lock_);
+        for (Gamepad& g : pads_) g.tapped = 0;
+    }
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && std::size_t(e.key.scancode) < std::size(tapped_keys_))
+            tapped_keys_[e.key.scancode].store(true, std::memory_order_relaxed);
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST)
+            for (auto& key : tapped_keys_) key.store(false, std::memory_order_relaxed);
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+            const bool button = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+            const std::uint16_t input = button ? InputOf(SDL_GamepadButton(e.gbutton.button)) : TriggerInput(SDL_GamepadAxis(e.gaxis.axis), e.gaxis.value);
+            std::lock_guard<std::mutex> hold(pads_lock_);
+            for (Gamepad& g : pads_)
+                if (g.id == (button ? e.gbutton.which : e.gaxis.which)) g.tapped |= input;
+        }
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             if (!closed_) std::fprintf(stderr, "[window] closed (SDL event 0x%X)\n", unsigned(e.type));
             closed_ = true;
@@ -517,7 +576,7 @@ bool SdlWindowDisplay::Pump() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
             std::lock_guard<std::mutex> hold(pads_lock_);
-            if (!FindPad(e.gdevice.which)) {
+            if (!FindPad(e.gdevice.which) && (g_use_controllers || (test_pad_ && e.gdevice.which == SDL_GetJoystickID(test_pad_)))) {
                 if (SDL_Gamepad* pad = SDL_OpenGamepad(e.gdevice.which)) {
                     Gamepad g;
                     g.pad = pad;
@@ -659,16 +718,7 @@ std::uint8_t FamilyOf(SDL_Gamepad* pad) {
 }
 
 /* One controller as a DualShock 2 reads. */
-Display::PadState ReadPad(SDL_Gamepad* pad) {
-    // SDL's buttons by position (south is the DualShock's cross) to
-    // DualShock 2 inputs.
-    static const std::pair<SDL_GamepadButton, int> kButtons[] = {
-        {SDL_GAMEPAD_BUTTON_BACK, 0}, {SDL_GAMEPAD_BUTTON_LEFT_STICK, 1}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, 2},
-        {SDL_GAMEPAD_BUTTON_START, 3}, {SDL_GAMEPAD_BUTTON_DPAD_UP, 4}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, 5},
-        {SDL_GAMEPAD_BUTTON_DPAD_DOWN, 6}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, 7},
-        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 10}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 11},
-        {SDL_GAMEPAD_BUTTON_NORTH, 12}, {SDL_GAMEPAD_BUTTON_EAST, 13}, {SDL_GAMEPAD_BUTTON_SOUTH, 14},
-        {SDL_GAMEPAD_BUTTON_WEST, 15}};
+Display::PadState ReadPad(SDL_Gamepad* pad, std::uint16_t tapped) {
     Display::PadState s;
     for (const auto& [button, input] : kButtons)
         if (SDL_GetGamepadButton(pad, button)) s.buttons |= std::uint16_t(1u << input);
@@ -677,8 +727,9 @@ Display::PadState ReadPad(SDL_Gamepad* pad) {
     const int r2 = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
     s.l2 = std::uint8_t(std::clamp(l2, 0, 32767) >> 7);
     s.r2 = std::uint8_t(std::clamp(r2, 0, 32767) >> 7);
-    if (l2 > 8192) s.buttons |= 1u << 8;
-    if (r2 > 8192) s.buttons |= 1u << 9;
+    s.buttons |= TriggerInput(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, l2) | TriggerInput(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, r2) | tapped;
+    if ((tapped & 1u << 8) && l2 <= kTriggerPressed) s.l2 = 255;
+    if ((tapped & 1u << 9) && r2 <= kTriggerPressed) s.r2 = 255;
     // Sticks: -32768-32767 to 0-255, down and right the larger, as the
     // DualShock's; a small dead zone reads as centred.
     static const SDL_GamepadAxis kAxes[4] = {SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY,
@@ -737,7 +788,7 @@ bool SdlWindowDisplay::Pad(PadState* state) const {
     {
         std::lock_guard<std::mutex> hold(pads_lock_);
         if (!pads_.empty()) {
-            *state = ReadPad(pads_.front().pad);
+            *state = ReadPad(pads_.front().pad, pads_.front().tapped);
             return true;
         }
     }
@@ -757,7 +808,7 @@ bool SdlWindowDisplay::PadOf(std::uint32_t id, PadState* state) const {
     std::lock_guard<std::mutex> hold(pads_lock_);
     const Gamepad* g = FindPad(id);
     if (!g) return false;
-    *state = ReadPad(g->pad);
+    *state = ReadPad(g->pad, g->tapped);
     return true;
 }
 
@@ -842,7 +893,9 @@ bool SdlWindowDisplay::KeyDown(int scancode) const {
 #ifdef __ANDROID__
     if (scancode == SDL_SCANCODE_ESCAPE && keys && SDL_SCANCODE_AC_BACK < n && keys[SDL_SCANCODE_AC_BACK]) return true;
 #endif
-    return keys && scancode >= 0 && scancode < n && keys[scancode];
+    if (scancode < 0) return false;
+    if (std::size_t(scancode) < std::size(tapped_keys_) && tapped_keys_[scancode].load(std::memory_order_relaxed)) return true;
+    return keys && scancode < n && keys[scancode];
 }
 
 bool SdlWindowDisplay::RefreshTiming(double* period_ns, std::uint64_t* blank_ns) const {

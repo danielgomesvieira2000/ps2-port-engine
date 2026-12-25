@@ -146,6 +146,8 @@ public:
     }
     bool Pad(PadState* state) const override;
     bool PadOf(std::uint32_t id, PadState* state) const override;
+    void PressesRead() override { presses_read_.store(true); }
+    void TestTap(int button) override;
     std::vector<ControllerInfo> Controllers() const override;
     void SetRumble(std::uint16_t large, std::uint16_t small) override {
         std::lock_guard<std::mutex> hold(pads_lock_);
@@ -261,7 +263,11 @@ private:
         std::uint64_t rumble_renewed = 0;   // when SDL was last told (ms): its rumble lasts a while
         bool triggers_unsent = true;        // (plugged in since they were sent)
         TriggerEffect triggers_sent[2];
+        std::uint16_t tapped = 0;           // went down since the last PressesRead (PadState's bits)
     };
+    std::atomic<bool> presses_read_{false};
+    std::atomic<bool> tapped_keys_[512] = {};
+    SDL_Joystick* test_pad_ = nullptr;      // TestTap's
     mutable std::mutex pads_lock_;
     std::vector<Gamepad> pads_;
     std::vector<std::uint32_t> trigger_targets_;        // SetTriggerTargets: none, every controller
