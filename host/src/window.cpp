@@ -903,10 +903,11 @@ void DrawOverlay(const std::vector<std::string>& lines) {
     std::vector<std::uint32_t> pixels(std::size_t(width) * height, 0xFF101420u);    // RGB(16, 20, 32), as GDI leaves it
     std::vector<float> quads(4 * 1024 * 4);
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        const bool chosen = !lines[i].empty() && lines[i][0] == '>';
+        const bool bare = !lines[i].empty() && lines[i][0] == kYellow;     // (its mark not drawn)
+        const bool chosen = bare || (!lines[i].empty() && lines[i][0] == '>');
         const std::uint32_t colour = chosen ? 0xFFFFD23Cu : i == 0 ? 0xFF78BEFFu : 0xFFEBEBEBu;  // (0xAARRGGBB, GDI's order)
         unsigned char unused[4] = {255, 255, 255, 255};
-        const int n = stb_easy_font_print(0, 0, const_cast<char*>(lines[i].c_str()), unused, quads.data(),
+        const int n = stb_easy_font_print(0, 0, const_cast<char*>(lines[i].c_str()) + (bare ? 1 : 0), unused, quads.data(),
                                           int(quads.size() * sizeof(float)));
         const int x0 = line / 2, y0 = int(i) * line + line / 4 + 1;
         for (int q = 0; q < n; ++q) {
@@ -959,9 +960,10 @@ void RefreshOverlay(bool force) {
         }
     }
 #endif
-    // A badge (a game's few words, at the top right) when no panel is up.
-    const bool badge = lines.empty() && !g_badge.empty();
-    if (badge) lines = {std::string(1, kYellow) + g_badge};
+    // A badge (a game's few words, at the top right) when no panel is up;
+    // the FPS counter goes under it there while it shows.
+    const bool badge = g_overlay_lines.empty() && !g_badge.empty();
+    if (badge) lines.insert(lines.begin(), std::string(1, kYellow) + g_badge);
     static std::vector<std::string> shown;
     static bool shown_right = false;
     if (!force && lines == shown && badge == shown_right) return;     // drawn again only when it changes
