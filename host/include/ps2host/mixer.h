@@ -110,6 +110,8 @@ public:
        reverb against the SPU2's (Mixer::ConsoleEcho). */
     void Beside(bool on, std::uint64_t from) { beside_ = on; beside_from_ = from; }
     /* `count` frames of its input, stereo, from sample number `first`; adds its output at the gains. */
+    /* What is in it gone. */
+    void Clear();
     void Process(const float* in, float* out, std::size_t count, std::uint64_t first, float left, float right,
                  float* solo = nullptr);
 
@@ -149,6 +151,8 @@ public:
     Mixer();
     /* Every voice silent, the buses at full, the reverbs off. */
     void Reset();
+    /* Set up as `other` is - its buses' volumes, its reverbs, empty - with nothing sounding. */
+    void SetUpAs(const Mixer& other);
 
     void Start(int bus, int voice, const Note& note);
     void Gains(int bus, int voice, float left, float right);
@@ -182,6 +186,9 @@ public:
     };
     void SetSolo(Solo* solo) { solo_ = solo; }
 
+    /* Mix's last step alone: the host's inputs onto the game's effects. */
+    static void AddInputs(const MixTaken& inputs, std::size_t count, float* out);
+
 private:
     struct Voice {
         SamplePtr sample;
@@ -199,7 +206,6 @@ private:
     };
     bool Render(Voice& v, std::size_t count, float* out);
     void MixBlock(std::uint64_t first, std::size_t count, float* out, std::size_t total, std::size_t offset);
-    static void AddInputs(const MixTaken& inputs, std::size_t count, float* out);
     Bus buses_[kBuses];
     std::uint64_t next_ = 0;            // the sample number after the last mixed
     Solo* solo_ = nullptr;
@@ -220,8 +226,31 @@ void ChooseWith(std::function<Path()> choose);
 void SettingsLoaded();
 bool Native();                  // the mixer plays (Native, Check)
 bool Spu2();                    // the SPU2's model is driven (Spu2, Check)
-/* The mixer that is heard. */
+/* The mixer that is heard: the part's in use. */
 Mixer& Main();
+
+/* PARTS: a game that runs as several at once in one program (two rooms of it,
+   each with sounds of its own) has a mixer and a synthesizer (hsyn.h) for
+   each. One part, 0, is what a game has as long as nobody asks for more, and
+   the mix is then that mixer's own. All of this is for the sound worker's
+   thread (libsd::Post). */
+constexpr int kParts = 4;
+/* Whose Main() is, and hsyn's state, from now on. */
+void UsePart(int part);
+int PartInUse();
+/* Mixed from now on, at `level` from the first sample. */
+void PartBegins(int part, float level);
+/* Its level (1 full) reached over `seconds`. At 0 the part stands still:
+   nothing of it is mixed, and all goes on from there at the next level; its
+   driver does not step it either (PartStands). */
+void PartLevel(int part, float level, float seconds);
+bool PartStands(int part);
+/* Faded away over `seconds`, and then no part any more. */
+void PartEnds(int part, float seconds);
+/* The two change places: mixer, level and all. */
+void SwapParts(int a, int b);
+/* The next `count` frames of every part, and the host's inputs. */
+void MixParts(std::uint64_t first, std::size_t count, const MixTaken* inputs, float* out);
 
 /* The samples due by the emulated clock, counted (what Spu2::Due counts). */
 class SampleClock {

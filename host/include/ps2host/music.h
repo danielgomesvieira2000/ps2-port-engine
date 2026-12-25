@@ -56,7 +56,7 @@ void MovieSoundStop();
    clock as MovieSound's; a gain per side (linear); paused, it holds where it
    is; running dry, it is silent. `HostStreamPlayed` - its frames taken so far
    - says how far it is. */
-constexpr int kHostStreams = 8;
+constexpr int kHostStreams = 24;
 void HostStreamPush(int id, const short* frames, std::size_t count);
 std::size_t HostStreamQueued(int id);
 void HostStreamGain(int id, float left, float right);

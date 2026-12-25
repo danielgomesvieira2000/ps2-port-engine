@@ -2862,6 +2862,57 @@ void MixerTakesTheHostsInputs() {
     }
 }
 
+// A split screen's parts: alone, part 0 is a mixer as ever; two sound together and stay below full scale; one at level 0
+// stands still and goes on where it was; one that has ended is gone.
+void PartsOfTheMixer() {
+    using namespace ps2host;
+    std::vector<std::uint8_t> data;
+    std::uint32_t seed = 11;
+    for (int b = 0; b < 64; ++b) {
+        data.push_back(0x00);
+        data.push_back(std::uint8_t(b == 63 ? 3 : b == 0 ? 4 : 0));
+        for (int k = 0; k < 14; ++k) data.push_back(std::uint8_t((seed = seed * 1103515245 + 12345) >> 16));
+    }
+    mixer::Note note;
+    note.sample = mixer::DecodeAdpcm(data.data(), data.size());
+    note.left = note.right = 0.9f;
+    note.attack_decay = 0x000F, note.sustain_release = 0x1FC0;
+    constexpr std::size_t kCount = 480;
+    u64 at = 0;
+    std::vector<float> out(2 * kCount), alone(2 * kCount);
+    const auto most = [&] { float m = 0; for (float v : out) m = std::max(m, std::fabs(v)); return m; };
+    mixer::Mixer one;
+    one.Start(1, 0, note);
+    mixer::UsePart(0);
+    mixer::Main().Start(1, 0, note);
+    const auto step = [&] { mixer::MixParts(at, kCount, nullptr, out.data()), at += kCount; };
+    bool same = true;
+    for (int t = 0; t < 20; ++t) one.Mix(at, kCount, nullptr, alone.data()), step(), same = same && out == alone;
+    Check(same && most() > 0.1f, "mixer: part 0 alone is a mixer as it was");
+    mixer::UsePart(1);
+    mixer::Main().SetUpAs(one);
+    mixer::Main().Start(1, 0, note);
+    mixer::PartBegins(1, 1);
+    float loudest = 0;
+    for (int t = 0; t < 20; ++t) step(), loudest = std::max(loudest, most());
+    Check(loudest > 0.5f && loudest <= 0.98f, "mixer: two parts together stay below full scale");
+    mixer::PartLevel(0, 0, 0);
+    mixer::PartLevel(1, 0, 0);
+    step();
+    Check(most() == 0 && mixer::PartStands(0) && mixer::PartStands(1), "mixer: parts at level 0 stand still");
+    mixer::SwapParts(0, 1);
+    mixer::PartLevel(0, 1, 0);
+    step();
+    Check(most() > 0.1f, "mixer: a part goes on");
+    mixer::PartEnds(1, 0);
+    mixer::PartEnds(0, 0.001f);
+    step(), step();
+    Check(most() == 0, "mixer: a part ended is silent");
+    mixer::UsePart(0);
+    mixer::Main().Reset();
+    mixer::PartBegins(0, 1);
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--save-worker") == 0) return SaveWorker(argv[2]);
     const std::string program = argc > 0 ? std::filesystem::absolute(argv[0]).string() : std::string();
@@ -2927,6 +2978,7 @@ int main(int argc, char** argv) {
     MixerPlaysAsTheSpu2();
     EchoHasNoGap();
     MixerTakesTheHostsInputs();
+    PartsOfTheMixer();
     PanelOpensUnlessLeftOut();              // (the last: its key stays held)
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;

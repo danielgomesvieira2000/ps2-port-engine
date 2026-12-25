@@ -203,6 +203,15 @@ before the mixer was made (zoo_street, dt_licker, items_pick). A player's movie
 with its own sound track: the same with both. Not tried: a sound device, File
 #1, Linux and Android builds, play over the network.
 
+### Several of them at once: parts
+
+A game that runs more than one world in one program (a split screen whose players are in different rooms) can give each
+its own sounds. The mixer has up to four **parts** (`mixer::UsePart`, `PartBegins`, `PartLevel`, `PartEnds`), each a whole
+mixer - voices, both reverbs, volumes - with a level that fades, and `ps2host::hsyn` has a synthesizer (ports, banks) for
+each; both speak of the part in use. A part at level 0 is not worked out: its voices stand still and go on later.
+`hsyn::CopyPart` gives a part the banks of another, not its notes, so nothing sounds twice. All of it belongs to the
+sound's thread. With part 0 alone, at full, the samples are the ones there were before (compared bit for bit).
+
 ### Possible improvements (not done: they change the sound)
 
 - A better interpolation (6-point or windowed sinc): brighter, less aliasing.

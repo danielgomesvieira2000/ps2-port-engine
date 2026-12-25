@@ -55,4 +55,14 @@ void ChannelState(int port, u8 out[16]);
 /* modhsyn#18: 0 mono (pan ignored), 1 stereo. */
 void SetOutputMode(int stereo);
 
+/* The synthesizer of each of the mixer's parts (mixer.h: UsePart says whose is
+   meant by all of the above). */
+/* Part `to`, set up as `from` is - its banks, channels, volumes and reverbs -
+   with nothing sounding; its mixer too. */
+void CopyPart(int from, int to);
+/* One port's bank and channels, from a part to another, whose voices of it are cut. */
+void CopyPort(int from, int to, int port);
+/* The two change places, their mixers too. */
+void SwapParts(int a, int b);
+
 }  // namespace ps2host::hsyn

@@ -9,6 +9,8 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "ps2host/libsd.h"
@@ -33,7 +35,8 @@ u16 Le16(const u8* p) { return u16(p[0] | p[1] << 8); }
    for the port's own mixer, the BD itself and its samples decoded, each as it
    is first played. */
 struct Bank {
-    std::vector<u8> hd, bd;
+    std::vector<u8> hd;
+    std::shared_ptr<const std::vector<u8>> bd;          // (one for all the parts that have the bank)
     std::map<u32, mixer::SamplePtr> samples;
     u32 spu = 0;
     u32 prog = 0, sset = 0, smpl = 0, vagi = 0;     // the chunks' offsets in the HD
@@ -102,10 +105,13 @@ struct Synth {
     unsigned long long counter = 0;
 };
 
-Synth& Y() {
-    static Synth* const s = new Synth;          // (kept: the sound worker runs to the program's end)
-    return *s;
+Synth*& Of(int part) {
+    static Synth* of[mixer::kParts] = {new Synth};      // (kept: the sound worker runs to the program's end)
+    if (!of[part]) of[part] = new Synth;
+    return of[part];
 }
+/* The synthesizer of the mixer's part in use. */
+Synth& Y() { return *Of(mixer::PartInUse()); }
 
 void Warn(const char* what) {
     static int count = 0;
@@ -168,7 +174,7 @@ u32 Pitch(const Voice& v) {
 mixer::SamplePtr SampleAt(Bank& b, u32 at) {
     mixer::SamplePtr& s = b.samples[at];
     if (!s) {
-        s = at < b.bd.size() ? mixer::DecodeAdpcm(&b.bd[at], b.bd.size() - at) : mixer::DecodeAdpcm(nullptr, 0);
+        s = b.bd && at < b.bd->size() ? mixer::DecodeAdpcm(&(*b.bd)[at], b.bd->size() - at) : mixer::DecodeAdpcm(nullptr, 0);
         if (s->ended_early) Warn("a sample without an end");
     }
     return s;
@@ -611,7 +617,7 @@ bool Load(int port, u32 spu_address, const std::vector<u8>& hd, const std::vecto
     if (port < 0 || port >= kPorts) return false;
     Bank b;
     b.hd = hd;
-    if (mixer::Native()) b.bd = bd;
+    if (mixer::Native()) b.bd = std::make_shared<const std::vector<u8>>(bd);
     b.spu = spu_address;
     // "IECSsreV" (SCEIVers), then "IECSdaeH" (SCEIHead) at 0x10: its chunk
     // size, the HD's size, the BD's, then the Prog, Sset, Smpl, Vagi chunks.
@@ -669,5 +675,37 @@ void ChannelState(int port, u8 out[16]) {
 }
 
 void SetOutputMode(int stereo) { Y().mono = stereo == 0; }
+
+void CopyPart(int from, int to) {
+    const int back = mixer::PartInUse();
+    mixer::UsePart(from);
+    const mixer::Mixer& theirs = mixer::Main();
+    const Synth& of = Y();
+    mixer::UsePart(to);
+    mixer::Main().SetUpAs(theirs);
+    Init();
+    Synth& y = Y();
+    y.mono = of.mono;
+    for (int core = 0; core < 2; ++core) y.effect[core] = of.effect[core];
+    for (int port = 0; port < kPorts; ++port) {
+        y.ports[port] = of.ports[port];
+        y.ports[port].messages.clear();                 // (what was asked for sounds there)
+    }
+    mixer::UsePart(back);
+}
+void CopyPort(int from, int to, int port) {
+    if (port < 0 || port >= kPorts) return;
+    const int back = mixer::PartInUse();
+    mixer::UsePart(to);
+    AllSoundOff(port);
+    Y().ports[port] = Of(from)->ports[port];
+    Y().ports[port].messages.clear();
+    mixer::UsePart(back);
+}
+void SwapParts(int a, int b) {
+    Of(a), Of(b);
+    std::swap(Of(a), Of(b));
+    mixer::SwapParts(a, b);
+}
 
 }  // namespace ps2host::hsyn

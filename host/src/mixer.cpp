@@ -211,6 +211,13 @@ float Sides(const float* ring, u32 middle) {
 
 Reverb::Reverb() : memory_(kReverbMemory) {}
 
+void Reverb::Clear() {
+    std::fill(memory_.begin(), memory_.end(), 0.0f);
+    std::memset(down_, 0, sizeof down_);
+    std::memset(up_, 0, sizeof up_);
+    asleep_ = true;
+}
+
 bool Reverb::Set(int preset, int delay, int feedback, bool clear) {
     if (preset < 0 || preset > 9) return false;
     std::uint16_t data[32];
@@ -379,6 +386,21 @@ void Mixer::Reset() {
 void Mixer::ConsoleEcho(bool on) {
     console_echo_ = on;
     buses_[1].reverb.Beside(on && bus0_off_, next_);
+}
+
+void Mixer::SetUpAs(const Mixer& other) {
+    console_echo_ = other.console_echo_;
+    bus0_off_ = other.bus0_off_;
+    next_ = other.next_;
+    for (int k = 0; k < kBuses; ++k) {
+        Bus& b = buses_[k];
+        for (Voice& v : b.voices) v = Voice();
+        const Bus& from = other.buses_[k];
+        b.left = from.left, b.right = from.right;
+        b.reverb_left = from.reverb_left, b.reverb_right = from.reverb_right;
+        b.reverb = from.reverb;
+        b.reverb.Clear();
+    }
 }
 
 void Mixer::Start(int bus, int voice, const Note& note) {
@@ -583,9 +605,117 @@ void UsePath(Path path) {
 bool Native() { return g_path != Path::Spu2; }
 bool Spu2() { return g_path != Path::Native; }
 
-Mixer& Main() {
-    static Mixer* const mixer = new Mixer;      // (kept: the sound worker runs to the program's end)
-    return *mixer;
+namespace {
+struct Part {
+    Mixer* mixer = nullptr;             // (kept: the sound worker runs to the program's end)
+    bool on = false, ends = false;
+    float level = 1, to = 1, step = 0;  // (step: a sample)
+};
+struct Parts {
+    Part part[kParts];
+    int now = 0;
+    bool several = false;               // another than part 0, or that one not at full
+    Parts() { part[0].on = true; }
+    void Note() {
+        several = !part[0].on || part[0].level != 1 || part[0].to != 1;
+        for (int i = 1; i < kParts; ++i) several = several || part[i].on;
+    }
+};
+Parts& P() {
+    static Parts* const parts = new Parts;
+    return *parts;
+}
+Mixer& Of(int part) {
+    Part& p = P().part[part];
+    if (!p.mixer) p.mixer = new Mixer;
+    return *p.mixer;
+}
+/* Several rooms' sounds together go over full scale where one's seldom does. Turned down for the moment instead of cut off:
+   down within 2 ms before a peak (as far as these frames reach back), up again in about 0.3 s. */
+void TurnDown(float* out, std::size_t count) {
+    constexpr float kMost = 0.97f, kDown = 1.0f / 96, kUp = 1.0f / 14400;
+    static float now = 1;
+    static std::vector<float>* const gains = new std::vector<float>;
+    std::vector<float>& gain = *gains;
+    gain.resize(count);
+    float later = 1;
+    for (std::size_t n = count; n-- > 0;) {
+        const float peak = std::max(std::fabs(out[2 * n]), std::fabs(out[2 * n + 1]));
+        later = std::min(later + kDown, peak > kMost ? kMost / peak : 1.0f);
+        gain[n] = later;
+    }
+    for (std::size_t n = 0; n < count; ++n) {
+        now = std::min({now + kUp, gain[n], 1.0f});
+        out[2 * n] *= now, out[2 * n + 1] *= now;
+    }
+}
+bool IsPart(int part) { return part >= 0 && part < kParts; }
+}  // namespace
+
+Mixer& Main() { return Of(P().now); }
+void UsePart(int part) { if (IsPart(part)) P().now = part; }
+int PartInUse() { return P().now; }
+void PartBegins(int part, float level) {
+    if (!IsPart(part)) return;
+    Part& p = P().part[part];
+    p.on = true, p.ends = false;
+    p.level = p.to = level, p.step = 0;
+    P().Note();
+}
+void PartLevel(int part, float level, float seconds) {
+    if (!IsPart(part) || P().part[part].ends) return;
+    Part& p = P().part[part];
+    if (p.to == level && (p.step != 0 || p.level == level)) return;
+    p.to = level;
+    p.step = (level - p.level) / std::max(1.0f, seconds * float(kRate));
+    if (p.step == 0) p.level = level;
+    P().Note();
+}
+bool PartStands(int part) {
+    if (!IsPart(part)) return true;
+    const Part& p = P().part[part];
+    return !p.on || (p.level == 0 && p.to == 0);
+}
+void PartEnds(int part, float seconds) {
+    if (!IsPart(part) || !P().part[part].on) return;
+    PartLevel(part, 0, seconds);
+    Part& p = P().part[part];
+    p.ends = true;
+    if (p.level == 0) p = Part{p.mixer};
+    P().Note();
+}
+void SwapParts(int a, int b) {
+    if (!IsPart(a) || !IsPart(b)) return;
+    std::swap(P().part[a], P().part[b]);
+    P().Note();
+}
+void MixParts(u64 first, std::size_t count, const MixTaken* inputs, float* out) {
+    Parts& all = P();
+    if (!all.several) return Of(0).Mix(first, count, inputs, out);
+    static std::vector<float>* const one = new std::vector<float>;
+    std::fill(out, out + 2 * count, 0.0f);
+    for (int i = 0; i < kParts; ++i) {
+        Part& p = all.part[i];
+        if (!p.on || (p.level == 0 && p.to == 0)) continue;
+        one->assign(2 * count, 0.0f);
+        Of(i).Mix(first, count, nullptr, one->data());
+        for (std::size_t n = 0; n < count; ++n) {
+            if (p.level != p.to) {
+                p.level += p.step;
+                if (p.step > 0 ? p.level >= p.to : p.level <= p.to) p.level = p.to, p.step = 0;
+            }
+            out[2 * n] += (*one)[2 * n] * p.level;
+            out[2 * n + 1] += (*one)[2 * n + 1] * p.level;
+        }
+        if (p.ends && p.level == 0) p = Part{p.mixer};
+    }
+    if (inputs) {
+        one->assign(2 * count, 0.0f);
+        Mixer::AddInputs(*inputs, count, one->data());
+        for (std::size_t n = 0; n < 2 * count; ++n) out[n] += (*one)[n];
+    }
+    TurnDown(out, count);
+    all.Note();
 }
 
 u32 SampleClock::Due(u64 now_us, u64* first) {

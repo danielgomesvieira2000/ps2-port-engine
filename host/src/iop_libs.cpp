@@ -1421,7 +1421,7 @@ bool MixerRun(Sound& s, u64 now) {
             static thread_local std::vector<float> frames;      // (the worker's: it outlives the program's end)
             frames.assign(2 * std::size_t(count), 0.0f);
             if (mixer::Spu2()) sound_check::Mix(S().spu, first, count, *taken);     // (the reference, for the same frames)
-            mixer::Main().Mix(first, count, taken->loading ? nullptr : taken.get(), frames.data());
+            mixer::MixParts(first, count, taken->loading ? nullptr : taken.get(), frames.data());
             if (taken->loading) std::fill(frames.begin(), frames.end(), 0.0f);
             if (mixer::Spu2()) sound_check::Compare(first, count);
             if (heard) AudioFramesMixed(frames.data(), count);
