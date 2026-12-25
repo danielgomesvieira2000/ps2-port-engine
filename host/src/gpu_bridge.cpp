@@ -437,6 +437,7 @@ bool g_present_at_blank_end = false;
 bool g_present_waits = false;
 u64 g_present_frame = 0;
 void PresentWaiting();
+std::map<u32, std::vector<PictureLabel>> g_picture_labels;     // each target's, by its FBP (the GS thread's)
 
 /* PS2HOST_GS_BETWEEN=1: a picture between each two of the game's, made from
    their GS input (gs_blend.h) instead of drawn by the game again - a high
@@ -3807,6 +3808,19 @@ void SavePageFrame(const std::string& path) {
     WriteBmp(path, both, w, w, h);
 }
 
+/* The displayed target's labels (SendPictureLabels), for the display's next image. */
+void GivePictureLabels(ps2gpu::Display& display, u32 fbp) {
+    static bool given = false;
+    const auto found = g_picture_labels.find(fbp);
+    const bool any = found != g_picture_labels.end() && !found->second.empty();
+    if (!any && !given) return;
+    std::vector<ps2gpu::Display::Label> labels;
+    if (any)
+        for (const PictureLabel& l : found->second) labels.push_back({l.pixels, l.width, l.height, l.x, l.y, l.alpha});
+    given = any;
+    display.SetLabels(std::move(labels));
+}
+
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     std::vector<u32> cover;
     u32 cover_w = 0, cover_h = 0;
@@ -3831,6 +3845,7 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
             // internal resolution.
             const u32 k = g_bridge->renderer->Scale();
             const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);    // 224 in field mode
+            GivePictureLabels(display, fbp);
             if (due_ns) display.PresentImageAt(image, layout, std::min(w, 640u * k), std::min(h, lines * k), due_ns);
             else display.PresentImage(image, layout, std::min(w, 640u * k), std::min(h, lines * k));
             return;
@@ -4007,6 +4022,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     g.on_draw = OnDraw;
     if (bridge.primary) {
         g.on_native = OnNative;
+        g.on_labels = [](u32 fbp, u32 number) { g_picture_labels[fbp] = TakePictureLabels(number); };
         // (a capture's replay.bin: the meshes held now, which its native draws may use without sending)
         g.on_record_begin = [](std::FILE* out) {
             for (const auto& [key, words] : TheVerify().meshes) {

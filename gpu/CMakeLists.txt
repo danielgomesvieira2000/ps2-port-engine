@@ -65,7 +65,7 @@ file(GLOB PS2GPU_GENERATED_GLSL ${CMAKE_CURRENT_LIST_DIR}/shaders/generated/*.gl
 file(MAKE_DIRECTORY ${PS2GPU_SHADER_DIR})
 set(PS2GPU_SHADER_HEADERS)
 foreach(shader gs.vert gs_mesh.vert gs_mesh_chars.vert gs_mesh_rw.vert gs.frag date.vert date.frag swizzle.comp decode.comp mipgen.comp msaa_expand.vert msaa_expand.frag depth_load.frag patch.comp shuffle.comp fxaa.comp downsample.comp
-               smaa_edges.comp smaa_weights.comp smaa_blend.comp)
+               smaa_edges.comp smaa_weights.comp smaa_blend.comp labels.comp)
     string(REPLACE "." "_" name ${shader})
     set(out ${PS2GPU_SHADER_DIR}/${name}.h)
     add_custom_command(OUTPUT ${out}

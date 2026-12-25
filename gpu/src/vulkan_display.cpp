@@ -21,6 +21,7 @@
 #include "AreaTex.h"             // gpu/third_party/smaa
 #include "SearchTex.h"
 #include "downsample_comp.h"
+#include "labels_comp.h"
 #include "fxaa_comp.h"
 #include "smaa_blend_comp.h"
 #include "smaa_edges_comp.h"
@@ -76,6 +77,28 @@ public:
     void DrawOverlay(VkImage target);
     /* The reticle into it, before the overlay (DrawReticle). */
     void DrawReticle(VkImage target);
+    // The labels of the image being shown (SetLabels'; under present_lock_): the picture at its shown size in an image of
+    // its own, each label blended into it by labels.comp, and that to the window.
+    std::vector<Label> showing_;
+    VkImage labelled_ = VK_NULL_HANDLE;
+    VkDeviceMemory labelled_memory_ = VK_NULL_HANDLE;
+    VkImageView labelled_view_ = VK_NULL_HANDLE;
+    std::uint32_t labelled_width_ = 0, labelled_height_ = 0;
+    VkBuffer label_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory label_memory_ = VK_NULL_HANDLE;
+    void* label_mapped_ = nullptr;
+    VkDescriptorSetLayout label_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool label_descriptors_ = VK_NULL_HANDLE;
+    VkDescriptorSet label_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout label_layout_ = VK_NULL_HANDLE;
+    VkPipeline label_pipeline_ = VK_NULL_HANDLE;
+    bool labels_failed_ = false;
+    bool EnsureLabels(std::uint32_t width, std::uint32_t height);
+    void DestroyLabelImage();
+    void DestroyLabels();
+    /* `source` (TRANSFER_SRC) at the shown size with the labels on it, in labelled_ (left TRANSFER_SRC); false: none. */
+    bool RecordLabels(VkImage source, std::uint32_t width, std::uint32_t height, std::uint32_t shown_width,
+                      std::uint32_t shown_height);
     VkBuffer reticle_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory reticle_memory_ = VK_NULL_HANDLE;
     void* reticle_mapped_ = nullptr;
@@ -259,6 +282,7 @@ private:
         VkFence copied = VK_NULL_HANDLE;
         std::uint32_t width = 0, height = 0;
         std::uint64_t due_ns = 0;
+        std::vector<Label> labels;
     };
     PacedPicture paced_[kPaced];
     std::uint32_t paced_width_ = 0, paced_height_ = 0;
@@ -865,6 +889,189 @@ void VulkanDisplay::DrawReticle(VkImage target) {
     vkCmdCopyBufferToImage(cmd_, reticle_buffer_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, copies.data());
 }
 
+void VulkanDisplay::DestroyLabelImage() {
+    if (!device_) return;
+    if (labelled_view_) vkDestroyImageView(device_, labelled_view_, nullptr);
+    if (labelled_) vkDestroyImage(device_, labelled_, nullptr);
+    if (labelled_memory_) vkFreeMemory(device_, labelled_memory_, nullptr);
+    labelled_view_ = VK_NULL_HANDLE;
+    labelled_ = VK_NULL_HANDLE;
+    labelled_memory_ = VK_NULL_HANDLE;
+    labelled_width_ = labelled_height_ = 0;
+}
+
+void VulkanDisplay::DestroyLabels() {
+    if (!device_) return;
+    DestroyLabelImage();
+    if (label_pipeline_) vkDestroyPipeline(device_, label_pipeline_, nullptr);
+    if (label_layout_) vkDestroyPipelineLayout(device_, label_layout_, nullptr);
+    if (label_descriptors_) vkDestroyDescriptorPool(device_, label_descriptors_, nullptr);
+    if (label_set_layout_) vkDestroyDescriptorSetLayout(device_, label_set_layout_, nullptr);
+    if (label_buffer_) vkDestroyBuffer(device_, label_buffer_, nullptr);
+    if (label_memory_) vkFreeMemory(device_, label_memory_, nullptr);
+    label_pipeline_ = VK_NULL_HANDLE;
+    label_layout_ = VK_NULL_HANDLE;
+    label_descriptors_ = VK_NULL_HANDLE;
+    label_set_layout_ = VK_NULL_HANDLE;
+    label_set_ = VK_NULL_HANDLE;
+    label_buffer_ = VK_NULL_HANDLE;
+    label_memory_ = VK_NULL_HANDLE;
+    label_mapped_ = nullptr;
+    labels_failed_ = false;
+}
+
+bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height) {
+    if (labels_failed_ || !width || !height) return false;
+    if (labelled_ && width == labelled_width_ && height == labelled_height_) return true;
+    labels_failed_ = true;                  // until it is all made
+    constexpr VkDeviceSize kBytes = VkDeviceSize(kLabelPixels) * 4;
+    if (!label_pipeline_) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = kBytes * kInFlight;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (!Check(vkCreateBuffer(device_, &bci, nullptr, &label_buffer_), "vkCreateBuffer (labels)")) return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device_, label_buffer_, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!Check(vkAllocateMemory(device_, &mai, nullptr, &label_memory_), "vkAllocateMemory (labels)")) return false;
+        vkBindBufferMemory(device_, label_buffer_, label_memory_, 0);
+        if (!Check(vkMapMemory(device_, label_memory_, 0, bci.size, 0, &label_mapped_), "vkMapMemory (labels)")) return false;
+        VkDescriptorSetLayoutBinding bindings[2] = {};
+        for (std::uint32_t i = 0; i < 2; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        lci.bindingCount = 2;
+        lci.pBindings = bindings;
+        if (!Check(vkCreateDescriptorSetLayout(device_, &lci, nullptr, &label_set_layout_), "labels' set layout")) return false;
+        const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 2;
+        dpi.pPoolSizes = sizes;
+        if (!Check(vkCreateDescriptorPool(device_, &dpi, nullptr, &label_descriptors_), "labels' descriptor pool")) return false;
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = label_descriptors_;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &label_set_layout_;
+        if (!Check(vkAllocateDescriptorSets(device_, &dai, &label_set_), "labels' descriptor set")) return false;
+        const VkPushConstantRange one{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &label_set_layout_;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &one;
+        if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &label_layout_), "labels' pipeline layout")) return false;
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = sizeof spirv_labels_comp;
+        smi.pCode = spirv_labels_comp;
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (!Check(vkCreateShaderModule(device_, &smi, nullptr, &module), "labels' shader")) return false;
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = module;
+        cpi.stage.pName = "main";
+        cpi.layout = label_layout_;
+        const VkResult made = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &label_pipeline_);
+        vkDestroyShaderModule(device_, module, nullptr);
+        if (!Check(made, "labels' pipeline")) return false;
+    }
+    // Earlier presents may still read the old image.
+    {
+        std::lock_guard<std::mutex> hold(g_queue_lock);
+        WaitIdle(device_);
+    }
+    DestroyLabelImage();
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!Check(vkCreateImage(device_, &ici, nullptr, &labelled_), "vkCreateImage (labels)")) return false;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device_, labelled_, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!Check(vkAllocateMemory(device_, &mai, nullptr, &labelled_memory_), "vkAllocateMemory (labels)")) return false;
+    vkBindImageMemory(device_, labelled_, labelled_memory_, 0);
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = labelled_;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (!Check(vkCreateImageView(device_, &vci, nullptr, &labelled_view_), "vkCreateImageView (labels)")) return false;
+    const VkDescriptorImageInfo image{VK_NULL_HANDLE, labelled_view_, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorBufferInfo buffer{label_buffer_, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    writes[0].dstSet = writes[1].dstSet = label_set_;
+    writes[0].descriptorCount = writes[1].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[0].pImageInfo = &image;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &buffer;
+    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    labelled_width_ = width;
+    labelled_height_ = height;
+    labels_failed_ = false;
+    return true;
+}
+
+bool VulkanDisplay::RecordLabels(VkImage source, std::uint32_t width, std::uint32_t height, std::uint32_t shown_width,
+                                 std::uint32_t shown_height) {
+    if (showing_.empty() || !EnsureLabels(shown_width, shown_height)) return false;
+    Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageBlit region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = region.srcSubresource;
+    region.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
+    region.dstOffsets[1] = {std::int32_t(shown_width), std::int32_t(shown_height), 1};
+    vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, labelled_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                   &region, VK_FILTER_LINEAR);
+    Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, label_pipeline_);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, label_layout_, 0, 1, &label_set_, 0, nullptr);
+    // This slot's part of the buffer (BeginPresent waited for its fence: no present reads it).
+    std::size_t first = kLabelPixels * std::size_t(slot_);
+    bool again = false;
+    for (const Label& l : showing_) {
+        const std::size_t own = std::size_t(l.width) * l.height;
+        std::memcpy(static_cast<std::uint32_t*>(label_mapped_) + first, l.pixels->data(), own * 4);
+        const float x = l.x * float(shown_width) - float(l.width) / 2, y = l.y * float(shown_height) - float(l.height);
+        const float left = std::floor(x), top = std::floor(y);
+        const struct { std::int32_t at[2]; float part[2]; std::int32_t size[2]; std::uint32_t first; float alpha; } one{
+            {std::int32_t(left), std::int32_t(top)}, {x - left, y - top},
+            {std::int32_t(l.width), std::int32_t(l.height)}, std::uint32_t(first), l.alpha};
+        first += own;
+        if (again)                              // (two may lie over each other)
+            Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        again = true;
+        vkCmdPushConstants(cmd_, label_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof one, &one);
+        vkCmdDispatch(cmd_, (l.width + 8) / 8, (l.height + 8) / 8, 1);
+    }
+    Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    return true;
+}
+
 void VulkanDisplay::DestroyPostImages() {
     if (!device_) return;
     if (post_in_view_) vkDestroyImageView(device_, post_in_view_, nullptr);
@@ -1325,6 +1532,11 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         width = std::uint32_t(dw);
         height = std::uint32_t(dh);
     }
+    if (dw > 0 && dh > 0 && RecordLabels(source, width, height, std::uint32_t(dw), std::uint32_t(dh))) {
+        source = labelled_;
+        width = std::uint32_t(dw);
+        height = std::uint32_t(dh);
+    }
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
@@ -1368,6 +1580,7 @@ bool VulkanDisplay::Present(const std::uint32_t* pixels, std::uint32_t width, st
     Barrier(cmd_, picture_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
+    showing_.clear();
     FinishPresent(index, picture_, width, height);
     return Submit(index);
 }
@@ -1387,6 +1600,7 @@ bool VulkanDisplay::PresentImage(std::uint64_t image, int layout, std::uint32_t 
     // all of it, and back to the layout its renderer has it in.
     Barrier(cmd_, source, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    showing_ = TakeLabels();
     FinishPresent(index, source, width, height);
     Barrier(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT,
             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1522,6 +1736,7 @@ int VulkanDisplay::CopyPaced(std::uint64_t image, int layout, std::uint32_t widt
     p.width = width;
     p.height = height;
     p.due_ns = due_ns;
+    p.labels = TakeLabels();
     if (held) {
         std::lock_guard<std::mutex> hold(paced_lock_);
         held_ = slot;
@@ -1686,6 +1901,7 @@ void VulkanDisplay::PresentLoop() {
         }
         {
             if (began) {
+                showing_ = paced_[slot].labels;
                 FinishPresent(index, paced_[slot].image, paced_[slot].width, paced_[slot].height);
                 Submit(index);
                 PresentObserver observer;
@@ -1925,6 +2141,7 @@ bool VulkanDisplay::ResetDevice() {
     DestroyPicture();
     DestroyPostImages();
     DestroySmaa();
+    DestroyLabels();
     smaa_tables_sent_ = smaa_failed_ = false;
     smaa_width_ = smaa_height_ = 0;
     smaa_for_in_ = VK_NULL_HANDLE;
@@ -2004,6 +2221,7 @@ VulkanDisplay::~VulkanDisplay() {
     DestroyPicture();
     DestroyPostImages();
     DestroySmaa();
+    DestroyLabels();
     if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
     if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
     if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);

@@ -150,6 +150,17 @@ public:
     virtual void SetReticle(std::vector<std::uint32_t> pixels, std::uint32_t width, std::uint32_t height) {
         (void)pixels, (void)width, (void)height;
     }
+    /* Small pictures over the picture (names over heads), at the window's own resolution, under the reticle: for the next
+       PresentImage, PresentImageAt or HoldImage alone, which shows them with its image. Each is 0xAARRGGBB, rows top-down,
+       the colours multiplied by the alpha, a pixel of it one of the window's; `x` and `y` say where the middle of its
+       lower edge is, as shares of the picture shown (0 to 1). At most kLabels, kLabelPixels in all. */
+    struct Label {
+        std::shared_ptr<const std::vector<std::uint32_t>> pixels;
+        std::uint32_t width = 0, height = 0;
+        float x = 0, y = 0, alpha = 1;
+    };
+    static constexpr std::size_t kLabels = 8, kLabelPixels = 256 * 1024;
+    virtual void SetLabels(std::vector<Label> labels) { (void)labels; }
     virtual std::uint32_t PixelWidth() const { return 0; }
     /* The mouse for a panel over the game (its own clicks: not the game's
        TakeMouse) - the pointer in the window's pixels, the buttons gone down

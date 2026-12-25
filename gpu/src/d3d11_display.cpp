@@ -116,6 +116,10 @@ private:
     void DrawOverlay(std::uint32_t target_width, std::uint32_t target_height);
     /* The reticle (SetReticle's) in the target's middle, blended by its alpha (0: the picture), under the overlay. */
     void DrawReticle(std::uint32_t target_width, std::uint32_t target_height);
+    /* The labels of the image being shown (SetLabels'), in the shown rectangle; under present_lock_. */
+    void DrawLabels(std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h);
+    std::vector<Label> showing_;
+    ID3D11BlendState* over_blend_ = nullptr;
     void CountPresent();
     /* ANTI-ALIASING: the picture's used part copied into post_in_, then
        FXAA or SMAA into post_out_ (its size), or supersampling's average
@@ -181,6 +185,7 @@ private:
         ID3D11ShaderResourceView* view = nullptr;
         std::uint32_t width = 0, height = 0, texture_width = 0, texture_height = 0;
         std::uint64_t due_ns = 0;
+        std::vector<Label> labels;
     };
     Paced paced_[kPaced];
     std::mutex paced_lock_;                 // ready_, held_, taken_, stop_, observer_
@@ -342,6 +347,7 @@ bool D3D11Display::Present(const std::uint32_t* pixels, std::uint32_t width, std
     std::lock_guard<std::mutex> context(gpu_.context_lock);
     if (!EnsurePicture(width, height)) return false;
     gpu_.context->UpdateSubresource(picture_, 0, nullptr, pixels, width * 4, 0);
+    showing_.clear();
     return Show(picture_view_, width, height, width, height);
 }
 
@@ -354,6 +360,7 @@ bool D3D11Display::PresentImage(std::uint64_t image, int layout, std::uint32_t w
     if (!view) return !closed_;
     std::lock_guard<std::mutex> hold(present_lock_);
     std::lock_guard<std::mutex> context(gpu_.context_lock);
+    showing_ = TakeLabels();
     return Show(view, width, height, texture_width, texture_height);
 }
 
@@ -405,6 +412,7 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     c->PSSetShaderResources(0, 1, &picture);
     c->PSSetSamplers(0, 1, &linear_);
     c->Draw(3, 0);
+    DrawLabels(x0, y0, dw, dh);
     DrawReticle(back_width_, back_height_);
     DrawOverlay(back_width_, back_height_);
     // (What it bound unbound: the GS renderer draws on this context too.)
@@ -418,6 +426,63 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return Fail(hr, "Present (the device was lost)");
     CountPresent();
     return !closed_;
+}
+
+void D3D11Display::DrawLabels(std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h) {
+    if (showing_.empty()) return;
+    if (!over_blend_) {
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;          // (the colours are multiplied by the alpha)
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(gpu_.device->CreateBlendState(&bd, &over_blend_))) return;
+    }
+    ID3D11DeviceContext* c = gpu_.context;
+    const D3D11_RECT scissor{x0, y0, x0 + w, y0 + h};
+    c->OMSetBlendState(over_blend_, nullptr, 0xFFFFFFFFu);
+    c->RSSetScissorRects(1, &scissor);
+    c->PSSetSamplers(0, 1, &linear_);
+    static thread_local std::vector<std::uint32_t> faded;
+    for (const Label& l : showing_) {
+        const std::uint32_t* pixels = l.pixels->data();
+        if (l.alpha < 0.999f) {
+            faded.assign(pixels, pixels + std::size_t(l.width) * l.height);
+            for (std::uint32_t& p : faded) {
+                std::uint32_t v = 0;
+                for (int k = 0; k < 32; k += 8) v |= std::uint32_t(float((p >> k) & 0xFF) * l.alpha + 0.5f) << k;
+                p = v;
+            }
+            pixels = faded.data();
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = l.width;
+        td.Height = l.height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA data{pixels, l.width * 4, 0};
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* view = nullptr;
+        if (SUCCEEDED(gpu_.device->CreateTexture2D(&td, &data, &texture)) &&
+            SUCCEEDED(gpu_.device->CreateShaderResourceView(texture, nullptr, &view))) {
+            const D3D11_VIEWPORT vp{float(x0) + l.x * float(w) - float(l.width) / 2, float(y0) + l.y * float(h) - float(l.height),
+                                    float(l.width), float(l.height), 0.0f, 1.0f};
+            c->RSSetViewports(1, &vp);
+            c->PSSetShaderResources(0, 1, &view);
+            c->Draw(3, 0);
+        }
+        Release(view);
+        Release(texture);
+    }
+    c->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
 }
 
 void D3D11Display::DrawReticle(std::uint32_t target_width, std::uint32_t target_height) {
@@ -710,6 +775,7 @@ int D3D11Display::CopyPaced(std::uint64_t image, std::uint32_t width, std::uint3
     source->Release();
     p.width = width;
     p.height = height;
+    p.labels = TakeLabels();
     if (!present_thread_.joinable()) present_thread_ = std::thread([this] { PresentLoop(); });
     return slot;
 }
@@ -798,6 +864,7 @@ void D3D11Display::PresentLoop() {
             WaitForScreen();
             std::lock_guard<std::mutex> context(gpu_.context_lock);
             const Paced& p = paced_[slot];
+            showing_ = p.labels;
             Show(p.view, p.width, p.height, p.texture_width, p.texture_height);
         }
         if (observer)
@@ -866,6 +933,7 @@ D3D11Display::~D3D11Display() {
     }
     Release(overlay_view_);
     Release(overlay_texture_);
+    Release(over_blend_);
     Release(reticle_view_);
     Release(reticle_texture_);
     Release(alpha_blend_);

@@ -628,6 +628,18 @@ void SetWindowPanel(std::vector<u32> pixels, u32 width, u32 height);
    style's dot): BGRA pixels, alpha 0 not drawn, at most 64 x 64; none when
    empty. */
 void SetWindowReticle(std::vector<u32> pixels, u32 width, u32 height);
+/* Small pictures over the game's (names over heads), at the window's own resolution: those of the picture being drawn into
+   the target at `fbp`, in their turn among its drawing, shown with it and until that target's next (none: an empty list).
+   Pixels 0xAARRGGBB, the colours multiplied by the alpha; `x`, `y`: the middle of the lower edge, as shares of the picture
+   (0 to 1). In the window alone: no saved picture has them. The EE's thread. */
+struct PictureLabel {
+    std::shared_ptr<const std::vector<u32>> pixels;
+    u32 width = 0, height = 0;
+    float x = 0, y = 0, alpha = 1;
+};
+void SendPictureLabels(u32 fbp, std::vector<PictureLabel> labels);
+/* ...those a number stands for, taken once (the GS thread's). */
+std::vector<PictureLabel> TakePictureLabels(u32 number);
 bool WindowPixelSize(u32* width, u32* height);
 bool TakePanelMouse(PanelMouseState* state);
 /* The PC settings for a game's own menu (a port's PC SETTINGS screen): each

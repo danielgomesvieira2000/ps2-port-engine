@@ -302,6 +302,8 @@ public:
     /* Its pixels (as Picture gives them) from where the second renderer has them, not by way of local memory; false: it
        has none. */
     std::function<bool(const Shown&, std::vector<u32>*)> on_picture;
+    /* The labels number `number` are the picture's in the target at `fbp` (kPayloadLabels). */
+    std::function<void(u32 fbp, u32 number)> on_labels;
     u64 states_taken = 0, states_given_back = 0;        // (pictures begun with their own state; the registers' again)
     /* BeginRecord's, after the registers: what a recording needs of its own that the stream does not carry - the
        native draws' meshes uploaded before it began ('M' records: the bridge's). */

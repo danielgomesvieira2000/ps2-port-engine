@@ -758,6 +758,35 @@ bool GsFrame(u64 frame) {
     return true;
 }
 
+namespace {
+std::mutex g_labels_lock;
+std::map<u32, std::vector<PictureLabel>> g_labels;
+u32 g_labels_number = 0;
+}  // namespace
+
+void SendPictureLabels(u32 fbp, std::vector<PictureLabel> labels) {
+    u32 number;
+    {
+        std::lock_guard<std::mutex> hold(g_labels_lock);
+        number = ++g_labels_number;
+        if (!labels.empty()) g_labels[number] = std::move(labels);
+        while (g_labels.size() > 64) g_labels.erase(g_labels.begin());      // (nobody takes them: no GPU)
+    }
+    Vif1Run([fbp, number] {
+        const u32 words[3] = {scene::kPayloadLabels, fbp, number};
+        GsNative(words, 3);
+    });
+}
+
+std::vector<PictureLabel> TakePictureLabels(u32 number) {
+    std::lock_guard<std::mutex> hold(g_labels_lock);
+    const auto found = g_labels.find(number);
+    if (found == g_labels.end()) return {};
+    std::vector<PictureLabel> labels = std::move(found->second);
+    g_labels.erase(found);
+    return labels;
+}
+
 void ShowPicture(const gs::Gs::Shown& shown) {
     if (Vif1Async() && !OnVif1Worker()) {
         Vif1Run([shown] { ShowPicture(shown); });

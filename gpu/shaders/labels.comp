@@ -1,0 +1,33 @@
+#version 450
+// A label (a name over someone's head) blended into the picture as the window shows it: its pixels, the colours
+// multiplied by the alpha, from a buffer, placed to a part of a pixel - so that it goes with what moves under it.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform image2D shown;
+layout(std430, set = 0, binding = 1) readonly buffer Pixels { uint pixels[]; };     // 0xAARRGGBB
+layout(push_constant) uniform Label {
+    ivec2 at;           // the picture's pixel its first one starts in
+    vec2 part;          // ...and how far into it (0 to 1)
+    ivec2 size;
+    uint first;         // where its pixels are
+    float alpha;
+} label;
+
+vec4 Pixel(ivec2 p) {
+    if (p.x < 0 || p.y < 0 || p.x >= label.size.x || p.y >= label.size.y) return vec4(0.0);
+    return unpackUnorm4x8(pixels[label.first + uint(p.y * label.size.x + p.x)]).bgra;
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x > label.size.x || p.y > label.size.y) return;       // (one more each way: the parts of pixels)
+    const ivec2 to = label.at + p;
+    const ivec2 all = imageSize(shown);
+    if (to.x < 0 || to.y < 0 || to.x >= all.x || to.y >= all.y) return;
+    const vec4 above = mix(Pixel(p + ivec2(-1, -1)), Pixel(p + ivec2(0, -1)), 1.0 - label.part.x);
+    const vec4 below = mix(Pixel(p + ivec2(-1, 0)), Pixel(p), 1.0 - label.part.x);
+    const vec4 c = mix(above, below, 1.0 - label.part.y) * label.alpha;
+    if (c.a <= 0.0) return;
+    const vec3 under = imageLoad(shown, to).rgb;
+    imageStore(shown, to, vec4(c.rgb + under * (1.0 - c.a), 1.0));
+}

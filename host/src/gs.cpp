@@ -255,6 +255,10 @@ void Gs::Native(const u32* words, u32 count) {
         if (count >= 1 + sizeof s / 4) std::memcpy(&s, words + 1, sizeof s), SetShown(s);
         return;
     }
+    if (count && (words[0] & scene::kPayloadLabels)) {
+        if (count >= 3 && on_labels) on_labels(words[1], words[2]);
+        return;
+    }
     if (count && (words[0] & scene::kPayloadRegisters)) {
         const bool check = scene::FrameChecked();
         if ((words[0] & scene::kPayloadOwnState) || (check && !own_check_ && !own_)) {

@@ -80,6 +80,18 @@ public:
         reticle_height_ = reticle_.empty() ? 0 : height;
         ++reticle_generation_;
     }
+    void SetLabels(std::vector<Label> labels) override {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        labels_.clear();
+        std::size_t pixels = 0;
+        for (Label& l : labels) {
+            const std::size_t own = std::size_t(l.width) * l.height;
+            if (!own || !l.pixels || l.pixels->size() < own || l.alpha <= 0.0f) continue;
+            if (labels_.size() >= kLabels || pixels + own > kLabelPixels) break;
+            pixels += own;
+            labels_.push_back(std::move(l));
+        }
+    }
     std::uint32_t PixelWidth() const override {
         int w = 0, h = 0;
         if (!window_ || !SDL_GetWindowSizeInPixels(window_, &w, &h)) return 0;
@@ -222,6 +234,11 @@ protected:
     std::vector<std::uint32_t> reticle_;        // SetReticle's (overlay_lock_)
     std::uint32_t reticle_width_ = 0, reticle_height_ = 0;
     std::uint64_t reticle_generation_ = 1;
+    std::vector<Label> labels_;                 // SetLabels', the next image's (overlay_lock_)
+    std::vector<Label> TakeLabels() {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        return std::exchange(labels_, {});
+    }
     PanelMouse panel_mouse_;                    // TakePanelMouse's (mouse_lock_)
     std::shared_ptr<VblankWatch> vblank_watch_;     // RefreshTiming's (null: no such thread)
     std::atomic<std::int32_t> shown_x0_{0}, shown_y0_{0}, shown_w_{1}, shown_h_{1};

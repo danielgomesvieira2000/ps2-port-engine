@@ -97,6 +97,8 @@ constexpr std::uint32_t kPayloadRegisters = 0x10000;
 constexpr std::uint32_t kPayloadOwnState = 0x20000;
 /* What is displayed (gs::Shown): [0] the flag, [1] its words. */
 constexpr std::uint32_t kPayloadShown = 0x40000;
+/* The labels of the picture drawn into a target (SendPictureLabels): [0] the flag, [1] its FBP, [2] their number. */
+constexpr std::uint32_t kPayloadLabels = 0x400000;
 
 /* A picture's set-up from the game's own state, in the place of the packet of
    registers it makes of the same (the packet's tag marked as a pass's, with
