@@ -171,6 +171,35 @@ void AnotherRam() {
     Check(m.Read(ps2host::kScratchpadBase + 16, 4) == 0x22222222u, "the first scratchpad again");
 }
 
+// KeepElsewhere and Guard: a value kept outside main RAM is each memory's own, and a use of its old place is seen.
+u32 g_elsewhere = 0, g_uses = 0;
+void ValueKeptElsewhere() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    constexpr u32 kAt = 0x00100080u;
+    m.KeepElsewhere([] { ps2host::GuestMemory().Write(kAt, g_elsewhere, 4); }, [] { g_elsewhere = u32(ps2host::GuestMemory().Read(kAt, 4)); });
+    std::vector<u8> ram(ps2host::kRdramSize), scratchpad(ps2host::kScratchpadSize);
+    g_elsewhere = 5;
+    ram[kAt] = 9;
+    m.UseRam(ram.data(), scratchpad.data());
+    Check(g_elsewhere == 9, "the other memory's value");
+    g_elsewhere = 10;
+    Check(m.whole()[kAt] == 10, "a whole memory has the value");
+    m.UseRam(nullptr, nullptr);
+    Check(g_elsewhere == 5 && ram[kAt] == 10, "each memory its own value");
+    m.KeepElsewhere(nullptr, nullptr);
+    m.Guard({{kAt, 4}}, [](u32, u32) { ++g_uses; });
+    generated::Write32(kAt - 4, 1);
+    generated::ReadU32(kAt + 4);
+    Check(g_uses == 0, "what is beside a guarded place is nobody's business");
+    generated::ReadU8(kAt + 3);
+    generated::Write64(0x80000000u | (kAt - 4) & ~7u, 1);
+    Check(g_uses == 1, "a use of a guarded place");
+    m.Translate(kAt - 32, 64);
+    Check(g_uses == 2, "a block over a guarded place");
+    m.Guard({}, nullptr);
+    Check(generated::ram_base == m.rdram(), "no guard: the short way again");
+}
+
 void Kseg1ReachesDeviceRegisters() {
     ps2host::Memory& m = ps2host::GuestMemory();
     m.Write(0xB0001010u, 0x1234u, 4);                 // T1_MODE through kseg1
@@ -2931,6 +2960,7 @@ int main(int argc, char** argv) {
     LoadsExtendAsTheEeDoes();
     OutsideMemoryFaults();
     AnotherRam();
+    ValueKeptElsewhere();
     ScratchpadAndHooks();
     BiosIsReadOnly();
     Kseg1ReachesDeviceRegisters();

@@ -16,7 +16,7 @@ void (*g_extra)() = nullptr;
 void SaveMemories(const char* ee_path, const char* iop_path) {
     Memory& m = GuestMemory();
     if (std::FILE* f = std::fopen(ee_path, "wb")) {
-        std::fwrite(m.rdram(), 1, kRdramSize, f);
+        std::fwrite(m.whole(), 1, kRdramSize, f);
         std::fclose(f);
     }
     if (std::FILE* f = std::fopen(iop_path, "wb")) {

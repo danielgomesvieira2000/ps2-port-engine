@@ -830,7 +830,7 @@ void Report(const Options& options, const std::string& outcome) {
     iop_census::Report();
     if (!options.dump_ram.empty()) {
         if (std::FILE* f = std::fopen(options.dump_ram.c_str(), "wb")) {
-            std::fwrite(GuestMemory().rdram(), 1, 32u << 20, f);
+            std::fwrite(GuestMemory().whole(), 1, 32u << 20, f);
             std::fclose(f);
             std::printf("EE RAM written to %s\n", options.dump_ram.c_str());
         }
