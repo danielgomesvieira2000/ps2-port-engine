@@ -1745,6 +1745,10 @@ void SaveFilesSurviveDamage() {
     Check(File(folder.u8string(), "other", other).Read(&data) == Status::kDamaged, "another kind of file is not taken");
     const std::vector<std::string> names = File::Names(folder.u8string(), "sa");
     Check(names.size() == 1 && names[0] == "save", "a folder's saves, without their backups");
+    Check(file.Remove([](const Value&) { return true; }) == Status::kNewer && next.Remove([](const Value&) { return false; }) == Status::kNone &&
+          FileText(at("save.json")) == text, "a file is removed only by who knows it, and when it is the one meant");
+    Check(next.Remove([](const Value& d) { return d.Get("coins").Number() == 6; }) == Status::kOk && next.Read(&data) == Status::kNone,
+          "a removed file's backup does not come back in its place");
     std::error_code error;
     std::filesystem::remove_all(folder, error);
 }

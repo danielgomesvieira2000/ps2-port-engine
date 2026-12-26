@@ -121,6 +121,11 @@ public:
        was found, and that the change is on the disk; the others that it is not. */
     Status Change(const std::function<bool(Value& data)>& change, Value* after = nullptr);
 
+    /* The file gone, its backup first (which else would come back in its place), when `sure` says so of the data as it is on the
+       disk then - under the same lock, so that nobody's new file goes in place of the one meant. One of a newer version, or one
+       that cannot be read, is never removed. kOk: it is gone; kNone: there was none, or `sure` said no. */
+    Status Remove(const std::function<bool(const Value& data)>& sure);
+
     /* The names ("<name>.damaged-<n>.json") the last Read or Change set damaged files aside under: for a word to the player. */
     const std::vector<std::string>& set_aside() const { return set_aside_; }
 

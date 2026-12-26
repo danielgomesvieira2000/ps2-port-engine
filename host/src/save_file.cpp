@@ -601,6 +601,25 @@ Status File::Change(const std::function<bool(Value& data)>& change, Value* after
     return found;
 }
 
+Status File::Remove(const std::function<bool(const Value& data)>& sure) {
+    std::error_code error;
+    if (!fs::exists(Utf8Path(folder_), error)) return Status::kNone;
+    const Lock lock(Utf8Path(folder_) / Utf8Path(name_ + ".lock"), options_.lock_ms);
+    if (!lock.held()) return lock.busy() ? Status::kBusy : Status::kFailed;
+    Value data;
+    const Status found = Load(&data);
+    if (found == Status::kNewer || found == Status::kFailed) return found;
+    if (found == Status::kNone || found == Status::kDamaged || !sure(data)) return Status::kNone;
+    const fs::path folder = Utf8Path(folder_);
+    for (const char* end : {".backup.json", ".json"}) {
+        const fs::path file = folder / Utf8Path(name_ + end);
+        // (a virus scanner may hold a file for a moment)
+        for (int i = 0; i < 50 && !fs::remove(file, error) && error; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (fs::exists(file, error)) return Status::kFailed;
+    }
+    return Status::kOk;
+}
+
 std::vector<std::string> File::Names(const std::string& folder, const std::string& start) {
     std::vector<std::string> names;
     std::error_code error;
