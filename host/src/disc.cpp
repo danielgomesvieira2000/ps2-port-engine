@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace ps2host {
@@ -141,6 +142,9 @@ bool Disc::ReadBytes(u64 offset, u64 length, u8* out) {
         std::memcpy(out, memory_.data() + offset, size_t(length));
         return true;
     }
+    // (a port may read ahead on another thread: the place and the read are one)
+    static std::mutex one_at_a_time;
+    std::lock_guard<std::mutex> hold(one_at_a_time);
     if (!file_ || _fseeki64(file_, s64(offset), SEEK_SET) != 0) return false;
     return std::fread(out, 1, size_t(length), file_) == length;
 }
