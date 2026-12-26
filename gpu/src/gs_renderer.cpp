@@ -1644,8 +1644,7 @@ void VulkanGsRenderer::ApplyMsaa(bool starting) {
         FirstOfEachGroup(keys);
         if (starting && !keys.empty()) {        // (the start waits for these too: PipelineWarmProgress)
             std::lock_guard<std::mutex> hold(pipeline_lock_);
-            warm_waited_.insert(keys.begin(), keys.end());
-            g_warm_total += keys.size();
+            for (std::uint32_t key : keys) g_warm_total += warm_waited_.insert(key).second;
         }
         // (before what is still to come of the start's list: those not waited for among it)
         for (auto at = keys.rbegin(); at != keys.rend(); ++at) AskWorker(*at, true);
@@ -2977,7 +2976,7 @@ gfx::Pipeline VulkanGsRenderer::PipelineFor(std::uint32_t key) {
     // none, its own is made here: the whole shader's in its place, for a
     // native mesh, took an integrated GPU's cold driver 6 s.
     if (async_pipelines_ && ((key >> kFeatureShift) & kFeatureBits)) {
-        if (!g_pipeline_hints.empty() && !(key & kMsaaKey) && !known_keys_.count(key) && !pipelines_asked_.count(key))
+        if (!g_pipeline_hints.empty() && !(key & kMsaaKey) && key != kFirstKey && !known_keys_.count(key) && !pipelines_asked_.count(key))
             std::fprintf(stderr, "[gpu] a kind of draw the game's list does not have: %08X\n", unsigned(key));
         if (const gfx::Pipeline stand_in = StandIn(key)) {
             if (pipelines_asked_.insert(key).second) AskWorker(key, true);
@@ -5156,7 +5155,13 @@ std::string SubmitStats() {
 }
 
 void SetPipelineCacheDir(const std::string& dir) { g_pipeline_cache_dir = dir; }
-void SetPipelineHints(const std::uint32_t* keys, std::size_t count) { g_pipeline_hints.assign(keys, keys + count); }
+void SetPipelineHints(const std::uint32_t* keys, std::size_t count) {
+    // (Without MSAA's bit: its pipelines are made from these when it is on. With it, an older list's were asked for
+    // twice, and the start waited for the second.)
+    std::set<std::uint32_t> plain;
+    for (std::size_t i = 0; i < count; ++i) plain.insert(keys[i] & ~kMsaaKey);
+    g_pipeline_hints.assign(plain.begin(), plain.end());
+}
 void SetPipelineHintsFor(std::uint32_t scale, bool enhanced, bool replaced) {
     g_hint_scale = scale, g_hint_enhanced = enhanced, g_hint_replaced = replaced;
 }
