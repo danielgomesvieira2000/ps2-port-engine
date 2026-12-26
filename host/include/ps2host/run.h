@@ -789,7 +789,7 @@ struct HostMouseState {
 bool TakeHostMouse(HostMouseState* state);
 /* Only how far a captured mouse has moved since either was asked, added to `dx`, `dy`: its buttons and the rest wait for
    TakeHostMouse. For a picture's view, between the game's own reads. */
-void TakeHostMouseMove(float* dx, float* dy);
+void TakeHostMouseMove(float* dx, float* dy, u32* pressed = nullptr);      // (`pressed`: the buttons that went down with it, added)
 /* The mouse captured (hidden, held in the window, its moves alone read:
    HostMouseState::dx, dy) - a game's mouse look; let go whenever the window
    has not the focus. */

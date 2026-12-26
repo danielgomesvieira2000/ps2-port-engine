@@ -525,16 +525,17 @@ void HostRumble(u8 large, u8 small) {
 ps2gpu::Display::MouseState g_mouse_waits;
 #endif
 
-void TakeHostMouseMove(float* dx, float* dy) {
+void TakeHostMouseMove(float* dx, float* dy, u32* pressed) {
 #ifdef PS2HOST_VULKAN
     ps2gpu::Display::MouseState m;
     if (!g_display || !g_display->TakeMouse(&m)) return;
     *dx += m.dx, *dy += m.dy;
+    if (pressed) *pressed |= u32(m.pressed);
     g_mouse_waits.pressed |= m.pressed;
     g_mouse_waits.wheel += m.wheel;
     g_mouse_waits.moved |= m.moved;
 #else
-    (void)dx, (void)dy;
+    (void)dx, (void)dy, (void)pressed;
 #endif
 }
 
