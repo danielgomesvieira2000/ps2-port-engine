@@ -95,6 +95,9 @@ How it maps:
   | Intel UHD | 10.2 ms a pass (26.2 before this work) | 10.2 |
   | RTX 4070 | 6.7 | 6.1 |
 
+  In a game's native draws (Intel UHD, two views at 1920x1080, a quiet PC, three rounds): 25.5 ms a picture before the fused and the tagless shaders, 14.3 with them, Vulkan 12.1. Rooms 19.1, 10.2, 7.1; characters 3.0, 1.8, 1.6.
+- **Not the same as Vulkan to the bit in filtered sprites:** gs.frag filters in sixteenths of a texel, and where a sprite's edge puts the coordinate on the border of two sixteenths the APIs interpolate it to different sides: a column of pixels at a letter's edge, a few levels apart. The same on NVIDIA and Intel.
+- **A first start with empty caches stands still for seconds as the first scene comes** (Intel UHD; Vulkan too): the whole gs.frag draws until the variants are made, and compiling it seems to be the wait. Not looked into further. A second start has none.
 - **What is left:** the Intel D3D11 driver's own CPU per draw. The renderer's thread uses ~8.5 ms a pass against Vulkan's ~3.1.
 - **GPU time:** timestamp queries, read with a disjoint query around each submission, give the overlay's GPU % and `PS2HOST_GPU_PROFILE` on Direct3D 11 too (car_select: GPU busy 8.3 s against Vulkan's 9.8; a profile window 260 ms against 264).
 - **In play:** a real-time race on the Intel UHD holds 59.9 pictures a second on both. The display paces its presents like Vulkan's (`PresentImageAt` on a thread of its own); jitter 0.27-0.41 ms.
