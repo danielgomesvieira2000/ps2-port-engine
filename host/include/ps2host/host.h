@@ -67,6 +67,11 @@ void CodeChanged();
    memory card, --setting), before the game starts: for overrides that a
    setting decides. A port's other overrides are registered before that. */
 void AfterSettings(std::function<void()> work);
+/* Runs `work` as the program ends (the window closed, a run's last frame,
+   an error it stops at), before the process goes at once with all its
+   threads: what a port must still undo outside the program. Kept short. */
+void AtEnd(std::function<void()> work);
+void RunAtEnd();
 /* A host implementation that runs instead of the guest function at `address`.
    Overrides take precedence over translated functions; registering twice
    replaces the earlier one. */
