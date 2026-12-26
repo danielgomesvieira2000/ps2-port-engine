@@ -245,6 +245,9 @@ u32 GpuScaleNow();
 void SetGpuWholeSprites(bool on);
 /* F12 or L3+R3 (the window's): capture the next frame. */
 void RequestCapture();
+/* Whether L3+R3 captures too (it does unless a port says no, at its start): the two sticks' clicks come together in play as
+   well, and a capture holds the game for a quarter of a second. */
+void SetPadCapture(bool on);
 /* A port's own at each capture, given its folder (Burnout 3: the threads,
    its sound's last words and both memories - a hang looked into). */
 void SetCaptureHook(void (*hook)(const std::string& dir));

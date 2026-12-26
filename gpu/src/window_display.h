@@ -47,6 +47,7 @@ public:
         capture_ = false;
         return asked;
     }
+    void SetPadCapture(bool on) override { pad_capture_ = on; }
     bool TakeTexturePackToggle() override {
         const bool asked = texture_pack_;
         texture_pack_ = false;
@@ -159,7 +160,7 @@ public:
     bool Pad(PadState* state) const override;
     bool PadOf(std::uint32_t id, PadState* state) const override;
     void PressesRead() override { presses_read_.store(true); }
-    void TestTap(int button) override;
+    void TestTap(int button, int with) override;
     std::vector<ControllerInfo> Controllers() const override;
     void SetRumble(std::uint16_t large, std::uint16_t small) override {
         std::lock_guard<std::mutex> hold(pads_lock_);
@@ -270,6 +271,7 @@ protected:
 private:
     std::vector<std::string> dropped_;
     bool capture_ = false, texture_pack_ = false, fps_toggle_ = false;
+    bool pad_capture_ = true;               // SetPadCapture
     std::mutex title_lock_;
     std::string title_;
     bool title_changed_ = false;
@@ -290,6 +292,8 @@ private:
     std::atomic<bool> presses_read_{false};
     std::atomic<bool> tapped_keys_[512] = {};
     SDL_Joystick* test_pad_ = nullptr;      // TestTap's
+    int test_held_[2] = {};                 // ...two buttons held, and until when (SDL's ticks; 0: none)
+    std::atomic<std::uint64_t> test_until_{0};
     mutable std::mutex pads_lock_;
     std::vector<Gamepad> pads_;
     std::vector<std::uint32_t> trigger_targets_;        // SetTriggerTargets: none, every controller

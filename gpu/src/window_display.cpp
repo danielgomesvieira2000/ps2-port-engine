@@ -429,7 +429,7 @@ std::uint16_t TriggerInput(SDL_GamepadAxis axis, int value) {
 }
 }  // namespace
 
-void SdlWindowDisplay::TestTap(int button) {
+void SdlWindowDisplay::TestTap(int button, int with) {
     if (!test_pad_) {
         if (!g_use_controllers) {               // (a scripted run reads no other: SDL_EVENT_GAMEPAD_ADDED)
             SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
@@ -447,6 +447,11 @@ void SdlWindowDisplay::TestTap(int button) {
         return;
     }
     if (button < 0) return;
+    if (with >= 0) {                            // (both held for a while, as a hand does: let go in Pump)
+        for (const int one : {with, button}) SDL_SetJoystickVirtualButton(test_pad_, one, true), SDL_UpdateJoysticks();
+        test_held_[0] = with, test_held_[1] = button, test_until_ = SDL_GetTicks() + 120;
+        return;
+    }
     for (const bool down : {true, false}) SDL_SetJoystickVirtualButton(test_pad_, button, down), SDL_UpdateJoysticks();
 }
 
@@ -498,6 +503,11 @@ bool SdlWindowDisplay::Pump() {
         }
     }
     ApplyPlacement();
+    if (const std::uint64_t until = test_until_; until && SDL_GetTicks() >= until) {
+        test_until_ = 0;
+        for (const int one : test_held_) SDL_SetJoystickVirtualButton(test_pad_, one, false);
+        SDL_UpdateJoysticks();
+    }
     if (presses_read_.exchange(false)) {
         for (auto& key : tapped_keys_) key.store(false, std::memory_order_relaxed);
         std::lock_guard<std::mutex> hold(pads_lock_);
@@ -528,7 +538,7 @@ bool SdlWindowDisplay::Pump() {
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_TAB) texture_pack_ = true;
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F1) fps_toggle_ = true;
         if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) dropped_.push_back(e.drop.data);
-        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+        if (pad_capture_ && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
             (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK || e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
             SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
             if (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK) &&
