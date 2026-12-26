@@ -61,6 +61,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr s32 kFull = -3;                    // the card is full
 constexpr s32 kNoCard = -10, kNewFormatted = -1, kNoEntry = -4, kRefused = -5, kTooMany = -7;
 constexpr u32 kCardKb = 8000;
 
@@ -222,6 +223,7 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& data) {
             if (!exists || (mode & 0x400)) {
                 fs::create_directories(path.parent_path(), error);
                 std::ofstream(path, std::ios::binary | std::ios::trunc);
+                if (!fs::is_regular_file(path, error)) return Result(kFull);
             }
             s32 fd = 0;
             while (card.files.count(fd)) ++fd;
@@ -269,6 +271,12 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& data) {
             std::fstream out(f->second.path, std::ios::binary | std::ios::in | std::ios::out);
             out.seekp(f->second.position);
             out.write(bytes.data(), std::streamsize(bytes.size()));
+            out.close();
+            if (!out) {                         // (the PC's disk full, or the file not to be written)
+                Note("mc not written " + f->second.path.filename().string(),
+                     "MC: could not write " + f->second.path.filename().u8string());
+                return Result(kFull);
+            }
             f->second.position += u32(bytes.size());
             Note("mc write " + f->second.path.filename().string(),
                  "MC: wrote " + f->second.path.filename().u8string());
