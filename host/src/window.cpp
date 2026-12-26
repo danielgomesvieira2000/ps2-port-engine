@@ -413,6 +413,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
                 named = true;
             }
             latency::Note(dropped ? "dropped" : "shown", shown_ns, "%llu", (unsigned long long)due_ns);
+            if (!dropped) FrameShown(due_ns, shown_ns);
             if (dropped) timeline::Dropped(due_ns);
             else timeline::Presented(due_ns, shown_ns);
             // A picture dropped, or shown more than a period and a half

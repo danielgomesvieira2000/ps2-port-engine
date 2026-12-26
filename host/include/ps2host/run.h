@@ -436,8 +436,10 @@ u64 FrameEndedNs(u64 frame);
    rather than as each happened to come through VIF1's worker and the GS
    thread. The display's own thread waits for it (Display::PresentImageAt). */
 u64 FrameDue(u64 frame);
-/* When that was for `frame`, any thread; 0: not known (not reached yet, or its pictures are not timed). */
-u64 FrameWasDue(u64 frame);
+/* When `frame`'s picture went to the screen, any thread; ~0: not yet, or it never did; 0: not known (its pictures are not timed).
+   FrameShown: the display's word for it, by the time it was due. */
+u64 FrameWasShown(u64 frame);
+void FrameShown(u64 due_ns, u64 shown_ns);
 /* How long the GS thread has worked, in all (microseconds). */
 u64 GsBusyMicroseconds();
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;

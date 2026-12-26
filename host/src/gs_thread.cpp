@@ -672,16 +672,25 @@ u64 SteadyNowNs() {
                    std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-std::atomic<u64> g_frame_due[256], g_frame_due_of[256];
-u64 FrameWasDue(u64 frame) {
-    return g_frame_due_of[frame & 255].load(std::memory_order_acquire) == frame ? g_frame_due[frame & 255].load(std::memory_order_relaxed) : 0;
+std::atomic<u64> g_frame_due[256], g_frame_due_of[256], g_frame_shown[256];
+std::atomic<bool> g_frames_shown{false};        // the display tells
+u64 FrameWasShown(u64 frame) {
+    if (!g_frames_shown.load(std::memory_order_relaxed)) return 0;
+    return g_frame_due_of[frame & 255].load(std::memory_order_acquire) == frame ? g_frame_shown[frame & 255].load(std::memory_order_relaxed) : ~u64(0);
+}
+void FrameShown(u64 due_ns, u64 shown_ns) {
+    if (!due_ns) return;
+    g_frames_shown.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < 256; ++i)
+        if (g_frame_due[i].load(std::memory_order_acquire) == due_ns) g_frame_shown[i].store(shown_ns, std::memory_order_relaxed);
 }
 namespace {
 u64 DueOf(u64 frame);
 }
 u64 FrameDue(u64 frame) {
     const u64 due = DueOf(frame);
-    g_frame_due[frame & 255].store(due, std::memory_order_relaxed);
+    g_frame_shown[frame & 255].store(~u64(0), std::memory_order_relaxed);
+    g_frame_due[frame & 255].store(due, std::memory_order_release);
     g_frame_due_of[frame & 255].store(frame, std::memory_order_release);
     return due;
 }
