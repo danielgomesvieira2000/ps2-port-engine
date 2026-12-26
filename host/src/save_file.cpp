@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -325,8 +326,34 @@ bool ReadAll(const fs::path& path, std::string* out) {
     return !in.bad();
 }
 
+/* PS2HOST_TEST_SAVE_FAULT=WHAT:NAME (a test's), for the files whose name starts so: "full", the disk takes half of it and no
+   more; "half", "new" and "moved", the program ends there, as with the power gone - half of the new file written, all of it
+   but not in its place yet, the old one the backup already and the new one still without its name. */
+bool Fault(const char* what, const fs::path& path) {
+    static const std::string fault = [] { const char* v = std::getenv("PS2HOST_TEST_SAVE_FAULT"); return std::string(v ? v : ""); }();
+    if (fault.empty()) return false;
+    const std::size_t colon = std::min(fault.find(':'), fault.size());
+    return fault.compare(0, colon, what) == 0 && path.filename().u8string().compare(0, fault.size() - std::min(colon + 1, fault.size()), fault.substr(std::min(colon + 1, fault.size()))) == 0;
+}
+[[noreturn]] void PowerGone(const char* where) {
+    std::fprintf(stderr, "[test] the program ends in the middle of a save: %s\n", where);
+    std::fflush(stderr);
+    std::_Exit(9);
+}
+
+bool WriteText(const fs::path& path, const std::string& text);
+
 /* Writes a whole file and has the disk take it before it says so. */
 bool WriteAll(const fs::path& path, const std::string& text) {
+    if (const bool full = Fault("full", path); full || Fault("half", path)) {
+        WriteText(path, text.substr(0, text.size() / 2));
+        if (!full) PowerGone("half of the new file");
+        return false;
+    }
+    return WriteText(path, text);
+}
+
+bool WriteText(const fs::path& path, const std::string& text) {
 #ifdef _WIN32
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -552,8 +579,13 @@ bool File::Store(const Value& data) {
     document["version"] = options_.version;
     document["checksum"] = Checksum(data.Write());
     document["data"] = data;
-    if (!WriteAll(fresh, document.Write() + "\n")) return false;
     std::error_code error;
+    if (!WriteAll(fresh, document.Write() + "\n")) {
+        fs::remove(fresh, error);                                  // (a full disk: the half of it only takes room)
+        return false;
+    }
+    if (Fault("new", fresh)) PowerGone("the new file not in its place");
+    if (Fault("moved", fresh) && fs::exists(file, error) && MoveOver(file, backup)) PowerGone("the old file moved, the new one not");
 #ifdef _WIN32
     if (fs::exists(file, error)) {
         for (int i = 0; i < 50; ++i) {
@@ -584,8 +616,14 @@ Status File::Read(Value* data) {
     std::error_code error;
     if (!fs::exists(Utf8Path(folder_), error)) return Status::kNone;
     const Lock lock(Utf8Path(folder_) / Utf8Path(name_ + ".lock"), options_.lock_ms);
-    if (!lock.held()) return lock.busy() ? Status::kBusy : Status::kFailed;
-    return Load(data);
+    if (lock.held()) return Load(data);
+    if (lock.busy()) return Status::kBusy;
+    // Nothing can be written here, not even the lock (a write-protected folder): a whole file is read all the same.
+    const Found found = Open(Utf8Path(folder_) / Utf8Path(name_ + ".json"), options_, data);
+    if (found == Found::kNewer) return Status::kNewer;
+    if (found == Found::kNone && Open(Utf8Path(folder_) / Utf8Path(name_ + ".backup.json"), options_, data) == Found::kNone) return Status::kNone;
+    if (found != Found::kGood) *data = Value::Object();
+    return found == Found::kGood ? Status::kOk : Status::kFailed;
 }
 
 Status File::Change(const std::function<bool(Value& data)>& change, Value* after) {
