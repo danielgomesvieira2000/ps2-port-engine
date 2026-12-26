@@ -559,6 +559,7 @@ int main(int argc, char** argv) {
     // Taken down one by one at exit, the Vulkan device's could hang
     // (vkDestroyDevice with the driver's threads and the renderer's images
     // still about), leaving a window that never closed.
+    ps2host::RunAtEnd();
     ps2host::CloseAudio();
     ps2host::ReleaseController();
     std::fflush(nullptr);

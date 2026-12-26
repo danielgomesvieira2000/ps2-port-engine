@@ -7,10 +7,15 @@
 #include "ps2host/settings.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <vector>
+
+#include "ps2host/save_file.h"
 
 namespace ps2host {
 
@@ -21,6 +26,7 @@ std::map<std::string, std::string> g_values;    // in effect: the file's, and a 
 std::map<std::string, std::string> g_file;      // the file's: what is written
 std::map<std::string, std::string> g_session;   // SessionSetting: over g_values, never written
 std::string g_path;
+bool g_damaged = false;                          // the file was no settings file: not to go over the copy before it
 
 std::string Trim(const std::string& text) {
     const auto first = text.find_first_not_of(" \t\r\n");
@@ -28,16 +34,36 @@ std::string Trim(const std::string& text) {
     return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
 
+/* The settings as they were before the last change, beside them. */
+std::filesystem::path Backup() { return std::filesystem::path(g_path).replace_extension(".backup.ini"); }
+
 void Write() {
     if (g_path.empty()) return;
-    std::ofstream out(g_path, std::ios::trunc);
-    if (!out) {
-        std::fprintf(stderr, "[settings] cannot write %s\n", g_path.c_str());
+#ifdef _WIN32
+    const char* const end = "\r\n";
+#else
+    const char* const end = "\n";
+#endif
+    std::string out = std::string("# The PC port's settings (PC SETTINGS in the main menu).") + end;
+    for (const auto& [key, value] : g_file) out += key + "=" + value + end;
+    // Whole, or not at all: written in place, a power cut or a full disk at that moment lost every setting.
+    if (!save::PutWhole(g_path, out, g_damaged ? std::filesystem::path() : Backup())) {
+        std::fprintf(stderr, "[settings] cannot write %s (the one before is kept)\n", g_path.c_str());
         return;
     }
-    out << "# The PC port's settings (PC SETTINGS in the main menu).\n";
-    for (const auto& [key, value] : g_file) out << key << '=' << value << '\n';
+    g_damaged = false;
 }
+
+/* A file's text; false when there is none. */
+bool Text(const std::filesystem::path& path, std::string* out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+/* What a power cut leaves of a file: nothing, or zeros. (A player's own, with whatever they wrote, is read as it is.) */
+bool Damaged(const std::string& text) { return text.empty() || text.find('\0') != std::string::npos; }
 
 }  // namespace
 
@@ -46,7 +72,15 @@ void LoadSettings(const std::string& path) {
     g_path = path;
     g_values.clear();
     g_file.clear();
-    std::ifstream in(path);
+    std::string text, before;
+    g_damaged = Text(path, &text) && Damaged(text);
+    if (g_damaged) {
+        const bool other = Text(Backup(), &before) && !Damaged(before);
+        std::fprintf(stderr, "[settings] %s is damaged: %s\n", path.c_str(),
+                     other ? "the copy from before the last change is used" : "the settings start anew");
+        if (other) text = before;
+    }
+    std::istringstream in(text);
     std::string line;
     bool first = true;
     while (std::getline(in, line)) {

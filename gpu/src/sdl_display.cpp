@@ -38,7 +38,7 @@ public:
         if (!OpenWindow(title, width, height, 0)) return false;
         renderer_ = SDL_CreateRenderer(window_, nullptr);
         if (!renderer_) {
-            error_ = std::string("SDL_CreateRenderer: ") + SDL_GetError();
+            SetError(std::string("SDL_CreateRenderer: ") + SDL_GetError());
             return false;
         }
         const char* name = SDL_GetRendererName(renderer_);

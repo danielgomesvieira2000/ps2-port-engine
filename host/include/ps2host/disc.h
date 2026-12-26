@@ -73,6 +73,7 @@ private:
     void DetectFormat();
     bool ReadBytes(u64 offset, u64 length, u8* out);
     bool BaseRead(u32 lsn, u32 count, u8* out);
+    bool Holds(u32 lsn, u32 size) const;
     // The overlay (AddFile): sectors changed or made, and the files' data.
     struct Overlaid {
         std::string path;

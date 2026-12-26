@@ -199,6 +199,11 @@ private:
             BYTE* data = nullptr;
             DWORD length = 0;
             if (FAILED(buffer->Lock(&data, nullptr, &length))) continue;
+            if (!width_ || !height_ || width_ > 16384 || height_ > 16384 || std::size_t(width_) * height_ > (64u << 20)) {
+                buffer->Unlock();
+                video_done_ = true;             // (no film's size, or past 8K)
+                break;
+            }
             const LONG stride = stride_ ? stride_ : LONG(width_ * 4);
             const std::size_t row = std::size_t(width_) * 4;
             bgra->resize(std::size_t(width_) * height_);

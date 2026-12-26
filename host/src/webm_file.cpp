@@ -27,6 +27,10 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
 constexpr u64 kUnknown = ~u64(0);
+// The largest picture taken: 8K, and some (7680 x 4320 is 33 million).
+constexpr u32 kLongestSide = 16384, kMostPixels = 64u << 20;
+// Packets of a track waiting while the other's are read: a damaged file's could be without number.
+constexpr std::size_t kMostWaiting = 1u << 20;
 
 // Matroska's element IDs (with their length markers, as written).
 enum : u32 {
@@ -40,7 +44,12 @@ enum : u32 {
 /* A file read in order, a buffer at a time. */
 class Reader {
 public:
-    explicit Reader(const std::string& path) : in_(path, std::ios::binary) {}
+    explicit Reader(const std::string& path) : in_(path, std::ios::binary) {
+        in_.seekg(0, std::ios::end);
+        const std::streamoff end = in_.tellg();
+        file_size_ = end > 0 ? u64(end) : 0;
+        in_.seekg(0);
+    }
     bool Ok() const { return bool(in_); }
     u64 Position() const { return pos_; }
     bool Byte(u8* b) {
@@ -55,12 +64,14 @@ public:
         return true;
     }
     bool Bytes(std::vector<u8>* out, u64 n) {
+        if (pos_ > file_size_ || n > file_size_ - pos_) return false;     // (its size is what the file says: a damaged one's, anything)
         out->resize(std::size_t(n));
         for (u64 i = 0; i < n; ++i)
             if (!Byte(&(*out)[std::size_t(i)])) return false;
         return true;
     }
     bool Skip(u64 n) {
+        if (pos_ > file_size_ || n > file_size_ - pos_) return false;
         u8 b;
         for (u64 i = 0; i < n; ++i)
             if (!Byte(&b)) return false;
@@ -102,7 +113,7 @@ private:
     std::ifstream in_;
     u8 buffer_[1 << 16];
     std::size_t size_ = 0, at_ = 0;
-    u64 pos_ = 0;
+    u64 pos_ = 0, file_size_ = 0;
 };
 
 u64 Unsigned(const std::vector<u8>& v) {
@@ -116,7 +127,7 @@ bool Vint(const u8*& p, const u8* end, u64* out, bool* all_ones = nullptr) {
     if (p >= end) return false;
     int length = 1;
     while (length <= 8 && !(*p & (0x80 >> (length - 1)))) ++length;
-    if (length > 8 || p + length > end) return false;
+    if (length > 8 || length > end - p) return false;
     u64 v = *p & (0xFF >> length);
     bool ones = v == (0xFFu >> length);
     for (int i = 1; i < length; ++i) {
@@ -210,10 +221,14 @@ public:
         dav1d_default_settings(&settings);
         settings.n_threads = 0;                             // as many as the processor has
         settings.max_frame_delay = 0;
+        settings.frame_size_limit = kMostPixels;
         if (dav1d_open(&dav1d_, &settings) < 0) return Fail(error, "the AV1 decoder did not start");
+        if (video_->width > kLongestSide || video_->height > kLongestSide || video_->width * video_->height > kMostPixels)
+            return Fail(error, "its picture's size is wrong, or larger than 8K");
         width_ = int(video_->width);
         height_ = int(video_->height);
         if (video_->default_duration) rate_ = 1e9 / double(video_->default_duration);
+        if (rate_ > 1000) rate_ = 0;                        // (no film's: a damaged duration)
         return true;
     }
 
@@ -425,7 +440,8 @@ private:
         if (video_ && number == video_->number) queue = &video_queue_;
         else if (audio_ && number == audio_->number) queue = &audio_queue_;
         if (!queue) return false;
-        const double seconds = double(std::int64_t(cluster_time_) + relative) * double(timestamp_scale_) / 1e9;
+        const double seconds = (double(cluster_time_) + relative) * double(timestamp_scale_) / 1e9;
+        if (!std::isfinite(seconds)) return false;
         std::vector<std::size_t> sizes;
         const int lacing = (flags >> 1) & 3;
         if (lacing == 0) {
@@ -464,12 +480,17 @@ private:
                 const std::size_t each = std::size_t(end - p) / std::size_t(count);
                 for (int i = 0; i < count - 1; ++i) sizes.push_back(each), total += each;
             }
+            // (each by itself first: their sum may wrap)
+            for (const std::size_t s : sizes)
+                if (s > std::size_t(end - p)) return false;
             if (total > std::size_t(end - p)) return false;
             sizes.push_back(std::size_t(end - p) - total);
         }
         const double step = queue == &audio_queue_ ? 0.0 : (rate_ > 0 ? 1.0 / rate_ : 0.0);
         for (std::size_t i = 0; i < sizes.size(); ++i) {
-            if (p + sizes[i] > end) return false;
+            if (sizes[i] > std::size_t(end - p)) return false;
+            if (sizes[i] == 0) continue;                        // (nothing to decode)
+            if (queue->size() >= kMostWaiting) return false;
             Packet packet;
             packet.data.assign(p, p + sizes[i]);
             packet.seconds = seconds + step * double(i);
