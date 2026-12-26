@@ -56,11 +56,16 @@ struct Worker {
     std::thread thread;
     std::mutex mutex;
     std::condition_variable wake, drained;
-    std::deque<std::function<void()>> queue;
+    struct Command {
+        std::function<void()> run;
+        bool frame = false;                 // a frame's end (Vif1RunFrame): counted in `frames`
+    };
+    std::deque<Command> queue;
     bool stop = false;
     std::atomic<std::size_t> pending{0};    // queued or running
     std::atomic<int> frames{0};             // frame ends queued or running (Vif1RunFrame)
-    std::exception_ptr failed;
+    std::exception_ptr failed;              // the worker's, and the EE's once nothing is pending (Rethrow)
+    std::atomic<bool> has_failed{false};
     std::atomic<u64> busy_us{0};            // --frame-times: the worker's working time
 
     void Run() {
@@ -68,7 +73,7 @@ struct Worker {
         FastThread();
         if (SampleVif1Thread()) StartSampler();
         for (;;) {
-            std::function<void()> command;
+            Command command;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 wake.wait(lock, [&] { return stop || !queue.empty(); });
@@ -78,9 +83,10 @@ struct Worker {
             }
             const auto began = std::chrono::steady_clock::now();
             try {
-                if (!failed) command();
+                if (!failed) command.run();
             } catch (...) {
                 failed = std::current_exception();
+                has_failed.store(true, std::memory_order_release);
             }
             const auto ended = std::chrono::steady_clock::now();
             busy_us += u64(std::chrono::duration_cast<std::chrono::microseconds>(ended - began).count());
@@ -89,6 +95,8 @@ struct Worker {
                                u64(std::chrono::duration_cast<std::chrono::nanoseconds>(ended.time_since_epoch()).count()));
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                // (a frame run or, after a failure, passed over: counted down either way - the EE waits for it)
+                if (command.frame) --frames;
                 --pending;
             }
             drained.notify_all();
@@ -131,6 +139,7 @@ void Rethrow(Worker& w) {
     if (!w.failed) return;
     std::exception_ptr failed = w.failed;
     w.failed = nullptr;
+    w.has_failed = false;
     std::rethrow_exception(failed);
 }
 
@@ -160,12 +169,8 @@ void Vif1WaitMicroseconds(u64* join, u64* frame, u64* full) {
     *full = g_full_us.load();
 }
 
-void Vif1Run(std::function<void()> command) {
-    if (!g_worker || t_on_worker) {
-        command();
-        return;
-    }
-    Worker& w = *g_worker;
+namespace {
+void Queue(Worker& w, std::function<void()> command, bool frame) {
     std::unique_lock<std::mutex> lock(w.mutex);
     if (w.pending.load() >= kMaxQueued) {
         Timed timed(Section::GsWait);
@@ -173,9 +178,19 @@ void Vif1Run(std::function<void()> command) {
         w.drained.wait(lock, [&] { return w.pending.load() < kMaxQueued / 2; });
     }
     ++w.pending;
-    w.queue.push_back(std::move(command));
+    if (frame) ++w.frames;
+    w.queue.push_back({std::move(command), frame});
     lock.unlock();
     w.wake.notify_one();
+}
+}  // namespace
+
+void Vif1Run(std::function<void()> command) {
+    if (!g_worker || t_on_worker) {
+        command();
+        return;
+    }
+    Queue(*g_worker, std::move(command), false);
 }
 
 void Vif1RunFrame(std::function<void()> command) {
@@ -207,11 +222,9 @@ void Vif1RunFrame(std::function<void()> command) {
             lock.lock();
         }
     }
-    ++w.frames;
-    Vif1Run([&w, command = std::move(command)] {
-        command();
-        --w.frames;
-    });
+    // A failure of the worker's: told here, at the frame's end at the latest (nothing else may wait for it).
+    if (w.has_failed.load(std::memory_order_acquire)) JoinVif1("a failure");
+    Queue(w, std::move(command), true);
 }
 
 namespace {
