@@ -3622,24 +3622,32 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
         // the GS are then several texels apart, and what lay before the first and behind the last - a letter's upright
         // strokes - was cut off. There: the whole of what the sprite names, but the texel its far edge begins.
         const std::uint32_t own = OwnOf(state.fbp);
+        // (And across, on any larger target, for a port that narrows its 2D: SetGpuWholeSprites.)
         const Fine fine = own ? FineOf(own) : Fine();
+        const bool narrowed = !own && scale_ > 1 && !state.texture_target && GpuWholeSprites();
         const float texel_s = 1.0f / float(state.tw ? state.tw : 2048), texel_t = 1.0f / float(state.th ? state.th : 2048);
-        auto at = [&](float a0, float a1, float c0, float c1, bool last_end, float out) {
-            if (own) {
+        auto at = [&](int axis, float a0, float a1, float c0, float c1, bool last_end, float out) {
+            const bool across = axis == 0;
+            const float reach = a1 > a0 ? std::fabs(c1 - c0) / (a1 - a0) : 0.0f;
+            if (own || (narrowed && across && reach > 1.01f * texel_s)) {
                 if (!last_end || out > 0.0f) return last_end ? c1 : c0;
-                const bool across = a0 == sp.x0 && a1 == sp.x1 && c0 == sp.s0 && c1 == sp.s1;
-                const float per = a1 > a0 ? std::fabs(c1 - c0) / (a1 - a0) : 0.0f;
-                const float back = std::max(per / (across ? fine.x : fine.y), std::min(per, across ? texel_s : texel_t));
+                // (The last texel's middle before the far edge: half a texel in from an edge between two texels, a whole one
+                // from an edge half a texel on, as games write them for bilinear.)
+                const float texel = across ? texel_s : texel_t, u = c1 / texel;
+                const float inside = c1 >= c0 ? u - (std::ceil(u - 0.5f - 1e-3f) - 0.5f) : std::floor(u + 0.5f + 1e-3f) + 0.5f - u;
+                // ...and never less than the GS's own last pixel reads.
+                const float last = (a1 - std::max(std::ceil(a0), std::ceil(a1) - 1.0f)) * reach;
+                const float back = std::max(reach / (own ? across ? fine.x : fine.y : float(scale_)), std::min(last, std::clamp(inside, 0.0f, 1.0f) * texel));
                 return c1 - std::copysign(std::min(back, std::fabs(c1 - c0)), c1 - c0);
             }
             const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
             const float per = a1 > a0 ? (c1 - c0) / (a1 - a0) : 0.0f;
             return last_end ? c0 + (last + out - a0) * per : c0 + (first - out - a0) * per;
         };
-        range[0] = at(sp.x0, sp.x1, sp.s0, sp.s1, false, 0.0f);
-        range[2] = at(sp.x0, sp.x1, sp.s0, sp.s1, true, 0.0f);
-        range[1] = at(sp.y0, sp.y1, sp.t0, sp.t1, false, 0.0f);
-        range[3] = at(sp.y0, sp.y1, sp.t0, sp.t1, true, 0.0f);
+        range[0] = at(0, sp.x0, sp.x1, sp.s0, sp.s1, false, 0.0f);
+        range[2] = at(0, sp.x0, sp.x1, sp.s0, sp.s1, true, 0.0f);
+        range[1] = at(1, sp.y0, sp.y1, sp.t0, sp.t1, false, 0.0f);
+        range[3] = at(1, sp.y0, sp.y1, sp.t0, sp.t1, true, 0.0f);
         {
             // (A target's strips too: the frame's copy to the display buffer in
             // 32-pixel strips - a faint line through text at each. The race's
@@ -3656,19 +3664,19 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
                 };
                 if (same(o.y0, sp.y0) && same(o.y1, sp.y1) && same(o.t0, sp.t0) && same(o.t1, sp.t1)) {
                     if (same(o.x1, sp.x0) && same(o.s1, sp.s0))         // it, then this one to its right
-                        widen(0, 2, at(sp.x0, sp.x1, sp.s0, sp.s1, false, 0.5f),
-                              at(o.x0, o.x1, o.s0, o.s1, true, 0.5f));
+                        widen(0, 2, at(0, sp.x0, sp.x1, sp.s0, sp.s1, false, 0.5f),
+                              at(0, o.x0, o.x1, o.s0, o.s1, true, 0.5f));
                     else if (same(o.x0, sp.x1) && same(o.s0, sp.s1))    // this one to its left
-                        widen(2, 0, at(sp.x0, sp.x1, sp.s0, sp.s1, true, 0.5f),
-                              at(o.x0, o.x1, o.s0, o.s1, false, 0.5f));
+                        widen(2, 0, at(0, sp.x0, sp.x1, sp.s0, sp.s1, true, 0.5f),
+                              at(0, o.x0, o.x1, o.s0, o.s1, false, 0.5f));
                 }
                 if (same(o.x0, sp.x0) && same(o.x1, sp.x1) && same(o.s0, sp.s0) && same(o.s1, sp.s1)) {
                     if (same(o.y1, sp.y0) && same(o.t1, sp.t0))         // it, then this one below
-                        widen(1, 3, at(sp.y0, sp.y1, sp.t0, sp.t1, false, 0.5f),
-                              at(o.y0, o.y1, o.t0, o.t1, true, 0.5f));
+                        widen(1, 3, at(1, sp.y0, sp.y1, sp.t0, sp.t1, false, 0.5f),
+                              at(1, o.y0, o.y1, o.t0, o.t1, true, 0.5f));
                     else if (same(o.y0, sp.y1) && same(o.t0, sp.t1))    // this one above
-                        widen(3, 1, at(sp.y0, sp.y1, sp.t0, sp.t1, true, 0.5f),
-                              at(o.y0, o.y1, o.t0, o.t1, false, 0.5f));
+                        widen(3, 1, at(1, sp.y0, sp.y1, sp.t0, sp.t1, true, 0.5f),
+                              at(1, o.y0, o.y1, o.t0, o.t1, false, 0.5f));
                 }
             }
             sp.vertex = first_vertex;
