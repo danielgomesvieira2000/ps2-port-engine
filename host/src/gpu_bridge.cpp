@@ -4071,6 +4071,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     }
     ps2gpu::SetPipelineHints(g_pipeline_hints.data(), g_pipeline_hints.size());
     ps2gpu::SetPipelineHintsFor(WantedScale(WindowDisplay()), true, SettingOn("texture_pack", true) && TexturesThere());
+    ApplyGraphicsEnhancements();            // (MSAA's pipelines are among those the start waits for)
     // The renderer's thread named, for --frame-times' CPU of each thread (the
     // sampler's own start names it too: --sample-renderer).
     if (!SampleRendererThread()) ps2gpu::SetRendererThreadStart([] { NoteRendererThread(); });

@@ -517,6 +517,8 @@ static void FirstOfEachGroup(std::vector<Id>& ids) {
 }
 
 namespace {
+// WarmPipelines' progress (PipelineWarmProgress): asked, and made by the workers.
+std::atomic<std::size_t> g_warm_total{0}, g_warm_made{0};
 std::vector<std::uint32_t> g_pipeline_hints;    // SetPipelineHints
 std::uint32_t g_hint_scale = 1;                 // SetPipelineHintsFor
 bool g_hint_enhanced = true, g_hint_replaced = false;
@@ -969,7 +971,7 @@ private:
     std::uint32_t msaa_samples_ = 1, msaa_asked_ = 1;
     bool Twins(Image& t, Image& depth);
     void ExpandTwins(gfx::Commands* cmd, Image& t, Image& depth);
-    void ApplyMsaa();
+    void ApplyMsaa(bool starting = false);
     gfx::Pipeline msaa_expand_[3] = {};        // colour and depth, colour alone, depth alone
     gfx::PipelineLayout msaa_expand_layout_ = nullptr;
     gfx::SetLayout msaa_set_layout_ = nullptr;
@@ -1545,7 +1547,7 @@ bool VulkanGsRenderer::MakeMsaaExpand() {
 
 /* The player's MSAA (GpuMsaa) taken, at a frame's end: the samples the device has (at most), the twins and
    multisampled pipelines of the samples before let go - the images hold the picture (each pass resolved). */
-void VulkanGsRenderer::ApplyMsaa() {
+void VulkanGsRenderer::ApplyMsaa(bool starting) {
     msaa_asked_ = GpuMsaa();
     std::uint32_t want = msaa_asked_;
     if (defer_passes_) want = 1;
@@ -1606,6 +1608,14 @@ void VulkanGsRenderer::ApplyMsaa() {
         SortHints(&now, &later);
         for (std::uint32_t key : now) ask(key | kMsaaKey);
         FirstOfEachGroup(keys);
+        if (starting && !keys.empty()) {        // (the start waits for these too: PipelineWarmProgress)
+            std::lock_guard<std::mutex> hold(pipeline_lock_);
+            warm_waited_.insert(keys.begin(), keys.end());
+            g_warm_total += keys.size();
+        }
+        // (before what is still to come of the start's list: those not waited for among it)
+        for (auto at = keys.rbegin(); at != keys.rend(); ++at) AskWorker(*at, true);
+        keys.clear();
         for (std::uint32_t key : later) ask(key | kMsaaKey);
         for (std::uint32_t key : keys) AskWorker(key, false);
     }
@@ -1829,6 +1839,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
     init_step("DATE's");
     if (!InitMemory(error)) return false;
     init_step("the memory's (compute)");
+    if (GpuMsaa() > 1) ApplyMsaa(true);         // (the player's already: before the first picture)
     return true;
 }
 
@@ -2519,8 +2530,6 @@ void VulkanGsRenderer::DropImages() {
 
 namespace {
 std::string g_pipeline_cache_dir;       // SetPipelineCacheDir
-// WarmPipelines' progress (PipelineWarmProgress): asked, and made by the workers.
-std::atomic<std::size_t> g_warm_total{0}, g_warm_made{0};
 std::string CacheFile(const char* name) { return g_pipeline_cache_dir + "/" + name; }
 }  // namespace
 
@@ -2761,6 +2770,12 @@ void VulkanGsRenderer::SavePipelineCache() {
 gfx::Pipeline VulkanGsRenderer::PipelineFor(std::uint32_t key) {
     // Batch after batch asks for the same one.
     if (key == last_pipeline_key_ && last_pipeline_) return last_pipeline_;
+    // PS2HOST_GPU_COVERS=1 (a test): every draw with a shader that does more than it asks, as StandIn's - the same pictures.
+    static const bool covers = std::getenv("PS2HOST_GPU_COVERS") != nullptr;
+    if (covers)
+        for (std::uint32_t cover : Covers(g_pipeline_hints))
+            if (!((cover ^ key) & (kMeshKeys | kShaderBlend)) && !(cover & kFeatureKeys & ~key) && !(key >> 13 & 3u))
+                key = (key & ~kFeatureKeys) | (cover & kFeatureKeys);
     if (pipelines_ready_.load(std::memory_order_acquire)) TakeMadePipelines();
     auto found = pipelines_.find(key);
     if (found != pipelines_.end()) {

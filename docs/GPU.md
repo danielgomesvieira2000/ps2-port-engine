@@ -286,7 +286,8 @@ new kinds of draws: tools/make_pipeline_hints.py. A cold driver takes 0.3-2 s
 for one; none is made in the middle of a race. Scripted runs keep no cache
 and make every pipeline at once, so their pictures test the specialised
 shaders. `PS2HOST_PIPELINE_LOG=1` logs each pipeline made and how long it
-took; `PS2HOST_GPU_UBERSHADER=1` draws everything with the whole shader.
+took; `PS2HOST_GPU_UBERSHADER=1` draws everything with the whole shader,
+`PS2HOST_GPU_COVERS=1` with the shaders that stand in (their pictures the same).
 
 ## A game's own effects (2026-10-21)
 
