@@ -38,10 +38,33 @@ Memory::Memory()
       read_counts_(kEeWords + kGsWords), write_counts_(kEeWords + kGsWords) {}
 
 void Memory::UseRam(u8* rdram, u8* scratchpad) {
+    if (put_) put_();
     ram_ = rdram ? rdram : rdram_.data();
     scratch_ = scratchpad ? scratchpad : scratchpad_.data();
-    generated::ram_base = ram_;
+    if (guarded_.empty()) generated::ram_base = ram_;
     generated::scratchpad_base = scratch_;
+    if (take_) take_();
+}
+
+u8* Memory::whole() {
+    if (put_) put_();
+    return ram_;
+}
+
+void Memory::Guard(const std::vector<Place>& places, void (*touched)(u32, u32)) {
+    guarded_.assign(places.empty() ? 0 : kRdramSize / 64, 0);
+    touched_ = touched;
+    for (const Place& p : places)
+        for (u32 a = p.address; a < p.address + p.size; ++a) guarded_[a / 64] |= u64(1) << (a % 64);
+    generated::ram_base = guarded_.empty() ? ram_ : nullptr;    // (without it every access comes here)
+}
+
+void Memory::Guarded(u32 offset, u32 size) {
+    for (u32 word = offset / 64; word <= (offset + size - 1) / 64; ++word) {
+        if (!guarded_[word]) continue;
+        for (u32 a = word * 64; a < word * 64 + 64; ++a)
+            if (a >= offset && a < offset + size && (guarded_[word] >> (a % 64) & 1)) return touched_(offset, size);
+    }
 }
 
 std::map<u32, u64> Memory::RegisterCounts(bool written) const {
@@ -63,8 +86,10 @@ u8* Memory::Translate(u32 address, u32 size) {
     switch (address >> 28) {
         case 0x0: case 0x2: case 0x3: {
             const u32 offset = address & 0x0FFFFFFFu;
-            if (offset < kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize)
+            if (offset < kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize) {
+                if (!guarded_.empty()) Guarded(offset, size);
                 return ram_ + offset;
+            }
             break;
         }
         default:

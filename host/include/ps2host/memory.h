@@ -89,6 +89,20 @@ public:
        again. On the game's thread, with nothing under way that reads them. */
     void UseRam(u8* rdram, u8* scratchpad);
 
+    /* Data of the game a port keeps in variables of its own instead of in main
+       RAM: `put` writes them to their places there, `take` sets them from those.
+       UseRam puts before it changes the memory and takes after, so a memory not
+       in use is whole; whole() is main RAM with them put, for a copy or a file. */
+    void KeepElsewhere(void (*put)(), void (*take)()) { put_ = put, take_ = take; }
+    u8* whole();
+
+    /* A test's: every access to these places reported to `touched`, whoever makes
+       it (all of main RAM's loads and stores then come through Translate: slow).
+       A port that keeps such data elsewhere shows with it that nothing uses the
+       places any more. Set again when they change; empty: none are watched. */
+    struct Place { u32 address, size; };
+    void Guard(const std::vector<Place>& places, void (*touched)(u32 address, u32 size));
+
     /* Log every store that touches one of these guest addresses (--watch-write),
        with the value and the function storing it. */
     void WatchWrites(const std::vector<u32>& addresses);
@@ -111,6 +125,10 @@ private:
     std::vector<u64> read_counts_, write_counts_;   /* per register word, as the hooks */
     std::vector<u32> watched_;               /* physical addresses */
     void Watched(u32 address, u64 value, u32 size);
+    void (*put_)() = nullptr, (*take_)() = nullptr;
+    void (*touched_)(u32, u32) = nullptr;
+    std::vector<u64> guarded_;               /* a bit a byte of main RAM; empty: no guard */
+    void Guarded(u32 offset, u32 size);
 };
 
 /* The one guest address space; the generated Read/Write hooks use it. */
