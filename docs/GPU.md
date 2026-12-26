@@ -282,7 +282,8 @@ mesh's key is in the list like any other: without them a first start stood
 still for 2-6 s at each new kind as the first room came (Intel UHD), the
 whole shader made for a stand-in on the renderer's own thread. The whole
 shader is now made for `PS2HOST_GPU_UBERSHADER` alone. The list again after
-new kinds of draws: tools/make_pipeline_hints.py. A cold driver takes 0.3-2 s
+new kinds of draws (a player's log names them: "a kind of draw the game's
+list does not have"): tools/make_pipeline_hints.py. A cold driver takes 0.3-2 s
 for one; none is made in the middle of a race. Scripted runs keep no cache
 and make every pipeline at once, so their pictures test the specialised
 shaders. `PS2HOST_PIPELINE_LOG=1` logs each pipeline made and how long it

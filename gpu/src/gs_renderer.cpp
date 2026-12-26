@@ -2198,6 +2198,9 @@ void VulkanGsRenderer::MemoryWrite(std::uint32_t begin, std::uint32_t end, const
 void VulkanGsRenderer::MemoryPatch(const std::uint32_t* words, std::size_t count) {
     if (!count || !patch_pipeline_) return;
     Flush();
+    // (Vulkan: what is pushed by one layout leaves the others' undefined - the target's size, the next draw's, pushed
+    // again. An integrated GPU's draw after it went elsewhere.)
+    drawn_.size[0] = -1;
     g_.Record([&](gfx::Commands* cmd) {
         MemoryBarrier(cmd);
         cmd->BindPipeline(gfx::Point::kCompute, patch_pipeline_);
@@ -2974,6 +2977,8 @@ gfx::Pipeline VulkanGsRenderer::PipelineFor(std::uint32_t key) {
     // none, its own is made here: the whole shader's in its place, for a
     // native mesh, took an integrated GPU's cold driver 6 s.
     if (async_pipelines_ && ((key >> kFeatureShift) & kFeatureBits)) {
+        if (!g_pipeline_hints.empty() && !(key & kMsaaKey) && !known_keys_.count(key) && !pipelines_asked_.count(key))
+            std::fprintf(stderr, "[gpu] a kind of draw the game's list does not have: %08X\n", unsigned(key));
         if (const gfx::Pipeline stand_in = StandIn(key)) {
             if (pipelines_asked_.insert(key).second) AskWorker(key, true);
             last_pipeline_key_ = key;       // (until the worker's come: TakeMadePipelines)
