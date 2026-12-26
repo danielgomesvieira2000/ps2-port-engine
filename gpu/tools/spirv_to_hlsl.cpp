@@ -8,11 +8,10 @@
  *     storage images and buffers): Direct3D 11 has no sets;
  *   - the push constants are constant buffer b0;
  *   - set 3's binding 1 (the native meshes' header: a STORAGE_BUFFER_DYNAMIC
- *     in Vulkan) read at the draw's dynamic offset: every Load of it has
- *     _ps2gpu_dynamic added, the first uint of constant buffer b12 - the D3D11
- *     layer's table of offsets bound there at the offset that holds the
- *     draw's (CmdBindDescriptorSets) - Direct3D 11 binds no view at an offset
- *     that changes each draw, and a constant buffer bound at one is no map.
+ *     in Vulkan) is constant buffer b13, bound at the draw's offset (Direct3D
+ *     11.1's VSSetConstantBuffers1): the same few rows for every vertex, which
+ *     a GPU has at hand as constants and fetches a load at a time from a raw
+ *     buffer. Its Loads become reads of its words.
  *
  *   spirv_to_hlsl in.spv out.hlsl [out.h name]
  *
@@ -28,8 +27,12 @@
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+// The header's most rows (GsRenderer::kMeshHeaderMost floats, up to a multiple of the 16 a binding counts by).
+constexpr int kHeaderRows = 1072;
 
 int main(int argc, char** argv) {
     if (argc != 3 && argc != 5) {
@@ -77,21 +80,27 @@ int main(int argc, char** argv) {
         push.cbv.register_binding = 0;
         compiler.add_hlsl_resource_binding(push);
         std::string hlsl = compiler.compile();
-        // The dynamic buffer (set 3, binding 1): its Loads at the draw's offset.
-        std::string dynamic;
+        // The header (set 3, binding 1): constants.
+        std::string header;
         for (const spirv_cross::Resource& r : resources.storage_buffers)
             if (compiler.get_decoration(r.id, spv::DecorationDescriptorSet) == 3 &&
                 compiler.get_decoration(r.id, spv::DecorationBinding) == 1)
-                dynamic = compiler.get_name(r.id);
-        if (!dynamic.empty()) {
-            const std::regex load("\\b" + dynamic + "\\.Load([234]?)\\(");
-            const std::string with = hlsl;
-            hlsl = std::regex_replace(with, load, dynamic + ".Load$1(_ps2gpu_dynamic + ");
-            // (its offset: b12's first uint, before the shader's own code)
-            const std::size_t at = hlsl.find("ByteAddressBuffer");
-            hlsl.insert(at == std::string::npos ? 0 : at,
-                        "cbuffer PS2GPU_Dynamic : register(b12)\n{\n    uint _ps2gpu_dynamic : packoffset(c0.x);\n};\n\n");
+                header = compiler.get_name(r.id);
+        if (!header.empty()) {
+            const std::string rows = std::to_string(kHeaderRows);
+            const std::regex declared("ByteAddressBuffer " + header + " : register\\(t\\d+\\);");
+            if (!std::regex_search(hlsl, declared)) throw std::runtime_error("the header's declaration not found");
+            hlsl = std::regex_replace(hlsl, declared,
+                                      "cbuffer PS2GPU_Header : register(b13)\n{\n    uint4 _ps2gpu_header[" + rows + "];\n};\n"
+                                      "uint _ps2gpu_header_load(uint at) { return _ps2gpu_header[at >> 4][(at >> 2) & 3]; }\n"
+                                      "uint4 _ps2gpu_header_load4(uint at) { return _ps2gpu_header[at >> 4]; }");
+            hlsl = std::regex_replace(hlsl, std::regex("\\b" + header + "\\.Load(4?)\\("), "_ps2gpu_header_load$1(");
+            hlsl = std::regex_replace(hlsl, std::regex("\\b" + header + "\\.GetDimensions\\((\\w+)\\);"), "$1 = " + rows + "u * 16u;");
+            if (std::regex_search(hlsl, std::regex("\\b" + header + "\\."))) throw std::runtime_error("a use of the header not known");
         }
+        // A fused multiply-add's result as `precise` as the shader has it (SPIRV-Cross keeps that for the plain operations,
+        // not for mad): the native meshes' exact errors, which the compiler may otherwise work out another way.
+        hlsl = std::regex_replace(hlsl, std::regex("(\\n\\s*)(float[234]? \\w+ = mad\\()"), "$1precise $2");
         std::ofstream out(argv[2], std::ios::binary);
         out << hlsl;
         if (!out) return 1;
