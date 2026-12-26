@@ -314,6 +314,19 @@ public:
         Put(&copy, sizeof copy);
         End();
     }
+    void BeginWorld(const World& world) override {
+        Op(kBeginWorld, sizeof world);
+        Put(&world, sizeof world);
+        End();
+    }
+    double MeasurePixel() override {
+        Drain(0);
+        return inner_->MeasurePixel();
+    }
+    void EndWorld() override {
+        Op(kEndWorld, 0);
+        End();
+    }
     void RunEffect(const GsEffect& effect) override {
         Op(kRunEffect, sizeof effect);
         Put(&effect, sizeof effect);
@@ -477,7 +490,7 @@ private:
         kDrawRun, kDraw, kDrawSame, kFlush, kKick, kUploadTexture, kUseReplacement, kUploadDepth, kUploadTarget,
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kCopyTarget, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
-        kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kUploadReplacement,
+        kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kBeginWorld, kEndWorld, kUploadReplacement,
         kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
@@ -730,6 +743,8 @@ private:
                 case kClutFromMemory: r.ClutFromMemory(Take<GsClutLoad>(at)); break;
                 case kChannelShuffle: r.ChannelShuffle(Take<GsShuffle>(at)); break;
                 case kRunEffect: r.RunEffect(Take<GsEffect>(at)); break;
+                case kBeginWorld: r.BeginWorld(Take<World>(at)); break;
+                case kEndWorld: r.EndWorld(); break;
                 case kUploadReplacement: {
                     const auto id = Take<std::uint64_t>(at);
                     std::uint32_t a[4];

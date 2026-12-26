@@ -899,10 +899,14 @@ u64 HighFpsBlanks() { return FrameNumber() + (HighFpsSteady() ? LostVblanks() : 
 
 namespace {
 std::atomic<unsigned> g_speed_steps{0}, g_speed_pictures{0};
+std::atomic<double> g_speed_rate{0.0};
 }
+std::uint64_t SpeedPictures() { return g_speed_pictures.load(std::memory_order_relaxed); }
+double SpeedRate() { return g_speed_rate.load(std::memory_order_relaxed); }
 void SpeedStep() { g_speed_steps.fetch_add(1, std::memory_order_relaxed); }
 void SpeedPicture() {
     const unsigned pictures = g_speed_pictures.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_speed_rate.store(g_rate > 0.0 ? g_rate : g_configured ? Own() : 0.0, std::memory_order_relaxed);
     static const bool on = std::getenv("PS2HOST_SPEED_LOG") != nullptr;
     if (!on || VirtualClock()) return;
     using Clock = std::chrono::steady_clock;

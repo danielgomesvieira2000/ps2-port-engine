@@ -58,6 +58,7 @@ static bool KeepRefresh(bool display_rate) {
 }
 #endif
 
+std::atomic<std::uint64_t> g_left_out_ns{0};      // PictureLeftOut's
 std::atomic<std::uint64_t> g_late_pictures{0};    // LatePictures
 
 namespace {
@@ -422,7 +423,9 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
             if (dropped) {
                 g_late_pictures.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if (last_shown && shown_ns - last_shown > BlankPeriodNs() * 3 / 2)
+                // (one left out, being the one shown already, was there on time)
+                const std::uint64_t there = std::max(last_shown, std::min(shown_ns, g_left_out_ns.load(std::memory_order_relaxed)));
+                if (last_shown && shown_ns - there > BlankPeriodNs() * 3 / 2)
                     g_late_pictures.fetch_add(1, std::memory_order_relaxed);
                 last_shown = shown_ns;
             }
@@ -674,19 +677,25 @@ void WindowPressesRead(u64 frame) {
 #ifdef PS2HOST_VULKAN
     if (!g_display) return;
     g_display->PressesRead();
-    /* A test's: PS2HOST_TEST_TAPS=BUTTON@FRAME,... - a controller of its own in the window, its buttons (SDL's numbers: 0
-       Cross, 1 Circle, 6 Start) pressed and let go between two frames. */
-    static std::multimap<u64, int> taps = [] {
-        std::multimap<u64, int> all;
+    /* A test's: PS2HOST_TEST_TAPS=BUTTON[+BUTTON]@FRAME,... - a controller of its own in the window, its buttons (SDL's
+       numbers: 0 Cross, 1 Circle, 6 Start, 7 L3, 8 R3; two of them together, held an eighth of a second) pressed and let go. */
+    static std::multimap<u64, std::pair<int, int>> taps = [] {
+        std::multimap<u64, std::pair<int, int>> all;
         const char* at = std::getenv("PS2HOST_TEST_TAPS");
         int button, used;
         unsigned long long when;
-        for (; at && std::sscanf(at, "%d@%llu%n", &button, &when, &used) == 2; at += used + (at[used] == ',')) all.emplace(when, button);
+        int with;
+        while (at && *at) {
+            if (std::sscanf(at, "%d+%d@%llu%n", &with, &button, &when, &used) == 3) all.emplace(when, std::pair(button, with));
+            else if (std::sscanf(at, "%d@%llu%n", &button, &when, &used) == 2) all.emplace(when, std::pair(button, -1));
+            else break;
+            at += used + (at[used] == ',');
+        }
         return all;
     }();
     static bool there = false;
     if (!taps.empty() && !there) there = true, g_display->TestTap(-1);
-    while (!taps.empty() && taps.begin()->first <= frame) g_display->TestTap(taps.begin()->second), taps.erase(taps.begin());
+    while (!taps.empty() && taps.begin()->first <= frame) g_display->TestTap(taps.begin()->second.first, taps.begin()->second.second), taps.erase(taps.begin());
 #else
     (void)frame;
 #endif
@@ -816,6 +825,9 @@ void TestHang() {
 }
 }  // namespace
 
+namespace { std::atomic<bool> g_pad_capture{true}; }
+void SetPadCapture(bool on) { g_pad_capture = on; }
+
 bool PumpWindow() {
 #ifdef PS2HOST_VULKAN
     if (g_display) {
@@ -823,6 +835,7 @@ bool PumpWindow() {
         g_answered_ns.store(NowNs(), std::memory_order_relaxed);
         if (!PumpDisplay()) g_closed = true;
         KeepFullscreenSetting();
+        g_display->SetPadCapture(g_pad_capture.load(std::memory_order_relaxed));
         if (g_display->TakeCapture()) RequestCapture();
         UpdatePcMenu();                     // F9: the PC settings panel (pc_menu.cpp)
         // F1: the FPS counter on or off; its figure redrawn twice a second.
@@ -1281,6 +1294,10 @@ bool WindowGpuBoosted() {
     return false;
 }
 
+void PictureLeftOut(std::uint64_t due_ns) {
+    g_left_out_ns.store(due_ns, std::memory_order_relaxed);
+    FrameShown(due_ns, due_ns);
+}
 std::uint64_t LatePictures() { return g_late_pictures.load(std::memory_order_relaxed); }
 
 float WindowRefreshRate() {

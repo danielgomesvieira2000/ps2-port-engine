@@ -162,6 +162,9 @@ public:
     static constexpr std::size_t kLabels = 8, kLabelPixels = 256 * 1024;
     virtual void SetLabels(std::vector<Label> labels) { (void)labels; }
     virtual std::uint32_t PixelWidth() const { return 0; }
+    /* What is shown beside the picture - overlay, reticle, shape, smoothing, the window's size - as a number: another one,
+       and the same picture must be shown again. 0: not known. */
+    virtual std::uint64_t Beside() const { return 0; }
     /* The mouse for a panel over the game (its own clicks: not the game's
        TakeMouse) - the pointer in the window's pixels, the buttons gone down
        and the wheel turned since the last call. */
@@ -185,6 +188,8 @@ public:
     virtual void Raise() {}
     /* F12, or L3 with R3 on a controller, since the last call: a capture asked for. */
     virtual bool TakeCapture() { return false; }
+    /* Whether L3 with R3 asks for one (F12 always does). */
+    virtual void SetPadCapture(bool on) { (void)on; }
     /* Tab since the last call: the texture pack turned on or off. */
     virtual bool TakeTexturePackToggle() { return false; }
     /* The files dropped on the window since the last call (paths, UTF-8). */
@@ -228,7 +233,7 @@ public:
     virtual void PressesRead() {}
     /* A test's: a controller of its own, and a button (an SDL_GamepadButton)
        pressed and let go between two frames. */
-    virtual void TestTap(int button) { (void)button; }
+    virtual void TestTap(int button, int with = -1) { (void)button, (void)with; }
     /* The controller's motors, 0-65535 each (the low-frequency, large one;
        the high-frequency, small one), until set again - 0, 0 stops them.
        Taken up by the window's own thread (Pump). SetRumble sets every

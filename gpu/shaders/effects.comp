@@ -70,6 +70,7 @@ layout(push_constant) uniform Params {
 #define PASS_SSR 13
 #define PASS_SSR_APPLY 14
 #define PASS_AO_DEPTH 15
+#define PASS_STRETCH 16
 
 #include "gs_depth.glsl"
 
@@ -416,6 +417,34 @@ void main() {
     if (s.a < 0.0) return;                                  // the blur left it as it was
     const vec4 c = LoadTarget(q);
     StoreTarget(q, vec4(s.rgb, c.a));
+
+#elif PASS == PASS_STRETCH
+    // A smaller picture (src_a, its first size.xy pixels) over the target's rectangle (GsRenderer::EndWorld): a cubic of four
+    // by four texels in five filtered reads (its corners, next to nothing, left out), p0 its sharpness, kept within the four
+    // texels around - an edge as sharp as they have it, and no light or dark line beside it. p0 0: between the four alone.
+    const ivec2 q = pc.rect.xy + at;
+    if (any(greaterThanEqual(q, pc.rect.zw))) return;
+    const vec2 whole = vec2(pc.size.xy), across = 1.0 / vec2(textureSize(src_a, 0));
+    const vec2 place = (vec2(at) + 0.5) * whole / vec2(pc.rect.zw - pc.rect.xy);
+    const vec2 lowest = vec2(0.5), highest = whole - 0.5;
+    if (PC(0) <= 0.0) {
+        StoreTarget(q, textureLod(src_a, clamp(place, lowest, highest) * across, 0.0));
+        return;
+    }
+    const vec2 near = floor(place - 0.5) + 0.5, f = place - near, f2 = f * f, f3 = f2 * f;
+    const float k = -PC(0);
+    const vec2 w0 = k * (f3 - 2.0 * f2 + f), w3 = k * (f2 - f3);
+    const vec2 w2 = -(k + 2.0) * f3 + (2.0 * k + 3.0) * f2 - k * f, w12 = 1.0 - w0 - w3;
+    const vec2 middle = clamp(near + w2 / w12, lowest, highest) * across;
+    const vec2 before = clamp(near - 1.0, lowest, highest) * across, after = clamp(near + 2.0, lowest, highest) * across;
+    const float up = w12.x * w0.y, left = w0.x * w12.y, inner = w12.x * w12.y, right = w3.x * w12.y, down = w12.x * w3.y;
+    const vec4 cubic = (textureLod(src_a, vec2(middle.x, before.y), 0.0) * up + textureLod(src_a, vec2(before.x, middle.y), 0.0) * left +
+                        textureLod(src_a, middle, 0.0) * inner + textureLod(src_a, vec2(after.x, middle.y), 0.0) * right +
+                        textureLod(src_a, vec2(middle.x, after.y), 0.0) * down) / (up + left + inner + right + down);
+    const ivec2 i = ivec2(near), last = pc.size.xy - 1;
+    const vec4 a = texelFetch(src_a, clamp(i, ivec2(0), last), 0), b = texelFetch(src_a, clamp(i + ivec2(1, 0), ivec2(0), last), 0);
+    const vec4 c = texelFetch(src_a, clamp(i + ivec2(0, 1), ivec2(0), last), 0), d = texelFetch(src_a, clamp(i + 1, ivec2(0), last), 0);
+    StoreTarget(q, clamp(cubic, min(min(a, b), min(c, d)), max(max(a, b), max(c, d))));
 
 #elif PASS == PASS_BLOOM_DOWN
     // A level of the glow's chain (dst), half the one above (src_a, or the

@@ -47,6 +47,7 @@ public:
         capture_ = false;
         return asked;
     }
+    void SetPadCapture(bool on) override { pad_capture_ = on; }
     bool TakeTexturePackToggle() override {
         const bool asked = texture_pack_;
         texture_pack_ = false;
@@ -63,12 +64,24 @@ public:
         return asked;
     }
     void SetAspect(float aspect) override { aspect_.store(aspect); }
+    void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
     void SetOverlay(std::vector<std::uint32_t> pixels, std::uint32_t width, std::uint32_t height) override {
         std::lock_guard<std::mutex> hold(overlay_lock_);
         overlay_ = std::move(pixels);
         overlay_width_ = width;
         overlay_height_ = height;
         ++overlay_generation_;
+    }
+    std::uint64_t Beside() const override {
+        std::uint64_t all = 0xCBF29CE484222325ull;
+        const auto add = [&all](std::uint64_t one) { all = (all ^ one) * 0x100000001B3ull; };
+        {
+            std::lock_guard<std::mutex> hold(overlay_lock_);
+            add(overlay_generation_), add(reticle_generation_);
+        }
+        add(overlay_right_.load() | overlay_centred_.load() << 1), add(std::uint64_t(anti_aliasing_.load()));
+        add(std::uint64_t(aspect_.load() * 4096.0f)), add(PixelWidth()), add(PixelHeight());
+        return all | 1;
     }
     void SetOverlayRight(bool right) override { overlay_right_.store(right); }
     void SetOverlayCentred(bool centred) override { overlay_centred_.store(centred); }
@@ -147,7 +160,7 @@ public:
     bool Pad(PadState* state) const override;
     bool PadOf(std::uint32_t id, PadState* state) const override;
     void PressesRead() override { presses_read_.store(true); }
-    void TestTap(int button) override;
+    void TestTap(int button, int with) override;
     std::vector<ControllerInfo> Controllers() const override;
     void SetRumble(std::uint16_t large, std::uint16_t small) override {
         std::lock_guard<std::mutex> hold(pads_lock_);
@@ -235,8 +248,9 @@ protected:
     std::atomic<bool> closed_{false}, stale_{false};
     bool keep_refresh_ = false;                 // SetKeepRefresh's
     std::atomic<float> aspect_{4.0f / 3.0f};
+    std::atomic<int> anti_aliasing_{int(AntiAliasing::kOff)};
     // SetOverlay's panel, copied by the backend's present.
-    std::mutex overlay_lock_;
+    mutable std::mutex overlay_lock_;
     std::vector<std::uint32_t> overlay_;
     std::uint32_t overlay_width_ = 0, overlay_height_ = 0;
     std::uint64_t overlay_generation_ = 1;      // a SetOverlay's
@@ -257,6 +271,7 @@ protected:
 private:
     std::vector<std::string> dropped_;
     bool capture_ = false, texture_pack_ = false, fps_toggle_ = false;
+    bool pad_capture_ = true;               // SetPadCapture
     std::mutex title_lock_;
     std::string title_;
     bool title_changed_ = false;
@@ -277,6 +292,8 @@ private:
     std::atomic<bool> presses_read_{false};
     std::atomic<bool> tapped_keys_[512] = {};
     SDL_Joystick* test_pad_ = nullptr;      // TestTap's
+    int test_held_[2] = {};                 // ...two buttons held, and until when (SDL's ticks; 0: none)
+    std::atomic<std::uint64_t> test_until_{0};
     mutable std::mutex pads_lock_;
     std::vector<Gamepad> pads_;
     std::vector<std::uint32_t> trigger_targets_;        // SetTriggerTargets: none, every controller

@@ -101,7 +101,6 @@ public:
     bool Vrr() const override { return vrr_; }
     Pacing TakePacing() override;
     double PresentsPerSecond() const override { return fps_.load(); }
-    void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
     std::string Describe() const override { return describe_; }
     Gpu* SharedGpu() override { return gpu_.device ? &gpu_ : nullptr; }
 
@@ -155,7 +154,6 @@ private:
     void Dispatch(ID3D11ComputeShader* shader, std::initializer_list<ID3D11ShaderResourceView*> srvs,
                   ID3D11UnorderedAccessView* uav, UINT uav_slot, const void* params, std::uint32_t width,
                   std::uint32_t height);
-    std::atomic<int> anti_aliasing_{int(AntiAliasing::kOff)};
     bool post_made_ = false, post_failed_ = false;
     ID3D11ComputeShader* fxaa_ = nullptr;
     ID3D11ComputeShader* downsample_ = nullptr;
