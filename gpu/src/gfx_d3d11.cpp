@@ -201,9 +201,6 @@ struct Buffer {
     std::vector<std::uint8_t> memory;       // a host buffer's
     ID3D11Buffer* gpu = nullptr;            // the GPU's (a host buffer's twin, when the GPU reads it)
     bool dynamic = false, mapped_once = false;      // a DYNAMIC twin (MakeGpuBuffer), and mapped before
-    // A host buffer with native meshes' headers in it: they alone, at their places, in a constant buffer (WriteHeaders).
-    ID3D11Buffer* constants = nullptr;
-    bool constants_failed = false;
     // Its host writes said by HostWrote (the native meshes' blocks: 32 MB, a mesh written once and
     // drawn for many pictures): copied to the twin then, not the parts drawn at every submission.
     bool flushed = false;
@@ -238,6 +235,9 @@ struct View {
 struct Sampler {
     ID3D11SamplerState* state = nullptr;
 };
+
+struct Slot;
+std::vector<Slot> Reflect(const void* dxbc, std::size_t bytes);
 
 struct Descriptor {
     gfx::Binding type = gfx::Binding::kSampledImage;
@@ -455,6 +455,28 @@ struct Slot {
     bool uint_uav = false;                  // a typed UAV of uints (the words view)
 };
 
+/* A pixel shader and what it reads, by register. */
+struct MadeShader {
+    ID3D11PixelShader* shader = nullptr;
+    std::vector<Slot> slots;
+};
+MadeShader MakePixelShader(const void* code, std::size_t bytes) {
+    MadeShader made;
+    if (FAILED(g_gpu->device->CreatePixelShader(code, bytes, nullptr, &made.shader))) made.shader = nullptr;
+    else made.slots = Reflect(code, bytes);
+    return made;
+}
+/* The whole gs.frag, one for all pipelines (490 KB for the driver to compile): what draws until a variant is there. */
+std::mutex g_whole_shaders_lock;
+std::map<const void*, MadeShader> g_whole_shaders;
+MadeShader WholeShader(const void* code, std::size_t bytes) {
+    std::lock_guard<std::mutex> hold(g_whole_shaders_lock);
+    auto found = g_whole_shaders.find(code);
+    if (found == g_whole_shaders.end()) found = g_whole_shaders.emplace(code, MakePixelShader(code, bytes)).first;
+    if (found->second.shader) found->second.shader->AddRef();
+    return found->second;
+}
+
 struct Pipeline {
     bool compute = false;
     ID3D11ComputeShader* cs = nullptr;
@@ -470,7 +492,7 @@ struct Pipeline {
     const char* hlsl = nullptr;
     std::uint32_t features = 0;
     bool tagged_asked = false;
-    std::future<std::shared_ptr<Variant>> tagged;
+    std::future<MadeShader> tagged;
     std::uint32_t strides[4] = {};
     // Depth and stencil as made, or the command list's (dynamic:
     // GraphicsDesc::set_depth_stencil).
@@ -514,8 +536,6 @@ struct CommandBuffer final : gfx::Commands {
        (a race's thousands of batches). Kept from what is recorded: the
        vertex buffers and strides bound, as the steps will have them. */
     std::map<Buffer*, std::pair<std::uint64_t, std::uint64_t>> uploads;
-    /* The native meshes' headers its draws read: where, and how many bytes (WriteHeaders). */
-    std::map<Buffer*, std::vector<std::pair<std::uint32_t, std::uint32_t>>> headers;
     struct Bound { Buffer* buffer = nullptr; std::uint64_t offset = 0; std::uint32_t stride = 0; } bound[4];
     struct BoundIndex { Buffer* buffer = nullptr; std::uint64_t offset = 0; } index;
     void Reads(Buffer* b, std::uint64_t lo, std::uint64_t hi) {
@@ -529,7 +549,6 @@ struct CommandBuffer final : gfx::Commands {
     void Clear() {
         steps.clear();
         uploads.clear();
-        for (auto& [b, places] : headers) places.clear();
         for (Bound& b : bound) b = Bound{};
         index = BoundIndex{};
     }
@@ -1045,34 +1064,6 @@ void UpdateOnGpu(ID3D11Buffer* dst, UINT offset, const void* data, UINT bytes) {
     g_upload_at = (g_upload_at + bytes + 15) & ~15u;
 }
 
-/* The headers a submission's draws read, into their buffer's constant twin: at the same places, which the host's ring
-   hands out again only once the GPU is past them - one map for them all. */
-void WriteHeaders(Buffer* b, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& places) {
-    if (places.empty() || !b->host() || b->constants_failed) return;
-    D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (!b->constants) {
-        D3D11_BUFFER_DESC d{};
-        d.ByteWidth = UINT((b->size + 255) & ~std::uint64_t(255));
-        d.Usage = D3D11_USAGE_DYNAMIC;
-        d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(g_gpu->device->CreateBuffer(&d, nullptr, &b->constants))) {
-            b->constants = nullptr;
-            b->constants_failed = true;
-            Unsupported("a constant buffer for the native meshes' headers");
-            return;
-        }
-        how = D3D11_MAP_WRITE_DISCARD;
-    }
-    D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(g_gpu->context->Map(b->constants, 0, how, 0, &m))) return;
-    for (const auto& [at, bytes] : places)
-        if (at < b->size)
-            std::memcpy(static_cast<std::uint8_t*>(m.pData) + at, b->bytes() + at,
-                        std::size_t(std::min<std::uint64_t>(bytes, b->size - at)));
-    g_gpu->context->Unmap(b->constants, 0);
-}
-
 // ------------------------------------------------------------- execution
 
 /* What a command buffer has set, as its steps run. */
@@ -1105,10 +1096,8 @@ struct Exec {
     // What is on the context already: set again only when it changes.
     Buffer* vb_bound[2] = {};
     UINT vb_offset[2] = {}, vb_stride[2] = {};
-    Buffer* header = nullptr;               // the draw's header (BindSets): its buffer and place
-    UINT header_at = 0;
-    Buffer* header_bound = nullptr;         // ...as b13 is bound
-    UINT header_bound_at = ~0u;
+    UINT dynamic_at = 0;                    // the draw's dynamic offset (BindSets)
+    UINT dynamic_bound = ~0u;               // ...as b12's table is bound
     Buffer* ib = nullptr;                   // BindIndices'
     std::uint64_t ib_offset = 0;
     Buffer* ib_bound = nullptr;             // ...on the context
@@ -1133,7 +1122,7 @@ struct Exec {
         }
         stage_pipeline = nullptr;
         ib_bound = nullptr;
-        header_bound = nullptr;
+        dynamic_bound = ~0u;
         depth_bound = nullptr;
         reference_bound = ~0u;
         viewport_bound = D3D11_VIEWPORT{-1, -1, -1, -1, -1, -1};
@@ -1239,17 +1228,34 @@ void PushConstants(Exec& x, bool compute) {
     }
 }
 
-/* The native mesh's header at the draw's place in its buffer's constant twin (spirv_to_hlsl's b13): Direct3D 11.1's
-   offsets, which are multiples of 256 bytes as the ring's are. */
-void BindHeader(Exec& x) {
-    x.header_bound = x.header;
-    x.header_bound_at = x.header_at;
-    if (!g_context1 || !x.header || !x.header->constants) return;
-    constexpr UINT kRows = 1072;            // (spirv_to_hlsl's kHeaderRows)
-    const UINT first = x.header_at / 16, all = UINT((x.header->size + 255) / 256 * 16);
-    const UINT constants = std::min<UINT>(kRows, all - std::min(first, all));
-    g_context1->VSSetConstantBuffers1(13, 1, &x.header->constants, &first, &constants);
-    g_context1->PSSetConstantBuffers1(13, 1, &x.header->constants, &first, &constants);
+/* The native meshes' header read at the draw's dynamic offset (spirv_to_hlsl: b12's first uint): a constant buffer
+   whose 16-constant block k holds k * 256 - every offset the ring hands out is a multiple of 256 - bound at the
+   draw's block (Direct3D 11.1's offsets: no map a draw, where pushing the offset mapped the push ring each draw -
+   the NVIDIA driver's 15% of the renderer's thread at 144). Made larger when an offset is past it. */
+ID3D11Buffer* g_dynamic_table = nullptr;
+UINT g_dynamic_table_bytes = 0;
+void BindDynamic(Exec& x) {
+    const UINT at = x.dynamic_at & ~255u;
+    if (!g_context1) return;
+    if (at + 256 > g_dynamic_table_bytes) {
+        const UINT bytes = std::max<UINT>(8u << 20, (at + 256 + (1u << 20) - 1) & ~((1u << 20) - 1));
+        std::vector<std::uint32_t> words(bytes / 4, 0);
+        for (UINT k = 0; k < bytes / 256; ++k) words[std::size_t(k) * 64] = k * 256;
+        D3D11_BUFFER_DESC d{};
+        d.ByteWidth = bytes;
+        d.Usage = D3D11_USAGE_IMMUTABLE;
+        d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const D3D11_SUBRESOURCE_DATA data{words.data(), 0, 0};
+        ID3D11Buffer* table = nullptr;
+        if (FAILED(g_gpu->device->CreateBuffer(&d, &data, &table))) return;
+        Release(g_dynamic_table);
+        g_dynamic_table = table;
+        g_dynamic_table_bytes = bytes;
+    }
+    const UINT first = at / 16, constants = 16;
+    g_context1->VSSetConstantBuffers1(12, 1, &g_dynamic_table, &first, &constants);
+    g_context1->PSSetConstantBuffers1(12, 1, &g_dynamic_table, &first, &constants);
+    x.dynamic_bound = x.dynamic_at;
 }
 
 const Descriptor* Find(DescriptorSet* const* sets, std::uint32_t reg) {
@@ -1273,9 +1279,14 @@ void BindStage(DescriptorSet* const* sets, const std::vector<Slot>& slots, SetSr
             }
             case D3D_SIT_BYTEADDRESS:
             case D3D_SIT_STRUCTURED: {
-                if (d && d->buffer && d->buffer->host() && !d->buffer->flushed)
+                // (a dynamic one - the native meshes' header - whole: the shader adds the draw's offset, kept in the
+                // push constants' byte 252 - spirv_to_hlsl - and its bytes copied as it is bound, BindSets)
+                const bool dynamic = d && (d->type == gfx::Binding::kStorageBufferDynamic);
+                if (d && d->buffer && d->buffer->host() && !d->buffer->flushed && !dynamic)
                     Upload(d->buffer, d->offset, d->range ? d->range : d->buffer->size - d->offset);
-                set_srv(s.reg, d && d->buffer ? BufferSrv(d->buffer, d->offset, d->range) : nullptr);
+                set_srv(s.reg, d && d->buffer ? dynamic ? BufferSrv(d->buffer, 0, 0)
+                                                        : BufferSrv(d->buffer, d->offset, d->range)
+                                              : nullptr);
                 break;
             }
             case D3D_SIT_SAMPLER: {
@@ -1339,16 +1350,18 @@ void Tagged(Pipeline* p) {
     if (!p->tagged_asked) {
         p->tagged_asked = true;
         const auto how = PipelineCacheDir().empty() ? std::launch::deferred : std::launch::async;
-        p->tagged = std::async(how, [hlsl = p->hlsl, features = p->features] { return Specialised(hlsl, features, true); });
+        p->tagged = std::async(how, [hlsl = p->hlsl, features = p->features] {
+            const std::shared_ptr<Variant> v = Specialised(hlsl, features, true);
+            return v->dxbc.empty() ? MadeShader{} : MakePixelShader(v->dxbc.data(), v->dxbc.size());
+        });
         if (how == std::launch::deferred) p->tagged.wait();
     }
     if (!p->tagged.valid() || p->tagged.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    const std::shared_ptr<Variant> v = p->tagged.get();
-    ID3D11PixelShader* made = nullptr;
-    if (v->dxbc.empty() || FAILED(g_gpu->device->CreatePixelShader(v->dxbc.data(), v->dxbc.size(), nullptr, &made))) return;
+    MadeShader made = p->tagged.get();
+    if (!made.shader) return;               // (none: the whole one goes on)
     Release(p->ps);
-    p->ps = made;
-    p->ps_slots = Reflect(v->dxbc.data(), v->dxbc.size());
+    p->ps = made.shader;
+    p->ps_slots = std::move(made.slots);
 }
 
 void ApplyGraphics(Exec& x) {
@@ -1403,7 +1416,7 @@ void ApplyGraphics(Exec& x) {
                   [&](UINT reg, ID3D11SamplerState* s) { c->PSSetSamplers(reg, 1, &s); }, nullptr, nullptr);
     }
     PushConstants(x, false);
-    if (x.header != x.header_bound || x.header_at != x.header_bound_at) BindHeader(x);     // (a native draw changes it)
+    if (x.dynamic_at != x.dynamic_bound) BindDynamic(x);       // (cheap: a native draw changes it, others do not)
     if (std::memcmp(&x.viewport, &x.viewport_bound, sizeof x.viewport) != 0) {
         c->RSSetViewports(1, &x.viewport);
         x.viewport_bound = x.viewport;
@@ -1800,10 +1813,11 @@ void CommandBuffer::BindSets(gfx::Point point, gfx::PipelineLayout, std::uint32_
     DescriptorSet* bound[4] = {};
     for (std::uint32_t i = 0; i < count && first + i < 4; ++i) bound[i] = reinterpret_cast<DescriptorSet*>(sets[i]);
     const int which = point == gfx::Point::kCompute ? 1 : 0;
-    // The dynamic descriptors' offsets, in their order (set by set, binding by binding): the only one the renderer has
-    // is the native meshes' header, set 3's binding 1 (spirv_to_hlsl: constant buffer b13, bound at the draw's place by
-    // ApplyGraphics); its bytes read by this command buffer.
-    Buffer* header = nullptr;
+    // The dynamic descriptors' offsets, in their order (set by set, binding by binding): the first one's byte offset
+    // the draw's (spirv_to_hlsl's _ps2gpu_dynamic: the native meshes' header, set 3's
+    // binding 1 - the only dynamic one the renderer has; b12 bound from the table of offsets there: ApplyGraphics),
+    // its bytes read by this command buffer.
+    bool has_dynamic = false;
     std::uint32_t dynamic_at = 0;
     std::uint32_t used = 0;
     for (std::uint32_t i = 0; i < count && first + i < 4; ++i) {
@@ -1813,23 +1827,21 @@ void CommandBuffer::BindSets(gfx::Point point, gfx::PipelineLayout, std::uint32_
                 continue;
             const std::uint32_t offset = used < dynamic_count && dynamic_offsets ? dynamic_offsets[used] : 0;
             ++used;
-            if (header) {
+            if (has_dynamic) {
                 Unsupported("a second dynamic descriptor");
                 continue;
             }
-            header = d.buffer;
-            if (!header) continue;
+            has_dynamic = true;
             dynamic_at = std::uint32_t(d.offset) + offset;
-            const std::uint64_t range = d.range ? d.range : header->size - dynamic_at;
-            auto& places = headers[header];
-            if (places.empty() || places.back().first != dynamic_at) places.emplace_back(dynamic_at, std::uint32_t(range));
+            const std::uint64_t range = !d.range && d.buffer ? d.buffer->size - dynamic_at : d.range;
+            Reads(d.buffer, dynamic_at, dynamic_at + range);
         }
     }
     steps.push_back([which, first, count, b0 = bound[0], b1 = bound[1], b2 = bound[2], b3 = bound[3],
-                              header, dynamic_at](Exec& x) {
+                              has_dynamic, dynamic_at](Exec& x) {
         DescriptorSet* b[4] = {b0, b1, b2, b3};
         for (std::uint32_t i = 0; i < count && first + i < 4; ++i) x.sets[which][first + i] = b[i];
-        if (header && which == 0) x.header = header, x.header_at = dynamic_at;
+        if (has_dynamic && which == 0) x.dynamic_at = dynamic_at;
     });
 }
 
@@ -2017,10 +2029,6 @@ void CommandBuffer::EndPass() {
 void CommandBuffer::Execute(gfx::Commands* secondary) {
     auto* list = static_cast<CommandBuffer*>(secondary);
     for (const auto& [b, range] : list->uploads) Reads(b, range.first, range.second);
-    for (const auto& [b, places] : list->headers) {
-        auto& all = headers[b];
-        all.insert(all.end(), places.begin(), places.end());
-    }
     steps.push_back([list](Exec& x) {
         Exec inner;                     // (a secondary inherits no state but its pass)
         inner.readbacks = x.readbacks;
@@ -2319,9 +2327,9 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
         if (hlsl && features != 0xFFFFFFFFu && !whole) {
             variant = Specialised(hlsl, features, tagged_all);
             if (!variant->dxbc.empty() && !tagged_all) {
-                if (FAILED(dev->CreatePixelShader(variant->dxbc.data(), variant->dxbc.size(), nullptr, &p->plain)))
-                    return false;
-                p->plain_slots = Reflect(variant->dxbc.data(), variant->dxbc.size());
+                MadeShader made = MakePixelShader(variant->dxbc.data(), variant->dxbc.size());
+                p->plain = made.shader;             // (none, the kept one damaged: the whole shader draws)
+                p->plain_slots = std::move(made.slots);
                 p->hlsl = hlsl;
                 p->features = features;
             } else if (!variant->dxbc.empty()) {
@@ -2329,14 +2337,14 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
                 bytes = variant->dxbc.size();
             }
         }
-        HRESULT made = dev->CreatePixelShader(code, bytes, nullptr, &p->ps);
-        if (FAILED(made) && variant && code == variant->dxbc.data()) {      // (the kept one damaged: the whole shader draws)
-            code = p->logic ? ps->uint_dxbc : ps->dxbc;
-            bytes = p->logic ? ps->uint_dxbc_bytes : ps->dxbc_bytes;
-            made = dev->CreatePixelShader(code, bytes, nullptr, &p->ps);
-        }
-        if (FAILED(made)) return false;
-        p->ps_slots = Reflect(code, bytes);
+        const void* const all = p->logic ? ps->uint_dxbc : ps->dxbc;
+        const std::size_t all_bytes = p->logic ? ps->uint_dxbc_bytes : ps->dxbc_bytes;
+        MadeShader made;
+        if (code != all) made = MakePixelShader(code, bytes);
+        if (!made.shader) made = hlsl ? WholeShader(all, all_bytes) : MakePixelShader(all, all_bytes);     // (a kept one damaged: too)
+        if (!made.shader) return false;
+        p->ps = made.shader;
+        p->ps_slots = std::move(made.slots);
     }
     // The vertex input: location n is TEXCOORDn (SPIRV-Cross's naming).
     if (desc.vertex_field_count) {
@@ -2401,6 +2409,10 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
 }
 
 void DestroyPipelineObjects(Pipeline* p) {
+    if (p->tagged.valid()) {                // (asked for, never drawn with)
+        MadeShader made = p->tagged.get();
+        Release(made.shader);
+    }
     Release(p->cs);
     Release(p->vs);
     Release(p->ps);
@@ -2421,7 +2433,7 @@ public:
         caps_.logic_op = gpu.logic_op;                  // (11.1's, through the target's UINT view)
         caps_.bc = true;
         // (SV_ClipDistance: the native meshes' guard band - gs_mesh.vert's GUARD_CLIP; only with Direct3D 11.1's
-        // constant buffer offsets, which their header is bound by - BindHeader)
+        // constant buffer offsets, which their header's dynamic offset is bound by - BindDynamic)
         caps_.clip_distance = PushRing();
         caps_.anisotropy = 16.0f;
         caps_.store_none = true;                        // (nothing stored or not here: harmless)
@@ -2444,6 +2456,9 @@ public:
         }
         for (QueryPool* p : {&timestamps_, &profile_})
             for (ID3D11Query*& q : p->queries) Release(q);
+        std::lock_guard<std::mutex> whole(g_whole_shaders_lock);
+        for (auto& [code, made] : g_whole_shaders) Release(made.shader);
+        g_whole_shaders.clear();
     }
 
     gfx::Made MakeImage(const gfx::ImageDesc& desc, gfx::Image* made) override {
@@ -2683,7 +2698,6 @@ public:
         if (!b) return;
         for (auto& [k, v] : b->srvs) Release(v);
         for (auto& [k, v] : b->uavs) Release(v);
-        Release(b->constants);
         Release(b->gpu);
         delete b;
     }
@@ -2817,7 +2831,6 @@ private:
             ID3D11SamplerState* no_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
             g_gpu->context->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, no_samplers);
             for (const auto& [b, range] : cb.uploads) Upload(b, range.first, range.second - range.first);
-            for (const auto& [b, places] : cb.headers) WriteHeaders(b, places);
             Exec x;
             x.readbacks = &readbacks;
             for (Step& step : cb.steps) step(x);

@@ -232,8 +232,8 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_gs_frag_blend gs.frag ps_5_0 -DSHADER_BLEND)
     ps2gpu_hlsl(d3d_gs_frag_uint gs.frag ps_5_0 -DSINGLE_OUTPUT -DUINT_OUTPUT)
     # The native meshes (gs_mesh*.vert, gs.frag's MESH_LIT): their rounding without fused multiply-adds (NO_FMA:
-    # Direct3D 11 has none for floats), the room's guard band by clip distances (GUARD_CLIP), the header a
-    # constant buffer (spirv_to_hlsl, set 3's binding 1).
+    # Direct3D 11 has none for floats), the room's guard band by clip distances (GUARD_CLIP), the header's dynamic
+    # offset added by spirv_to_hlsl (set 3's binding 1).
     ps2gpu_hlsl(d3d_gs_mesh_vert gs_mesh.vert vs_5_0 -DGUARD_CLIP -DNO_FMA)
     ps2gpu_hlsl(d3d_gs_mesh_gen_vert gs_mesh.vert vs_5_0 -DGUARD_CLIP -DNO_FMA -DGENERATED)
     ps2gpu_hlsl(d3d_gs_mesh_chars_gen_vert gs_mesh_chars.vert vs_5_0 -DNO_FMA -DGENERATED)
