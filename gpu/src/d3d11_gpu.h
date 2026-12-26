@@ -44,6 +44,12 @@ public:
     /* The immediate context is one thread's at a time: the display's
        presents and the renderer's work hold this. */
     std::mutex context_lock;
+    /* What is in the view's image is not needed any more: the GPU neither loads nor keeps it (Direct3D 11.1; else
+       nothing). Under the context's lock. */
+    void Discard(ID3D11View* view) {
+        if (context1) context1->DiscardView(view);
+    }
+    ID3D11DeviceContext1* context1 = nullptr;       // null before Direct3D 11.1
     ID3D11RasterizerState* scissored = nullptr;     // no culling, scissor on
     bool logic_op = false;          // D3D11.1's output-merger logic ops (UNORM targets: OutputMergerLogicOp)
     /* The renderers' device on this one (gfx_d3d11.cpp): made by

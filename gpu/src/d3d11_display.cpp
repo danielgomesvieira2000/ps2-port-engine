@@ -46,6 +46,7 @@
 #include <thread>
 
 #include "d3d11_gpu.h"
+#include "gpu_shared.h"
 #ifdef PS2GPU_D3D11
 #include "AreaTex.h"             // gpu/third_party/smaa
 #include "SearchTex.h"
@@ -121,6 +122,21 @@ private:
     std::vector<Label> showing_;
     ID3D11BlendState* over_blend_ = nullptr;
     void CountPresent();
+    /* The display's own GPU time (GpuTimed), as the Vulkan display's: a present's begun, smoothed, done; a paced copy's
+       begun, done. A ring of them, each read as its place comes round again. All under the context's lock. */
+    struct Stamps {
+        ID3D11Query* clock = nullptr;
+        ID3D11Query* at[3] = {};
+        bool copy = false, used = false;
+    };
+    static constexpr int kStamps = 16;
+    Stamps stamps_[kStamps];
+    int stamp_next_ = 0;
+    Stamps* StampsBegin(bool copy);
+    void StampsEnd(Stamps* s, int last);
+    void Stamp(Stamps* s, int i) {
+        if (s) gpu_.context->End(s->at[i]);
+    }
     /* ANTI-ALIASING: the picture's used part copied into post_in_, then
        FXAA or SMAA into post_out_ (its size), or supersampling's average
        down to the shown size; the picture shown is then post_out_. False
@@ -364,6 +380,43 @@ bool D3D11Display::PresentImage(std::uint64_t image, int layout, std::uint32_t w
     return Show(view, width, height, texture_width, texture_height);
 }
 
+D3D11Display::Stamps* D3D11Display::StampsBegin(bool copy) {
+    if (!GpuTimed()) return nullptr;
+    Stamps& s = stamps_[stamp_next_];
+    stamp_next_ = (stamp_next_ + 1) % kStamps;
+    ID3D11DeviceContext* c = gpu_.context;
+    if (!s.clock) {
+        const D3D11_QUERY_DESC clock{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, stamp{D3D11_QUERY_TIMESTAMP, 0};
+        bool ok = SUCCEEDED(gpu_.device->CreateQuery(&clock, &s.clock));
+        for (ID3D11Query*& q : s.at) ok = ok && SUCCEEDED(gpu_.device->CreateQuery(&stamp, &q));
+        if (!ok) return nullptr;
+    } else if (s.used) {
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
+        std::uint64_t t[3] = {};
+        bool read = c->GetData(s.clock, &clock, sizeof clock, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && !clock.Disjoint;
+        for (int i = 0; i < (s.copy ? 2 : 3); ++i)
+            read = read && c->GetData(s.at[i], &t[i], sizeof t[i], D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (read) {
+            const auto ns = [&](int a, int b) {
+                return t[b] > t[a] ? std::uint64_t(double(t[b] - t[a]) * 1e9 / double(clock.Frequency)) : 0;
+            };
+            if (s.copy) g_display_ns[kDisplayCopy] += ns(0, 1);
+            else g_display_ns[kDisplaySmooth] += ns(0, 1), g_display_ns[kDisplayWindow] += ns(1, 2), ++g_display_pictures;
+        }
+    }
+    s.copy = copy;
+    s.used = true;
+    c->Begin(s.clock);
+    c->End(s.at[0]);
+    return &s;
+}
+
+void D3D11Display::StampsEnd(Stamps* s, int last) {
+    if (!s) return;
+    Stamp(s, last);
+    gpu_.context->End(s->clock);
+}
+
 /* Until the swapchain has room for a picture: once a present (under present_lock_). */
 void D3D11Display::WaitForScreen() {
     if (waited_ || !waitable_ || Minimized()) return;
@@ -379,8 +432,7 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     WaitForScreen();
     waited_ = false;
     ID3D11DeviceContext* c = gpu_.context;
-    const float black[4] = {0, 0, 0, 1};
-    c->ClearRenderTargetView(back_, black);
+    Stamps* const timed = StampsBegin(false);
     // 4:3 as a television shows it, 16:9, or the window's own shape (SetAspect),
     // centred in the window.
     const std::int32_t w = std::int32_t(back_width_), h = std::int32_t(back_height_);
@@ -394,6 +446,14 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     SetShownRect(x0, y0, std::max(dw, 1), std::max(dh, 1));
     Smooth(&picture, &width, &height, &texture_width, &texture_height, std::uint32_t(std::max(dw, 1)),
            std::uint32_t(std::max(dh, 1)));
+    Stamp(timed, 1);
+    // Black where the picture does not reach; where it covers the window, what was there is said to be done with.
+    if (dw < w || dh < h) {
+        const float black[4] = {0, 0, 0, 1};
+        c->ClearRenderTargetView(back_, black);
+    } else {
+        gpu_.Discard(back_);
+    }
     // The picture's used part stretched over the shown rectangle: the
     // viewport is as much larger as the texture is past the part.
     const float sx = float(dw) / float(width), sy = float(dh) / float(height);
@@ -420,6 +480,7 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     ID3D11SamplerState* no_sampler = nullptr;
     c->PSSetShaderResources(0, 1, &none);
     c->PSSetSamplers(0, 1, &no_sampler);
+    StampsEnd(timed, 2);
     const bool sync = vsync_.load();
     const HRESULT hr = swapchain_->Present(sync ? 1 : 0, !sync && tearing_ && !Fullscreen() ? DXGI_PRESENT_ALLOW_TEARING
                                                                                               : 0);
@@ -770,7 +831,9 @@ int D3D11Display::CopyPaced(std::uint64_t image, std::uint32_t width, std::uint3
     const D3D11_BOX box{0, 0, 0, std::min(width, texture_width), std::min(height, texture_height), 1};
     {
         std::lock_guard<std::mutex> context(gpu_.context_lock);
+        Stamps* const timed = StampsBegin(true);
         gpu_.context->CopySubresourceRegion(p.texture, 0, 0, 0, 0, source, 0, &box);
+        StampsEnd(timed, 1);
     }
     source->Release();
     p.width = width;
@@ -926,6 +989,10 @@ D3D11Display::~D3D11Display() {
     for (Paced& p : paced_) {
         Release(p.view);
         Release(p.texture);
+    }
+    for (Stamps& s : stamps_) {
+        Release(s.clock);
+        for (ID3D11Query*& q : s.at) Release(q);
     }
     if (gpu_.context) {
         gpu_.context->ClearState();
