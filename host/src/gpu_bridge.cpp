@@ -3657,7 +3657,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     static const u64 lose_at = std::getenv("PS2HOST_GPU_LOSE_AT_FRAME")
                                    ? std::strtoull(std::getenv("PS2HOST_GPU_LOSE_AT_FRAME"), nullptr, 10) : 0;
     static bool lost_once = false;
-    if (lose_at && frame >= lose_at && !lost_once && g_meshes.size() >= 200) {     // (in a scene: its meshes to send again)
+    if (lose_at && frame >= lose_at && !lost_once && g_meshes.size() >= 20) {      // (in a scene: its meshes to send again)
         lost_once = true;
         ps2gpu::LoseDevice();
     }
