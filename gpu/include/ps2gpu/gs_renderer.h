@@ -269,6 +269,21 @@ public:
     virtual void SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_end, std::uint32_t max_fbw) {
         (void)fbp_begin, (void)fbp_end, (void)max_fbw;
     }
+    /* The target at FBP in a size of its own, not the internal resolution's: its first gs_width by gs_height GS pixels are
+       width by height pixels (any ratio, a different one each way), and so is the depth buffer drawn with it. A part of
+       the window drawn so is shown pixel for pixel. What it held is gone, and so with another size; width 0: as the others
+       again. Its image is not brought from memory as the others are when it is new: it begins black. */
+    virtual void SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width, std::uint32_t gs_height, std::uint32_t width,
+                                 std::uint32_t height) {
+        (void)fbp, (void)gs_width, (void)gs_height, (void)width, (void)height;
+    }
+    /* One target's pixels, width by height of them from its corner, put into another at (x, y), both in the images' own
+       pixels: nothing scaled, nothing filtered. */
+    struct TargetCopy {
+        std::uint32_t from_fbp = 0, from_fbw = 0, from_psm = 0, to_fbp = 0, to_fbw = 0, to_psm = 0;
+        std::uint32_t x = 0, y = 0, width = 0, height = 0;
+    };
+    virtual void CopyTarget(const TargetCopy& copy) { (void)copy; }
     /* A texture, RGBA in memory (alpha as the GS has it, 0x80 is 1.0), rows
        top-down. Replaces what the key named. */
     virtual void UploadTexture(std::uint64_t key, const std::uint32_t* pixels, std::uint32_t width,

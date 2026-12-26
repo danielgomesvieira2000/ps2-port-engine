@@ -45,6 +45,7 @@ layout(push_constant) uniform Params {
     uint scale;         // the image's pixels to a GS pixel, each way (the internal resolution)
     uint keep_colour;   // memory -> image, 32-bit: the square's colour kept where memory differs in alpha alone
     uint col0;          // the rectangle's first column (cols its end)
+    float own_x, own_y; // a target in a size of its own (SetTargetPixels): its pixels to a GS pixel, any ratio (0: `scale`)
 } p;
 
 #include "gs_address.glsl"
@@ -86,6 +87,19 @@ void main() {
     const uint mid = li + (k / 2u) * p.stride + k / 2u;
 #if defined(IMAGE) || defined(DEPTH_IMAGE)
     const ivec2 at = ivec2(x * k, (y + p.row0) * k);
+#endif
+#ifdef IMAGE
+    if (p.own_x > 0.0) {
+        // (32 bits a pixel, a frame's)
+        const vec2 own = vec2(p.own_x, p.own_y), corner = vec2(x, y + p.row0) * own;
+        if (direction == 1u) mem[word] = LoadPixel(ivec2(corner + own * 0.5));
+        else {
+            const ivec2 end = ivec2(ceil(corner + own - 0.001));
+            for (int j = int(corner.y); j < end.y; ++j)
+                for (int i = int(corner.x); i < end.x; ++i) StorePixel(ivec2(i, j), unpackUnorm4x8(mem[word]));
+        }
+        return;
+    }
 #endif
     const bool z24 = Format() == PSMCT24 || Format() == PSMZ24;
     if (direction == 1u) {

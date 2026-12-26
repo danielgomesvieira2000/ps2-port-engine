@@ -255,7 +255,7 @@ public:
                             std::uint64_t bytes) = 0;
     virtual void CopyToImage(Buffer from, Image to, const BufferImageCopy* copies, std::uint32_t count) = 0;
     virtual void CopyToBuffer(Image from, Buffer to, const BufferImageCopy& copy) = 0;
-    virtual void CopyImage(Image from, Image to, const Rect& area) = 0;         // the same place in both
+    virtual void CopyImage(Image from, Image to, const Rect& area, Offset by = {}) = 0;    // to the same place in the other, moved `by`
     virtual void ClearColour(Image image, const float colour[4]) = 0;           // (kCopyTo)
     virtual void ClearDepthStencil(Image image, float depth, std::uint32_t stencil) = 0;
     virtual void Dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) = 0;

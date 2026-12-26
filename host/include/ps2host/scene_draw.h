@@ -32,6 +32,8 @@ struct Image {
     /* Its name in a texture pack (texture_pack.h: NameOf(GameImage)), if the port made one: drawn as the pack's
        replacement, where it has one. Images of the same pixels with two names need two keys. bits 0: none. */
     texture_pack::Name pack;
+    /* The same picture with more texels (one level), drawn instead of it where a pack has none for it. */
+    std::shared_ptr<const Image> finer;
 };
 /* Whether images should have their pack names: a pack is there, on or off, or something else to replace them. */
 bool ImagesWantNames();

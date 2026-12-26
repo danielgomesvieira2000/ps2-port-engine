@@ -802,6 +802,20 @@ void SendPictureLabels(u32 fbp, std::vector<PictureLabel> labels) {
     });
 }
 
+void SendTargetPixels(u32 fbp, u32 gs_width, u32 gs_height, u32 width, u32 height) {
+    Vif1Run([=] {
+        const u32 words[7] = {scene::kPayloadTargets, 0, fbp, gs_width, gs_height, width, height};
+        GsNative(words, 7);
+    });
+}
+
+void SendTargetCopy(u32 from_fbp, u32 to_fbp, u32 fbw, u32 psm, u32 x, u32 y, u32 width, u32 height) {
+    Vif1Run([=] {
+        const u32 words[12] = {scene::kPayloadTargets, 1, from_fbp, fbw, psm, to_fbp, fbw, psm, x, y, width, height};
+        GsNative(words, 12);
+    });
+}
+
 std::vector<PictureLabel> TakePictureLabels(u32 number) {
     std::lock_guard<std::mutex> hold(g_labels_lock);
     const auto found = g_labels.find(number);
