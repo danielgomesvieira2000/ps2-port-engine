@@ -3121,11 +3121,30 @@ void LookAtWorldScale() {
         std::fprintf(stderr, "[world scale] %.1f s: %d%% to %d%%, a picture %.0f%% of its time at %.0f a second\n", seconds, before,
                      percent, 100 * g_world_rule.load(), SpeedRate());
 }
+/* Automatic in virtual time, where nothing is measured: 100, or as PS2HOST_TEST_WORLD_SCALE=FRAME:PERCENT,... has it from each
+   frame on. */
+int TestWorldScale() {
+    static const std::vector<std::pair<u64, int>> steps = [] {
+        std::vector<std::pair<u64, int>> all;
+        const char* e = std::getenv("PS2HOST_TEST_WORLD_SCALE");
+        for (unsigned long long frame = 0; e && *e;) {
+            int percent = 0, read = 0;
+            if (std::sscanf(e, "%llu:%d%n", &frame, &percent, &read) != 2) break;
+            all.emplace_back(frame, std::clamp(percent, WorldScaleRule::kLeast, 100));
+            e += read;
+            if (*e == ',') ++e;
+        }
+        return all;
+    }();
+    int percent = 100;
+    for (const auto& [frame, to] : steps)
+        if (FrameNumber() >= frame) percent = to;
+    return percent;
+}
 int WorldScaleFor(bool cut, bool film) {
     int fixed = 0;
     if (!WorldScaleAuto(&fixed)) return fixed;
-    if (VirtualClock()) return 100;
-    const int asked = g_world_rule.percent();
+    const int asked = VirtualClock() ? TestWorldScale() : g_world_rule.percent();
     // (in a film the picture stands still enough for a change to be seen: with the next cut, or where it comes late without)
     if (film && !cut && !(asked < g_world_drawn && g_world_rule.load() > 1.0)) return g_world_drawn;
     return asked;
