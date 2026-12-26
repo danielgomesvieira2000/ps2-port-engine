@@ -195,7 +195,7 @@ struct VideoDecoder::Impl {
         if (!error.empty()) return;
         error = why;
         if (at_row >= 0)
-            error += " (picture " + std::to_string(decoded) + ", " + "?IPB"[type] + ", slice " +
+            error += " (picture " + std::to_string(decoded) + ", " + "?IPB"[type >= 0 && type <= 3 ? type : 0] + ", slice " +
                      std::to_string(at_row) + ", macroblock " + std::to_string(at_macroblock) + ")";
     }
 
