@@ -3743,8 +3743,10 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     g_meshes.clear();
     std::size_t meshes = 0;
     for (const auto& [key, m] : TheVerify().meshes) {
-        if (key >> 63) {                // the characters': their vertices, four words a quadword
-            b.renderer->UploadMesh(key, m.data(), m.size() / 4, nullptr, 0);
+        if (key >> 63) {                // the characters': their vertices, four words a quadword, and the triangles of their own
+            const auto own = TheVerify().indices.find(key);
+            const bool has = own != TheVerify().indices.end() && !own->second.empty();
+            b.renderer->UploadMesh(key, m.data(), m.size() / 4, has ? own->second.data() : nullptr, has ? own->second.size() : 0);
         } else {                        // the room's: quadwords, indices, then them
             if (m.size() < 2 || m.size() < 2 + std::size_t(m[0]) * 4 + m[1]) continue;
             b.renderer->UploadMesh(key, m.data() + 2, m[0], m.data() + 2 + std::size_t(m[0]) * 4, m[1]);
