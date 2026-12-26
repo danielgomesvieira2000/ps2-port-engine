@@ -4343,7 +4343,21 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
                          static_cast<unsigned long long>(frame), static_cast<unsigned long long>(s.serial),
                          static_cast<unsigned long long>(s.write_backs), static_cast<unsigned long long>(s.reloads),
                          static_cast<unsigned long long>(s.decodes), s.owned.size(), s.textures.size());
-        if (frame % 300 == 0 && std::getenv("PS2HOST_GPU_PROFILE"))
+        {
+            static const auto range = [] {
+                unsigned long long from = 0, to = 0;
+                double each = 2;
+                const char* e = std::getenv("PS2HOST_GPU_REPORT");
+                if (e) std::sscanf(e, "%llu-%llu/%lf", &from, &to, &each);
+                return std::tuple(u64(from), u64(to), each);
+            }();
+            const auto [from, to, each] = range;
+            if (to && (frame == from || frame == to)) {
+                const std::string said = ps2gpu::GpuReport(std::max(1.0, double(to - from) / each), frame == from);
+                if (!said.empty()) std::fprintf(stderr, "%s\n", said.c_str());
+            }
+        }
+        if (frame % 300 == 0 && std::getenv("PS2HOST_GPU_PROFILE") && !std::getenv("PS2HOST_GPU_REPORT"))
             std::fprintf(stderr, "[gpu] frame %llu: %s\n", static_cast<unsigned long long>(frame),
                          ps2gpu::GpuProfileReport().c_str());
         if (frame % 100 == 0 && std::getenv("PS2HOST_GPU_COUNT")) {

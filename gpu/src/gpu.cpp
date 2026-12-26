@@ -213,6 +213,16 @@ void VulkanGpu::MakeTimestamps() {
         if (vkCreateQueryPool(device, &qci, nullptr, &profile_) != VK_SUCCESS) profile_ = VK_NULL_HANDLE;
         profiling_ = profile_ != VK_NULL_HANDLE;
     }
+    if (std::getenv("PS2HOST_GPU_PIXELS")) {
+        VkPhysicalDeviceFeatures supported;
+        vkGetPhysicalDeviceFeatures(gpu, &supported);
+        qci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+        qci.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+        qci.queryCount = kMarks * kSlots;
+        if (supported.pipelineStatisticsQuery && vkCreateQueryPool(device, &qci, nullptr, &counts_) != VK_SUCCESS)
+            counts_ = VK_NULL_HANDLE;
+        counting_ = counts_ != VK_NULL_HANDLE;
+    }
 }
 
 bool VulkanGpu::InitShared(VkInstance shared_instance, VkPhysicalDevice shared_gpu, VkDevice shared_device,
@@ -252,6 +262,7 @@ VulkanGpu::~VulkanGpu() {
             if (f) vkDestroyFence(device, f, nullptr);
         if (timestamps_) vkDestroyQueryPool(device, timestamps_, nullptr);
         if (profile_) vkDestroyQueryPool(device, profile_, nullptr);
+        if (counts_) vkDestroyQueryPool(device, counts_, nullptr);
         if (pool_) vkDestroyCommandPool(device, pool_, nullptr);
         if (owns_device) vkDestroyDevice(device, nullptr);
     }
@@ -286,7 +297,24 @@ gfx::Commands* VulkanGpu::Open() {
         tags_[current_].clear();
         Mark(open_, kProfOther);
     }
+    if (counts_ && !spare_open_) {
+        vkCmdResetQueryPool(cmd, counts_, std::uint32_t(current_) * kMarks, kMarks);
+        count_tags_[current_].clear();
+    }
     return open_;
+}
+
+void VulkanGpu::WriteCount(gfx::Commands* c, bool begin, std::uint32_t tag) {
+    auto& tags = count_tags_[current_];
+    if (!counts_ || spare_open_ || (begin && tags.size() >= kMarks)) return;
+    if (begin) {
+        vkCmdBeginQuery(Vk(c), counts_, std::uint32_t(current_) * kMarks + std::uint32_t(tags.size()), 0);
+        tags.push_back(tag);
+        count_open_ = true;
+    } else if (count_open_) {
+        vkCmdEndQuery(Vk(c), counts_, std::uint32_t(current_) * kMarks + std::uint32_t(tags.size()) - 1);
+        count_open_ = false;
+    }
 }
 
 void VulkanGpu::WriteMark(gfx::Commands* c, int kind, std::uint32_t tag) {
@@ -371,6 +399,19 @@ bool VulkanGpu::Retire(int slot, const char* why) {
         marks_[slot].clear();
         tags_[slot].clear();
     }
+    if (counts_ && ok && !count_tags_[slot].empty()) {
+        std::vector<std::uint64_t> pixels(count_tags_[slot].size());
+        if (vkGetQueryPoolResults(device, counts_, std::uint32_t(slot) * kMarks, std::uint32_t(pixels.size()),
+                                  pixels.size() * sizeof pixels[0], pixels.data(), sizeof pixels[0],
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            std::lock_guard<std::mutex> hold(g_draw_ns_lock);
+            for (std::size_t i = 0; i < pixels.size(); ++i) {
+                DrawnPixels& d = g_draw_pixels[count_tags_[slot][i]];
+                ++d.draws, d.pixels += pixels[i];
+            }
+        }
+    }
+    if (counts_) count_tags_[slot].clear();
     std::vector<std::function<void()>> done;
     done.swap(slot_done_[slot]);
     for (auto& f : done) f();

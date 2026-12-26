@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,13 +35,25 @@ inline GpuWaitObserver g_wait_observer = nullptr;      // SetGpuWaitObserver
 inline std::atomic<std::uint64_t> g_gpu_ns{0};
 /* PS2HOST_GPU_PROFILE: the GPU's time by what it did (GpuProfileReport). */
 enum ProfileKind { kProfOther, kProfDraw, kProfSwizzle, kProfLinear, kProfMemory, kProfFeedback, kProfDecode,
-                   kProfUpload, kProfClear, kProfDate, kProfReadback, kProfEffects, kProfKinds };
+                   kProfUpload, kProfClear, kProfDate, kProfReadback, kProfEffects, kProfPassBegin, kProfPassEnd, kProfExpand,
+                   kProfKinds };
 inline std::atomic<std::uint64_t> g_profile_ns[kProfKinds] = {};
 /* PS2HOST_GPU_PROFILE: the draws' time by their tag too (Mark: the
    renderer's - its target and what kind of draw), for the report's list of
    the dearest. Only where the slots are retired, under the lock. */
 inline std::mutex g_draw_ns_lock;
 inline std::unordered_map<std::uint32_t, std::uint64_t> g_draw_ns;
+/* PS2HOST_GPU_PIXELS (Vulkan): the draws of each tag and the pixels their shaders ran for, under the lock too. */
+struct DrawnPixels { std::uint64_t draws = 0, pixels = 0; };
+inline std::unordered_map<std::uint32_t, DrawnPixels> g_draw_pixels;
+/* The display's own GPU time (Vulkan, with PS2HOST_GPU_PROFILE or _REPORT): the picture's copy, its smoothing, the way to the window. */
+enum DisplayWork { kDisplayCopy, kDisplaySmooth, kDisplayWindow, kDisplayWorks };
+inline std::atomic<std::uint64_t> g_display_ns[kDisplayWorks] = {};
+inline std::atomic<std::uint64_t> g_display_pictures{0};
+inline bool GpuTimed() {
+    static const bool on = std::getenv("PS2HOST_GPU_PROFILE") || std::getenv("PS2HOST_GPU_REPORT");
+    return on;
+}
 struct WaitReason { const char* why; std::uint64_t count; double seconds; };
 inline WaitReason g_waits[16] = {};
 inline void CountWait(const char* why, double seconds) {

@@ -305,6 +305,8 @@ std::uint64_t g_area_cuts = 0;                  // passes cut to their attachmen
 std::uint64_t g_beside = 0;     // work recorded beside an open deferred pass (RecordBeside)
 std::uint64_t g_renamed = 0;    // textures decoded into another image for it (TextureFromMemory)
 
+std::atomic<bool> g_say_targets{false};         // GpuReport: the renderer lists its targets at the next Kick
+
 /* An image ready for `to` (read by `readers`' shaders, where that is what it is for), what was written to it seen. */
 void Transition(gfx::Commands* cmd, Image& t, gfx::State to, gfx::Stage readers = gfx::kFragmentStage) {
     // (written otherwise than through its twin: the twin stale)
@@ -666,11 +668,13 @@ public:
         const render_census::Timed timed(render_census::kRenderer, render_census::kSubmit);
         render_census::PictureEnds();
         if (GpuMsaa() != msaa_asked_) ApplyMsaa();
+        if (g_say_targets.exchange(false)) SayTargets();
         g_.Flush();
         ++frame_;
         EvictReplacements();
         SavePipelineCache();
     }
+    void SayTargets() const;
     void TargetRowsFromMemory(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t width,
                               std::uint32_t height, std::uint32_t first_row, std::uint32_t rows, std::uint32_t first_col,
                               std::uint32_t end_col) override;
@@ -928,6 +932,7 @@ private:
         } else {
             cmd->EndPass();
         }
+        g_.Mark(cmd, kProfPassEnd);
         open_target_ = open_depth_ = nullptr;
         open_msaa_ = false;
     }
@@ -1442,6 +1447,7 @@ void VulkanGsRenderer::ExpandTwins(gfx::Commands* cmd, Image& t, Image& depth) {
     SetScissor(cmd, pass.area);
     cmd->Draw(3, 0);
     cmd->EndPass();
+    g_.Mark(cmd, kProfExpand);
     ++g_msaa_expands;
     drawn_ = DrawState{};
 }
@@ -4015,7 +4021,7 @@ void VulkanGsRenderer::Flush() {
     }
     // The profile's tag (Mark): the target, and its texture's kind -
     // none, a target (its FBP), memory - with the shader's own blending.
-    const std::uint32_t tag = render_census::Any() ? state_.part << 20 | (state_.fbp >= 512 ? 1u << 14 : 0u) :
+    const std::uint32_t tag = render_census::Any() ? state_.part << 20 | (state_.fbp >= 512 ? 1u << 14 : 0u) | (state_.textured ? 0x800u : 0u) :
                               (state_.fbp & 0x1FFu) << 20 | (state_.psm & 0x3Fu) << 14 |
                               (shader_blend ? 1u << 13 : 0u) |
                               (!state_.textured ? 0u : state_.texture_target ? (1u << 12) | (state_.tex_fbp & 0x1FFu) : 0x800u);
@@ -4237,6 +4243,7 @@ void VulkanGsRenderer::Flush() {
                 drawn_ = DrawState{};           // (a secondary inherits no state)
             } else {
                 BeginPass(cmd, pass);
+                g_.Mark(cmd, kProfPassBegin);
             }
             open_target_ = t;
             open_depth_ = depth;
@@ -4408,10 +4415,12 @@ void VulkanGsRenderer::Flush() {
                         // primitives' drawing recorded (a software device, as
                         // SwiftShader, then times the CPU's side, not its own).
                         static const bool no_draw = std::getenv("PS2HOST_GPU_NO_DRAW") != nullptr;
+                        g_.CountPixels(cmd, true, tag);
                         if (!no_draw) {
                             if (mesh && !mesh_draw_.judged) cmd->DrawIndexed(count);
                             else cmd->Draw(count, first);
                         }
+                        g_.CountPixels(cmd, false, tag);
                         g_.Mark(cmd, kProfDraw, tag);
                     }
                 }
@@ -4639,7 +4648,7 @@ std::uint64_t GpuBusyNanoseconds() { return g_gpu_ns.load(); }
 std::string GpuProfileReport() {
     static const char* const kNames[kProfKinds] = {"other", "draws", "swizzle", "image<->linear", "memory copies",
                                                    "feedback copies", "decodes", "uploads", "clears", "DATE",
-                                                   "read-backs", "effects"};
+                                                   "read-backs", "effects", "passes begun", "passes ended", "MSAA filled"};
     std::uint64_t total = 0, ns[kProfKinds];
     for (int i = 0; i < kProfKinds; ++i) total += ns[i] = g_profile_ns[i].exchange(0);
     if (!total) return "";
@@ -4673,6 +4682,66 @@ std::string GpuProfileReport() {
         out += text;
     }
     return out;
+}
+
+namespace {
+void VulkanGsRenderer::SayTargets() const {
+    double bytes = 0;
+    const auto say = [&](const char* what, std::uint32_t at, const Image& t, double texel) {
+        const double own = double(t.pw()) * t.ph() * texel, twin = t.msaa ? own * msaa_samples_ : 0;
+        bytes += own + twin;
+        std::fprintf(stderr, "[gpu report] target %s %X: %ux%u, %.0f bytes a pixel, %.1f MB%s\n", what, unsigned(at), t.pw(), t.ph(), texel,
+                     (own + twin) / 1048576.0, t.msaa ? " with its samples" : "");
+    };
+    for (const auto& [key, t] : targets_) if (t.image) say("colour", std::get<0>(key), t, 4);
+    for (const auto& [key, t] : depths_) if (t.image) say("depth", std::get<0>(key), t, 8);
+    for (const auto& [size, t] : feedbacks_) if (t.image) say("copy", 0, t, 4);
+    std::fprintf(stderr, "[gpu report] targets in all %.0f MB\n", bytes / 1048576.0);
+}
+}  // namespace
+
+std::string GpuReport(double pictures, bool begin) {
+    static std::uint64_t busy = 0;
+    const std::uint64_t now = g_gpu_ns.load();
+    std::uint64_t kinds[kProfKinds], works[kDisplayWorks];
+    for (int i = 0; i < kProfKinds; ++i) kinds[i] = g_profile_ns[i].exchange(0);
+    for (int i = 0; i < kDisplayWorks; ++i) works[i] = g_display_ns[i].exchange(0);
+    const std::uint64_t shown = g_display_pictures.exchange(0);
+    std::unordered_map<std::uint32_t, std::uint64_t> ns;
+    std::unordered_map<std::uint32_t, DrawnPixels> pixels;
+    {
+        std::lock_guard<std::mutex> hold(g_draw_ns_lock);
+        ns.swap(g_draw_ns), pixels.swap(g_draw_pixels);
+    }
+    const std::string counters = RendererCounters();
+    const double ms = double(now - busy) / 1e6 / pictures;
+    busy = now;
+    if (begin) return "";
+    g_say_targets = true;
+    static const char* const kNames[kProfKinds] = {"other", "", "swizzle", "linear", "memory", "copies", "decodes", "uploads", "clears", "date",
+                                                   "read-backs", "effects", "pass-begin", "pass-end", "msaa-fill"};
+    char text[200];
+    std::snprintf(text, sizeof text, "[gpu report] over %.0f: busy %.3f ms each\n", pictures, ms);
+    std::string out = text;
+    for (int i = 0; i < kProfKinds; ++i) {
+        if (i == kProfDraw || !kinds[i]) continue;
+        std::snprintf(text, sizeof text, "[gpu report] work %s: %.4f ms\n", kNames[i], double(kinds[i]) / 1e6 / pictures);
+        out += text;
+    }
+    for (const auto& [tag, d] : pixels) ns.try_emplace(tag, 0);
+    for (const auto& [tag, t] : ns) {
+        const auto drawn = pixels.find(tag);
+        const DrawnPixels d = drawn == pixels.end() ? DrawnPixels{} : drawn->second;
+        std::snprintf(text, sizeof text, "[gpu report] draws %u/%u/%u: %.4f ms, %.1f draws, %.0f pixels\n", unsigned(tag >> 20),
+                      unsigned((tag >> 14) & 1), unsigned((tag >> 11) & 1), double(t) / 1e6 / pictures, double(d.draws) / pictures, double(d.pixels) / pictures);
+        out += text;
+    }
+    if (shown) {
+        std::snprintf(text, sizeof text, "[gpu report] display, each of %llu shown: copy %.3f ms, smoothing %.3f ms, window %.3f ms\n", (unsigned long long)shown,
+                      double(works[0]) / 1e6 / double(shown), double(works[1]) / 1e6 / double(shown), double(works[2]) / 1e6 / double(shown));
+        out += text;
+    }
+    return out + "[gpu report] counts in all: " + counters;
 }
 
 std::string RendererCounters() {

@@ -534,6 +534,10 @@ std::string RendererCounters();
 std::uint64_t GpuBusyNanoseconds();
 /* PS2HOST_GPU_PROFILE: the GPU's time since the last call, by what it did. */
 std::string GpuProfileReport();
+/* PS2HOST_GPU_REPORT=<from>-<to>[/<blanks a picture, 2>] (the bridge's): the GPU's time for a picture over those frames, by part with
+   PS2HOST_GPU_PROFILE and PS2HOST_RENDER_CENSUS=time, pixels with PS2HOST_GPU_PIXELS, the display's own work, the targets.
+   `begin`: counted from here on. The parts are timed at each draw, which slows a GPU: the whole is right without PROFILE. */
+std::string GpuReport(double pictures, bool begin);
 
 }  // namespace ps2gpu
 

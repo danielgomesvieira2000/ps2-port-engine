@@ -420,12 +420,17 @@ public:
     void Mark(Commands* c, int kind, std::uint32_t tag = 0) {
         if (profiling_) WriteMark(c, kind, tag);
     }
+    /* PS2HOST_GPU_PIXELS: how many pixels the shader ran for in the draws between the two, counted by `tag`. */
+    void CountPixels(Commands* c, bool begin, std::uint32_t tag) {
+        if (counting_) WriteCount(c, begin, tag);
+    }
 
 protected:
     virtual Commands* Open() = 0;
     virtual void WriteMark(Commands* c, int kind, std::uint32_t tag) = 0;
+    virtual void WriteCount(Commands* c, bool begin, std::uint32_t tag) { (void)c, (void)begin, (void)tag; }
     Caps caps_;
-    bool profiling_ = false;
+    bool profiling_ = false, counting_ = false;
     std::uint64_t recordings_ = 0;
     int current_ = 0;
     std::vector<std::function<void()>> after_submit_;
