@@ -288,6 +288,8 @@ struct Texture {
     std::uint32_t replaced = 0;
     std::uint64_t last_used = 0;
     std::uint64_t bytes = 0;
+    /* Every texel's alpha is 0x80 or more (UploadTexture): never so by default. */
+    bool solid = false;
 };
 
 // What the frames' command buffers hold (RendererCounters, PS2HOST_GPU_LOG).
@@ -1059,6 +1061,7 @@ private:
         struct MeshBlock* block = nullptr;
         std::uint64_t vertex_offset = 0, vertex_bytes = 0, index_offset = 0;
         std::uint32_t index_count = 0;
+        float room_alpha = 0;           // the least of its vertices' alphas, read as a room's (gs_mesh.vert); 0: one is none
         // Set 3 by the vertex ring's chunk its header is in (a dynamic offset within it), and the header's size.
         struct Set { gfx::Buffer chunk; gfx::Set set; gfx::SetPool pool; };
         std::vector<Set> sets;
@@ -1078,6 +1081,7 @@ private:
         std::uint32_t judged = 0;               // so many vertices, no indices (MeshCall::judged)
         bool enhanced = false;                  // (gs_mesh_enhanced.glsl's)
         std::uint32_t alpha_low = 1, alpha_high = 0;    // (its vertices' alpha, for render_census.h; not known)
+        std::uint32_t alpha_least = 0;          // no vertex has less (0: not known)
     };
     MeshDraw mesh_draw_;
     gfx::SetLayout set_layout_ = nullptr;
@@ -2913,6 +2917,9 @@ void VulkanGsRenderer::UploadTexture(std::uint64_t key, const std::uint32_t* pix
     if (!texture) return;
     texture->replacement = 0;
     const render_census::Timed timed(render_census::kRenderer, render_census::kUploads);
+    std::uint32_t all = ~0u;
+    for (std::uint64_t i = 0, n = std::uint64_t(width) * height; i < n; ++i) all &= pixels[i];
+    texture->solid = all >> 31;
     Fill(*texture, pixels);
     render_census::Texture(key, pixels, std::uint64_t(width) * height);
 }
@@ -3011,6 +3018,7 @@ void VulkanGsRenderer::DestroyTexture(Texture texture) {
 
 Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height) {
     Texture& texture = textures_[key];
+    texture.solid = false;
     // (Or none made of it yet: its memory was not to be had - asked for again.)
     if (texture.image.width != width || texture.image.height != height || !texture.image.view) {
         if (texture.image.image) g_.Submit("a texture resized");   // recorded draws may still sample it
@@ -3027,6 +3035,7 @@ Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, 
             texture = pooled->second.back();
             pooled->second.pop_back();
             --pooled_textures_;
+            texture.solid = false;
             return &texture;
         }
         if (!MakeImage(texture.image, width, height,
@@ -3256,6 +3265,13 @@ void VulkanGsRenderer::UploadMesh(std::uint64_t key, const void* quads, std::siz
     render_census::Mesh(key, quads, quad_count);
     render_census::Add(render_census::kMeshes);
     render_census::Add(render_census::kMeshBytes, vertex_bytes + index_count * 4);
+    {
+        // (its first two vertices are the kept ones' places: empty)
+        const float* q = static_cast<const float*>(quads);
+        float least = 128.0f;
+        for (std::size_t v = 8; v + 4 <= quad_count; v += 4) least = q[v * 4 + 11] >= 0.0f ? std::min(least, q[v * 4 + 11]) : 0.0f;
+        mesh.room_alpha = quad_count > 8 ? least : 0.0f;
+    }
     mesh.vertex_offset = offset;
     mesh.vertex_bytes = vertex_bytes;
     mesh.index_offset = offset + index_at;
@@ -3377,6 +3393,13 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     }
     MeshDraw draw{&mesh, set, std::uint32_t(offset), call.program};
     draw.enhanced = enhancements != 0;
+    if (call.program == kMeshRoom && floats > 7) {              // (gs_mesh.vert's: min(alpha, 128) by row 1's w, whole)
+        const float least = mesh.room_alpha * call.header[7], most = 128.0f * call.header[7];
+        if (least >= 1.0f && most < 256.0f) draw.alpha_least = std::uint32_t(least);
+    } else if (call.program == kMeshCharacters && floats > 103) {
+        std::memcpy(&draw.alpha_least, call.header + 103, 4);
+        draw.alpha_least &= 0xFF;
+    }
     if (render_census::On()) {
         if (call.program == kMeshRoom && floats > 7) render_census::MeshAlpha(key, call.header[7], &draw.alpha_low, &draw.alpha_high);
         if (call.program == kMeshCharacters && floats > 103) {      // (gs_mesh_chars.vert's misc.w)
@@ -4031,6 +4054,21 @@ void VulkanGsRenderer::Flush() {
     params.tcc = state_.tcc;
     params.atst = state_.alpha_test ? state_.atst : 1;
     params.aref = state_.aref;
+    // The test "alpha not 0" where no pixel's can be 0: none is made, and the GPU leaves out what is hidden before shading it.
+    // The texture's texels are all 0x80 or more and the vertices' alphas 2 or more, so gs.frag's product - the texel, a
+    // shade less by its filter's rounding, times the vertex's, over 128, less its fraction - is 1 or more; the other
+    // functions' no less. PS2HOST_SOLID=0: every test as asked.
+    static const bool solid_known = [] { const char* e = std::getenv("PS2HOST_SOLID"); return !e || *e != '0'; }();
+    bool tested = state_.alpha_test && state_.atst != 1;
+    if (tested && solid_known && state_.aref == 0 && (state_.atst == 7 || state_.atst == 6) && !source &&
+        (!params.textured || (texture->solid && !replaced_id))) {
+        std::uint32_t least = mesh_draw_.alpha_least;
+        if (!mesh) {
+            least = 255;
+            for (std::size_t i = 0; i < pending_.size() && least > 1; ++i) least = std::min<std::uint32_t>(least, pending_[i].a);
+        }
+        if (least >= 2) tested = false, params.atst = 1;
+    }
     // AFAIL: what a pixel failing the alpha test still writes. Drawn as up to
     // two passes - the passing pixels with everything, then the failing ones
     // with what AFAIL keeps (the shader's mode 0 drops failing pixels, 1
@@ -4048,7 +4086,7 @@ void VulkanGsRenderer::Flush() {
                               state_.c == BlendAlpha::Fix && state_.fix == 0x80 && state_.d == BlendColour::Zero);
     const bool logic = !g_masks_in_shader && PartlyMasked(kept) && source_only;
     std::vector<Pass> passes;
-    if (!state_.alpha_test || state_.atst == 1) {
+    if (!tested) {
         passes = {{2, depth_write, mask}};
     } else {
         switch (state_.afail) {
