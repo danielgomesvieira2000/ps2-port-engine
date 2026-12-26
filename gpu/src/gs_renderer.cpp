@@ -4251,7 +4251,7 @@ void VulkanGsRenderer::Flush() {
             }
             if (cleared) {
                 ++g_draws;
-                g_.Mark(cmd, kProfDraw, tag);
+                g_.Mark(cmd, kProfDraw, tag, true);
                 return;
             }
             // The pass's draws into its own command buffer, when deferred.
@@ -4415,13 +4415,14 @@ void VulkanGsRenderer::Flush() {
                         // primitives' drawing recorded (a software device, as
                         // SwiftShader, then times the CPU's side, not its own).
                         static const bool no_draw = std::getenv("PS2HOST_GPU_NO_DRAW") != nullptr;
+                        g_.MarkBefore(cmd, tag);
                         g_.CountPixels(cmd, true, tag);
                         if (!no_draw) {
                             if (mesh && !mesh_draw_.judged) cmd->DrawIndexed(count);
                             else cmd->Draw(count, first);
                         }
                         g_.CountPixels(cmd, false, tag);
-                        g_.Mark(cmd, kProfDraw, tag);
+                        g_.Mark(cmd, kProfDraw, tag, true);
                     }
                 }
             }

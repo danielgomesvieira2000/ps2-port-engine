@@ -1531,16 +1531,6 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     const VkImage target = images_[index];
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    const VkClearColorValue black{};
-    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    // The clear done before the picture is blitted over it: two writes to the
-    // same image, unordered without this (AMD's RDNA 3 finished the clear
-    // late, over the picture in a staircase of black tiles - issue #28;
-    // anti-aliasing's passes between happened to order them).
-    Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
     // 4:3 as a television shows it, 16:9, or the window's own shape (SetAspect),
     // centred in the window.
     std::int32_t w = std::int32_t(extent_.width), h = std::int32_t(extent_.height);
@@ -1555,6 +1545,19 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_y0_.store(y0);
     shown_w_.store(std::max(dw, 1));
     shown_h_.store(std::max(dh, 1));
+    // Black beside the picture - only where there is a beside: a picture over the whole window is blitted over all of it.
+    if (dw < w || dh < h) {
+        const VkClearColorValue black{};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        // The clear done before the picture is blitted over it: two writes to the
+        // same image, unordered without this (AMD's RDNA 3 finished the clear
+        // late, over the picture in a staircase of black tiles - issue #28;
+        // anti-aliasing's passes between happened to order them).
+        Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
     // Anti-aliasing: FXAA at the picture's size; supersampling's picture,
     // larger than shown, averaged down to the shown size (then copied 1:1).
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());

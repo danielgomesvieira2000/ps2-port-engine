@@ -16,6 +16,8 @@
 #ifndef PS2GPU_GFX_H
 #define PS2GPU_GFX_H
 
+#include <string>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -417,8 +419,19 @@ public:
     /* PS2HOST_GPU_PROFILE: the GPU's time since the last mark (or the
        command list's start) counted as `kind` (gpu_shared.h), a draw's with
        its tag - a timestamp as the work before it ends. */
-    void Mark(Commands* c, int kind, std::uint32_t tag = 0) {
-        if (profiling_) WriteMark(c, kind, tag);
+    void Mark(Commands* c, int kind, std::uint32_t tag = 0, bool draw = false) {
+        if (!profiling_) return;
+        if (draw && by_part_) {
+            waiting_ = true, waiting_kind_ = kind, waiting_tag_ = tag;
+            return;
+        }
+        MarkWaiting(c);
+        WriteMark(c, kind, tag);
+    }
+    /* PS2HOST_GPU_PROFILE=parts: the draws one after another of one part are timed as one (a timestamp a draw keeps
+       the GPU from working on several at once: a picture of many small draws took nearly twice as long, timed so). */
+    void MarkBefore(Commands* c, std::uint32_t tag) {
+        if (waiting_ && waiting_tag_ != tag) MarkWaiting(c);
     }
     /* PS2HOST_GPU_PIXELS: how many pixels the shader ran for in the draws between the two, counted by `tag`. */
     void CountPixels(Commands* c, bool begin, std::uint32_t tag) {
@@ -428,6 +441,13 @@ public:
 protected:
     virtual Commands* Open() = 0;
     virtual void WriteMark(Commands* c, int kind, std::uint32_t tag) = 0;
+    void MarkWaiting(Commands* c) {
+        if (waiting_) waiting_ = false, WriteMark(c, waiting_kind_, waiting_tag_);
+    }
+    bool by_part_ = std::getenv("PS2HOST_GPU_PROFILE") && std::string(std::getenv("PS2HOST_GPU_PROFILE")) == "parts";
+    bool waiting_ = false;
+    int waiting_kind_ = 0;
+    std::uint32_t waiting_tag_ = 0;
     virtual void WriteCount(Commands* c, bool begin, std::uint32_t tag) { (void)c, (void)begin, (void)tag; }
     Caps caps_;
     bool profiling_ = false, counting_ = false;
