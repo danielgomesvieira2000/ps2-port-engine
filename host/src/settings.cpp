@@ -41,12 +41,18 @@ void Write() {
 
 }  // namespace
 
+namespace {
+bool g_new = false;
+}
+bool SettingsWereNew() { return g_new; }
+
 void LoadSettings(const std::string& path) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_path = path;
     g_values.clear();
     g_file.clear();
     std::ifstream in(path);
+    g_new = !in;
     std::string line;
     bool first = true;
     while (std::getline(in, line)) {

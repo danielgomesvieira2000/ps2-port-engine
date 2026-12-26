@@ -252,6 +252,8 @@ void Gs::Native(const u32* words, u32 count) {
     hold_next_ = false;
     if (count && (words[0] & scene::kPayloadShown)) {
         Shown s;
+        const u32 end[2] = {scene::kPayloadTargets, 3};         // (a world no 2D came after: the picture is whole)
+        if (on_targets) on_targets(end, 2);
         if (count >= 1 + sizeof s / 4) std::memcpy(&s, words + 1, sizeof s), SetShown(s);
         return;
     }

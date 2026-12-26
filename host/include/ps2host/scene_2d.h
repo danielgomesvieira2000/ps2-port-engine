@@ -101,7 +101,9 @@ constexpr std::uint32_t kPayloadShown = 0x40000;
 constexpr std::uint32_t kPayloadLabels = 0x400000;
 
 /* A target in a size of its own and what is put together of it (SendTargetPixels, SendTargetCopy): [0] the flag, [1] 0:
-   [2] its FBP, [3-4] so many GS pixels, [5-6] are so many pixels; 1: [2] a ps2gpu::GsRenderer::TargetCopy. */
+   [2] its FBP, [3-4] so many GS pixels, [5-6] are so many pixels; 1: [2] a ps2gpu::GsRenderer::TargetCopy. A picture's world at a scale
+   of its own (SendWorldBegin) - 2: [2-4] its target's FBP, FBW and format, [5-6] the picture's GS pixels, [7] bit 0 a cut,
+   bit 1 a film; 3: its end. */
 constexpr std::uint32_t kPayloadTargets = 0x800000;
 
 /* A picture's set-up from the game's own state, in the place of the packet of

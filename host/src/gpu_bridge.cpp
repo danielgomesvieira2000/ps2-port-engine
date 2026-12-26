@@ -78,6 +78,8 @@
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
 #include "ps2host/texture_pack.h"
+#include "ps2host/high_fps.h"
+#include "ps2host/world_scale.h"
 #include "ps2host/scene_2d.h"
 #include "ps2host/scene_draw.h"
 
@@ -3075,10 +3077,105 @@ gs::Vertex VertexOf(const gs::Gs::NativeCall& call, const u32* w) {
     return v;
 }
 
+/* The world's scale (SendWorldBegin; the GS thread's but for g_world_now). */
+WorldScaleRule g_world_rule;
+std::atomic<int> g_world_now{100};
+int g_world_drawn = 100, g_world_least = WorldScaleRule::kLeast;
+Owned* g_world_target = nullptr;        // the one being drawn at it
+bool WorldScaleAuto(int* fixed) {
+    const std::string set = Setting("world_scale", "auto");
+    *fixed = std::atoi(set.c_str());
+    if (*fixed) *fixed = std::clamp(*fixed, WorldScaleRule::kLeast, 100);
+    return !*fixed;
+}
+std::atomic<int> g_speed_rounds{0};
+std::atomic<double> g_speed_found{0.0};
+void MeasureSpeed() {
+    static int frames = 0;
+    static double best = 0;
+    constexpr int kRounds = 8, kEvery = 8;
+    const int rounds = g_speed_rounds.load(std::memory_order_relaxed);
+    if (!rounds || ++frames % kEvery) return;
+    if (rounds == kRounds) best = 0;
+    const double ns = g_bridge->renderer->MeasurePixel();
+    if (ns > 0 && (best <= 0 || ns < best)) best = ns;
+    if (g_speed_rounds.fetch_sub(1) == 1) {
+        g_speed_found.store(best > 0 ? best : -1.0);
+        std::fprintf(stderr, "[gpu speed] %.3f ns a pixel\n", best);
+    }
+}
+/* Once a frame: the GPU's time looked at. */
+void LookAtWorldScale() {
+    int fixed = 0;
+    static bool automatic = false;
+    const bool now = WorldScaleAuto(&fixed) && !VirtualClock();     // (a scripted run's pictures are always the same ones)
+    if (now && !automatic) g_world_rule.Start(std::atoi(Setting("world_scale_start", "100").c_str()));
+    automatic = now;
+    if (!now) return;
+    static const auto began = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    const int before = g_world_rule.percent();
+    const int percent = g_world_rule.Look(seconds, double(ps2gpu::GpuBusyNanoseconds()) / 1e6, SpeedPictures(), SpeedRate(), g_world_least);
+    static const bool log = std::getenv("PS2HOST_WORLD_SCALE_LOG") != nullptr;
+    if (log && percent != before)
+        std::fprintf(stderr, "[world scale] %.1f s: %d%% to %d%%, a picture %.0f%% of its time at %.0f a second\n", seconds, before,
+                     percent, 100 * g_world_rule.load(), SpeedRate());
+}
+int WorldScaleFor(bool cut, bool film) {
+    int fixed = 0;
+    if (!WorldScaleAuto(&fixed)) return fixed;
+    if (VirtualClock()) return 100;
+    const int asked = g_world_rule.percent();
+    // (in a film the picture stands still enough for a change to be seen: with the next cut, or where it comes late without)
+    if (film && !cut && !(asked < g_world_drawn && g_world_rule.load() > 1.0)) return g_world_drawn;
+    return asked;
+}
+void WorldBegins(Bridge& s, const u32* words) {
+    const u32 fbp = words[2], fbw = words[3], psm = words[4], gs_width = words[5], gs_height = words[6];
+    g_world_target = nullptr;
+    const auto found = s.owned.find(std::make_tuple(fbp, fbw, psm, false));
+    if (found == s.owned.end() || !found->second.width || !gs_width || !gs_height) return;
+    // The target's pixels, and the least: the game's own count of them - in a part of the window (split screen) 300 lines, where
+    // there are as many.
+    const auto own = g_own_pixels.find(fbp);
+    const u32 scale = s.renderer->Scale();
+    const double across = own != g_own_pixels.end() ? double(own->second.width) / own->second.gs_width : scale;
+    const double down = own != g_own_pixels.end() ? double(own->second.height) / own->second.gs_height : scale;
+    const int least = own != g_own_pixels.end() ? std::clamp(int(std::ceil(30000.0 / (down * gs_height))), WorldScaleRule::kLeast, 75)
+                                                : std::clamp(int(std::ceil(100.0 / down)), WorldScaleRule::kLeast, 100);
+    g_world_least = least;
+    int percent = WorldScaleFor((words[7] & 1) != 0, (words[7] & 2) != 0);
+    if (own == g_own_pixels.end()) percent = std::max(percent, least);
+    g_world_drawn = percent;
+    g_world_now.store(percent, std::memory_order_relaxed);
+    if (percent >= 100) return;
+    const u32 width = found->second.width, height = found->second.height;
+    Owned& target = Use(s, fbp, fbw, psm, false, width, height, std::min(gs_height, height));
+    ps2gpu::GsRenderer::World world;
+    world.fbp = fbp, world.fbw = fbw, world.psm = psm;
+    world.target_width = target.width, world.target_height = target.height;
+    world.zbp = words[8];
+    world.gs_width = gs_width, world.gs_height = gs_height;
+    world.width = std::max(2u, u32(std::lround(across * gs_width * percent / 200.0)) * 2);
+    world.height = std::max(2u, u32(std::lround(down * gs_height * percent / 200.0)) * 2);
+    static const float sharpness = std::getenv("PS2HOST_WORLD_SHARPNESS") ? float(std::atof(std::getenv("PS2HOST_WORLD_SHARPNESS"))) : 0.6f;
+    world.sharpness = sharpness;
+    s.renderer->BeginWorld(world);
+    g_world_target = &target;
+}
+void WorldEnds(Bridge& s) {
+    if (!g_world_target) return;
+    s.renderer->EndWorld();
+    Owned& target = *std::exchange(g_world_target, nullptr);
+    Drew(s, target, 0, target.width, std::min(448u, target.height), 0);
+}
+
 /* A target's own size, or a copy from one to another (kPayloadTargets). */
 void OnTargets(const u32* words, u32 count) {
     Bridge& s = *g_bridge;
     if (!s.primary) return;
+    if (words[1] == 2 && count >= 9) return WorldBegins(s, words);
+    if (words[1] == 3) return WorldEnds(s);
     if (words[1] == 0 && count >= 7) {
         const u32 fbp = words[2];
         const OwnPixels own{words[3], words[4], words[5], words[6]};
@@ -3633,11 +3730,19 @@ u32 ResolutionScale(const ps2gpu::Display* display) {
     }
     return 1;
 }
+void AskGpuSpeed() {
+    g_speed_found.store(0.0);
+    g_speed_rounds.store(8);
+}
+double GpuSpeed() { return g_speed_found.load(); }
+int WorldScaleNow() { return g_world_now.load(std::memory_order_relaxed); }
 std::atomic<u32> g_scale_now{1};
 void SetGpuWholeSprites(bool on) { ps2gpu::SetGpuWholeSprites(on); }
 u32 GpuScaleNow() { return g_scale_now.load(std::memory_order_relaxed); }
+std::atomic<u32> g_least_scale{1};
+void SetGpuLeastScale(u32 scale) { g_least_scale.store(std::max(1u, scale), std::memory_order_relaxed); }
 u32 WantedScale(const ps2gpu::Display* display) {
-    return std::min(8u, ResolutionScale(display) * SupersamplingFactor());
+    return std::min(8u, std::max(ResolutionScale(display), g_least_scale.load(std::memory_order_relaxed)) * SupersamplingFactor());
 }
 
 /* A new internal resolution: what the GPU drew goes to its local memory
@@ -4219,6 +4324,8 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             GpuShadowFrame(frame, std::string());
             // The internal resolution, between frames (the GS thread's).
             g_after_effects = false;
+            MeasureSpeed();
+            LookAtWorldScale();
             const u32 scale = WantedScale(WindowDisplay());
             if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
             g_scale_now.store(g_bridge->renderer->Scale(), std::memory_order_relaxed);

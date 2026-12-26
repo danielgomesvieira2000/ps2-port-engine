@@ -161,7 +161,7 @@ add_custom_command(OUTPUT ${out}
     COMMENT "glslang gs.frag (blending in the shader)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # The PC's effects (effects.cpp): effects.comp once for each pass.
-foreach(pass RANGE 0 15)
+foreach(pass RANGE 0 16)
     set(out ${PS2GPU_SHADER_DIR}/effects_${pass}.h)
     add_custom_command(OUTPUT ${out}
         COMMAND ${GLSLANG} -V --target-env vulkan1.1 -DPASS=${pass} --vn spirv_effects_${pass}
@@ -261,7 +261,7 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_smaa_edges smaa_edges.comp cs_5_0)
     ps2gpu_hlsl(d3d_smaa_weights smaa_weights.comp cs_5_0)
     ps2gpu_hlsl(d3d_smaa_blend smaa_blend.comp cs_5_0)
-    foreach(pass RANGE 0 15)
+    foreach(pass RANGE 0 16)
         ps2gpu_hlsl(d3d_effects_${pass} effects.comp cs_5_0 -DPASS=${pass})
     endforeach()
 endif()

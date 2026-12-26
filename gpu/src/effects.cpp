@@ -21,6 +21,7 @@
 #include "effects_13.h"
 #include "effects_14.h"
 #include "effects_15.h"
+#include "effects_16.h"
 
 namespace ps2gpu {
 
@@ -67,6 +68,7 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
         {spirv_effects_10, sizeof spirv_effects_10}, {spirv_effects_11, sizeof spirv_effects_11},
         {spirv_effects_12, sizeof spirv_effects_12}, {spirv_effects_13, sizeof spirv_effects_13},
         {spirv_effects_14, sizeof spirv_effects_14}, {spirv_effects_15, sizeof spirv_effects_15},
+        {spirv_effects_16, sizeof spirv_effects_16},
     };
     for (int i = 0; i < kPasses; ++i) {
         if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
@@ -115,8 +117,41 @@ void GsEffects::Forget() {
     }
     sets_.clear();
     DestroyScratch(scene_);
+    Renew();
+}
+
+void GsEffects::Renew() {
     descriptors_.clear();
     if (pool_) g_.ResetSetPool(pool_);
+    made_ = 0;
+}
+
+void GsEffects::ForgetSize(std::uint32_t w, std::uint32_t h) {
+    const auto found = sets_.find(std::uint64_t(w) << 32 | h);
+    if (found == sets_.end()) return;
+    const auto gone = [&](Scratch& s) {
+        ForgetView(s.view);
+        DestroyScratch(s);
+    };
+    Set& set = found->second;
+    gone(set.full), gone(set.half_a), gone(set.half_b);
+    for (Scratch& s : set.down) gone(s);
+    for (Scratch& s : set.up) gone(s);
+    sets_.erase(found);
+}
+
+void GsEffects::Stretch(gfx::Commands* cmd, gfx::View from, std::uint32_t from_w, std::uint32_t from_h, gfx::View to,
+                        std::uint32_t w, std::uint32_t h, float sharpness) {
+    if (!ready_ || !from || !to) return;
+    if (!dummy_.image) MakeScratch(dummy_, 1, 1, cmd);
+    if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, gfx::Format::kR8Uint);
+    Target t;
+    t.view = to;
+    Push push{};
+    push.rect[2] = std::int32_t(w), push.rect[3] = std::int32_t(h);
+    push.size[0] = std::int32_t(from_w), push.size[1] = std::int32_t(from_h);
+    push.p[0] = sharpness;
+    Dispatch(cmd, kStretch, Descriptors(t, nullptr, from, nullptr), push, w, h);
 }
 
 void GsEffects::ForgetView(gfx::View view) {
@@ -162,9 +197,11 @@ gfx::Set GsEffects::Descriptors(const Target& t, gfx::View dst, gfx::View a, gfx
     if (descriptors_.size() >= 1000) {          // (images come and go with the scale alone)
         descriptors_.clear();
         g_.ResetSetPool(pool_);
+        made_ = 0;
     }
     const gfx::Set set = g_.MakeSet(pool_, layout_);
     if (!set) return nullptr;
+    ++made_;
     const gfx::State kStorage = gfx::State::kStorage, kDepthSampled = gfx::State::kDepthSampled;
     const gfx::SetWrite writes[7] = {
         gfx::SetWrite::Storage(0, t.view),
@@ -201,10 +238,14 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
     // turned on, they would change the blur's and the occlusion's noise)
     if (e.id != GsEffectId::kReflections) ++frame_;
     const std::uint32_t k = t.scale;
-    const std::uint32_t x0 = std::min(std::uint32_t(std::max(e.x0, 0)) * k, t.pw);
-    const std::uint32_t y0 = std::min(std::uint32_t(std::max(e.y0, 0)) * k, t.ph);
-    const std::uint32_t x1 = std::min(std::uint32_t(std::max(e.x1, 0)) * k, t.pw);
-    const std::uint32_t y1 = std::min(std::uint32_t(std::max(e.y1, 0)) * k, t.ph);
+    std::uint32_t x0 = std::min(std::uint32_t(std::max(e.x0, 0)) * k, t.pw);
+    std::uint32_t y0 = std::min(std::uint32_t(std::max(e.y0, 0)) * k, t.ph);
+    std::uint32_t x1 = std::min(std::uint32_t(std::max(e.x1, 0)) * k, t.pw);
+    std::uint32_t y1 = std::min(std::uint32_t(std::max(e.y1, 0)) * k, t.ph);
+    if (t.area.extent.width) {
+        x0 = std::uint32_t(t.area.offset.x), y0 = std::uint32_t(t.area.offset.y);
+        x1 = std::min(x0 + t.area.extent.width, t.pw), y1 = std::min(y0 + t.area.extent.height, t.ph);
+    }
     if (x1 <= x0 || y1 <= y0) return;
     const std::uint32_t w = x1 - x0, h = y1 - y0;
     Push push{};
