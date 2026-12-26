@@ -36,6 +36,7 @@
  */
 
 #include <atomic>
+#include "ps2host/latency.h"
 #include "ps2host/platform.h"      // the keys' names
 
 #include <algorithm>
@@ -259,6 +260,7 @@ void PadData(u32 port, u8* data) {
         if (Drives(port, d.id) && WindowControllerPad(d.id, &pad)) pads.push_back(pad);
     }
     if (script_controller && Everyones(port) && pads.empty()) pads.push_back(scripted);
+    if (HostPadState test; Everyones(port) && TestInputPad(&test)) pads.assign(1, test);
     for (u32 n : ScriptedDevices())
         if (Drives(port, kScriptedDevice + n)) pads.push_back(ScriptedPad(n));
     const bool controller = !pads.empty();

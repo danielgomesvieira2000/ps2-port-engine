@@ -824,6 +824,8 @@ void FrameDone(u64 frame) {
         if (page_frames) SavePageFrame(page_frames + std::string(name));
         std::snprintf(name, sizeof name, "/frame_%06llu.bmp", static_cast<unsigned long long>(frame));
     }
+    static const bool full = std::getenv("PS2HOST_FULL_FRAMES") != nullptr;      // (every pixel as well, beside it)
+    if (full && !covered) SaveFullFrame(g_frames_dir + "/full" + (name + 6));
     if (covered ? WriteCoverBmp(g_frames_dir + name, cover) : gs::TheGs().WriteBmp(g_frames_dir + name))
         ++g_frames_written;
     // VU1's memories beside the picture, for engine/tools/vudis.py.

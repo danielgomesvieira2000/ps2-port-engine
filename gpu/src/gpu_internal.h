@@ -162,7 +162,7 @@ public:
                     std::uint64_t bytes) override;
     void CopyToImage(gfx::Buffer from, gfx::Image to, const gfx::BufferImageCopy* copies, std::uint32_t count) override;
     void CopyToBuffer(gfx::Image from, gfx::Buffer to, const gfx::BufferImageCopy& copy) override;
-    void CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area) override;
+    void CopyImage(gfx::Image from, gfx::Image to, const gfx::Rect& area, gfx::Offset by) override;
     void ClearColour(gfx::Image image, const float colour[4]) override;
     void ClearDepthStencil(gfx::Image image, float depth, std::uint32_t stencil) override;
     void Dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override;

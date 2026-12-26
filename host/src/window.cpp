@@ -10,6 +10,7 @@
  * (FrameDone).
  */
 
+#include "ps2host/latency.h"
 #include "ps2host/platform.h"
 #include "stb_easy_font.h"      // the overlay's text where there is no GDI; the loading screen's
 #ifndef _WIN32
@@ -296,6 +297,7 @@ void NoteRefreshes(std::uint64_t shown_ns) {
    PS2HOST_REFRESH_LOG, each 600 pictures: blank to shown (the screen's next
    refresh after done), what a press waits for beyond the game. */
 void NoteGpuDone(std::uint64_t tag, std::uint64_t done_ns) {
+    latency::Note("done", done_ns, "%llu", (unsigned long long)tag);
     if (done_ns <= tag) return;
     double period = 0;
     u64 anchor = 0;
@@ -410,6 +412,8 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
                 timeline::NameThread("present");
                 named = true;
             }
+            latency::Note(dropped ? "dropped" : "shown", shown_ns, "%llu", (unsigned long long)due_ns);
+            if (!dropped) FrameShown(due_ns, shown_ns);
             if (dropped) timeline::Dropped(due_ns);
             else timeline::Presented(due_ns, shown_ns);
             // A picture dropped, or shown more than a period and a half
@@ -516,11 +520,34 @@ void HostRumble(u8 large, u8 small) {
 #endif
 }
 
+#ifdef PS2HOST_VULKAN
+// What came with a move taken by itself (TakeHostMouseMove), for the next TakeHostMouse.
+ps2gpu::Display::MouseState g_mouse_waits;
+#endif
+
+void TakeHostMouseMove(float* dx, float* dy, u32* pressed) {
+#ifdef PS2HOST_VULKAN
+    ps2gpu::Display::MouseState m;
+    if (!g_display || !g_display->TakeMouse(&m)) return;
+    *dx += m.dx, *dy += m.dy;
+    if (pressed) *pressed |= u32(m.pressed);
+    g_mouse_waits.pressed |= m.pressed;
+    g_mouse_waits.wheel += m.wheel;
+    g_mouse_waits.moved |= m.moved;
+#else
+    (void)dx, (void)dy, (void)pressed;
+#endif
+}
+
 bool TakeHostMouse(HostMouseState* state) {
     if (ScriptedMouse(state)) return true;      // --mouse
 #ifdef PS2HOST_VULKAN
     ps2gpu::Display::MouseState m;
     if (g_display && g_display->TakeMouse(&m)) {
+        m.pressed |= g_mouse_waits.pressed;
+        m.wheel += g_mouse_waits.wheel;
+        m.moved |= g_mouse_waits.moved;
+        g_mouse_waits = {};
         state->over = m.over;
         state->x = m.x;
         state->y = m.y;
@@ -1154,6 +1181,28 @@ u32 SupersamplingFactor() {
     return mode == "ssaa2" ? 2 : mode == "ssaa4" ? 4 : 1;
 }
 
+/* PS2HOST_TEST_PICTURE=<width>x<height>: the window's size for a run without one. */
+static bool TestPicture(u32* width, u32* height) {
+    static const char* const asked = std::getenv("PS2HOST_TEST_PICTURE");
+    unsigned w = 0, h = 0;
+    if (!asked || std::sscanf(asked, "%ux%u", &w, &h) != 2 || !w || !h) return false;
+    *width = w, *height = h;
+    return true;
+}
+
+bool ShownPixelSize(u32* width, u32* height) {
+    u32 w = 0, h = 0;
+    if (!WindowPixelSize(&w, &h) && !TestPicture(&w, &h)) return false;
+    // (as the display places it: FinishPresent)
+    if (const float aspect = SettingAspect(); aspect > 0.0f) {
+        if (float(w) > float(h) * aspect) w = u32(float(h) * aspect + 0.5f);
+        else h = u32(float(w) / aspect + 0.5f);
+    }
+    const u32 more = std::max(1u, std::min(SupersamplingFactor(), 8192u / std::max({w, h, 1u})));
+    *width = w * more, *height = h * more;
+    return w && h;
+}
+
 float PictureAspect() {
     const float aspect = SettingAspect();
     if (aspect > 0.0f) return aspect;
@@ -1163,6 +1212,8 @@ float PictureAspect() {
         if (window > 0.0f) return window;
     }
 #endif
+    u32 w = 0, h = 0;
+    if (TestPicture(&w, &h)) return float(w) / float(h);
     return 4.0f / 3.0f;
 }
 

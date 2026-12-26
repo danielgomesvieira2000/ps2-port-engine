@@ -27,6 +27,11 @@ std::atomic<std::uint32_t> g_msaa{1};
 }
 void SetGpuMsaa(std::uint32_t samples) { g_msaa.store(samples < 2 ? 1u : samples, std::memory_order_relaxed); }
 namespace {
+std::atomic<bool> g_whole_sprites{false};
+}
+void SetGpuWholeSprites(bool on) { g_whole_sprites.store(on, std::memory_order_relaxed); }
+bool GpuWholeSprites() { return g_whole_sprites.load(std::memory_order_relaxed); }
+namespace {
 std::atomic<bool> g_edge_reach{true};
 }
 void SetGpuEdgeReach(bool on) { g_edge_reach.store(on, std::memory_order_relaxed); }

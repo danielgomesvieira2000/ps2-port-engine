@@ -304,6 +304,8 @@ public:
     std::function<bool(const Shown&, std::vector<u32>*)> on_picture;
     /* The labels number `number` are the picture's in the target at `fbp` (kPayloadLabels). */
     std::function<void(u32 fbp, u32 number)> on_labels;
+    /* A payload of targets' sizes and copies (kPayloadTargets). */
+    std::function<void(const u32* words, u32 count)> on_targets;
     u64 states_taken = 0, states_given_back = 0;        // (pictures begun with their own state; the registers' again)
     /* BeginRecord's, after the registers: what a recording needs of its own that the stream does not carry - the
        native draws' meshes uploaded before it began ('M' records: the bridge's). */

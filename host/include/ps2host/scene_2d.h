@@ -100,6 +100,10 @@ constexpr std::uint32_t kPayloadShown = 0x40000;
 /* The labels of the picture drawn into a target (SendPictureLabels): [0] the flag, [1] its FBP, [2] their number. */
 constexpr std::uint32_t kPayloadLabels = 0x400000;
 
+/* A target in a size of its own and what is put together of it (SendTargetPixels, SendTargetCopy): [0] the flag, [1] 0:
+   [2] its FBP, [3-4] so many GS pixels, [5-6] are so many pixels; 1: [2] a ps2gpu::GsRenderer::TargetCopy. */
+constexpr std::uint32_t kPayloadTargets = 0x800000;
+
 /* A picture's set-up from the game's own state, in the place of the packet of
    registers it makes of the same (the packet's tag marked as a pass's, with
    kFrameMagic, the number of this in bits 16-31): the target its next picture

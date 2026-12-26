@@ -68,6 +68,7 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
+#include "ps2host/latency.h"
 #include "ps2host/gs.h"
 #include "ps2host/gs_blend.h"
 #include "ps2host/profile.h"
@@ -355,6 +356,7 @@ struct Bridge {
         // A texture pack's replacement for it, as Cached's.
         bool replaced = false, pack_pending = false;
         texture_pack::Name pack_name;
+        std::shared_ptr<const scene::Image> finer;
         u64 replacement = 0, pack_generation = 0;
     };
     std::unordered_map<u64, SceneTexture> scene_textures;
@@ -438,6 +440,18 @@ bool g_present_waits = false;
 u64 g_present_frame = 0;
 void PresentWaiting();
 std::map<u32, std::vector<PictureLabel>> g_picture_labels;     // each target's, by its FBP (the GS thread's)
+
+/* The targets in a size of their own (SendTargetPixels), by FBP (the GS thread's). */
+struct OwnPixels { u32 gs_width = 0, gs_height = 0, width = 0, height = 0; };
+std::map<u32, OwnPixels> g_own_pixels;
+/* The part of a target's image that is its picture, `lines` of its rows, in the image's pixels. */
+void PicturePart(u32 fbp, u32 scale, u32 lines, u32* w, u32* h) {
+    if (const auto own = g_own_pixels.find(fbp); own != g_own_pixels.end()) {
+        *w = std::min(*w, own->second.width), *h = std::min(*h, own->second.height * lines / std::max(1u, own->second.gs_height));
+        return;
+    }
+    *w = std::min(*w, 640u * scale), *h = std::min(*h, lines * scale);
+}
 
 /* PS2HOST_GS_BETWEEN=1: a picture between each two of the game's, made from
    their GS input (gs_blend.h) instead of drawn by the game again - a high
@@ -1309,6 +1323,19 @@ bool SceneImageKnown(const Bridge& b, u64 image_key) {
     return scene::FindImage(image_key) != nullptr;
 }
 
+/* A scene image drawn from the finer one it came with, on the GPU while it is drawn. */
+void DrawFiner(Bridge& b, Bridge::SceneTexture& t) {
+    const u64 id = t.finer->key ^ 0x46494E4552000000ull;        // (a replacement's id, apart from the packs' and the movies')
+    if (t.replaced && t.replacement == id && b.renderer->HasReplacement(id)) return;
+    if (!b.renderer->HasReplacement(id) &&
+        !b.renderer->UploadReplacement(id, 0, t.finer->width, t.finer->height, 1, reinterpret_cast<const std::uint8_t*>(t.finer->rgba.data()),
+                                       t.finer->rgba.size() * 4))
+        return;
+    ++g_mutations;
+    b.renderer->UseReplacement(t.renderer_key, id);
+    t.replaced = true, t.replacement = id;
+}
+
 /* A scene image drawn as the pack in use has it: its replacement, asked for until its file is read, or - turned off
    (Tab) - the game's own pixels again, which its texture still has. */
 void ReplaceScene(Bridge& b, Bridge::SceneTexture& t) {
@@ -1320,7 +1347,9 @@ void ReplaceScene(Bridge& b, Bridge::SceneTexture& t) {
     t.pack_generation = generation;
     const bool was = t.replaced;
     t.replaced = t.pack_pending = false;
-    if ((pack && Replace(b, t)) || !was) return;
+    if (pack && Replace(b, t)) return;
+    if (t.finer) return DrawFiner(b, t);
+    if (!was) return;
     ++g_mutations;
     b.renderer->UseReplacement(t.renderer_key, 0);
 }
@@ -1394,6 +1423,8 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     b.scene_lru.push_front(key);
     t.lru = b.scene_lru.begin();
     t.pack_name = image->pack;
+    t.finer = image->finer;
+    if (t.finer) t.pack_generation = ~u64(0);       // (looked at now, pack or none)
     ReplaceScene(b, t);
     b.scene_textures[key] = t;
     return t.renderer_key;
@@ -2245,7 +2276,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         for (const auto& soft : g_soft_tbp)
             if (tbp && soft.load(std::memory_order_relaxed) == tbp) state.tag |= 4u;
     }
-    state.sprite = type == 6 && s.renderer->Scale() > 1;     // (at 1x it would only split batches)
+    state.sprite = type == 6 && (s.renderer->Scale() > 1 || !g_own_pixels.empty());     // (at 1x it would only split batches)
     state.sprite_prim = type == 6;
     if (s.primary && s.Dumping()) {
         const auto key = std::make_tuple(state.fbp, state.fbw, state.psm);
@@ -3044,6 +3075,41 @@ gs::Vertex VertexOf(const gs::Gs::NativeCall& call, const u32* w) {
     return v;
 }
 
+/* A target's own size, or a copy from one to another (kPayloadTargets). */
+void OnTargets(const u32* words, u32 count) {
+    Bridge& s = *g_bridge;
+    if (!s.primary) return;
+    if (words[1] == 0 && count >= 7) {
+        const u32 fbp = words[2];
+        const OwnPixels own{words[3], words[4], words[5], words[6]};
+        if (own.width) g_own_pixels[fbp] = own;
+        else if (!g_own_pixels.erase(fbp)) return;
+        s.renderer->SetTargetPixels(fbp, own.gs_width, own.gs_height, own.width, own.height);
+        for (auto& [key, o] : s.owned)              // (what it held is gone: nothing to write back; memory is not asked for it)
+            if (o.fbp == fbp && !o.depth) {
+                o.gpu_newer = o.rect_dirty = false;
+                o.dirty_begin = ~0u, o.dirty_end = 0;
+                o.dirty_pages.reset();
+                o.stale = own.width == 0, o.stale_beyond = false;
+                if (o.stale) o.stale_pages.set();
+                o.checked = 0;
+            }
+        ++s.newer_epoch;
+        ++g_mutations;
+        return;
+    }
+    if (words[1] != 1 || count < 12) return;
+    ps2gpu::GsRenderer::TargetCopy copy;
+    std::memcpy(&copy, words + 2, sizeof copy);
+    const auto from = s.owned.find(std::make_tuple(copy.from_fbp, copy.from_fbw, copy.from_psm, false));
+    if (from == s.owned.end() || !from->second.width) return;
+    const u32 width = from->second.width, height = from->second.height, rows = std::min(448u, height);
+    Use(s, copy.from_fbp, copy.from_fbw, copy.from_psm, false, width, height, rows);
+    Owned& to = Use(s, copy.to_fbp, copy.to_fbw, copy.to_psm, false, width, height, rows);
+    s.renderer->CopyTarget(copy);
+    Drew(s, to, 0, width, rows, 0);
+}
+
 /* A 2D packet's native draw (scene_2d.h): its primitives through OnDraw as the
    GS's would be, in the context the material makes. Its image not known: in the
    registers' own, which the game still writes. */
@@ -3567,6 +3633,9 @@ u32 ResolutionScale(const ps2gpu::Display* display) {
     }
     return 1;
 }
+std::atomic<u32> g_scale_now{1};
+void SetGpuWholeSprites(bool on) { ps2gpu::SetGpuWholeSprites(on); }
+u32 GpuScaleNow() { return g_scale_now.load(std::memory_order_relaxed); }
 u32 WantedScale(const ps2gpu::Display* display) {
     return std::min(8u, ResolutionScale(display) * SupersamplingFactor());
 }
@@ -3633,6 +3702,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
         b.renderer = ps2gpu::MakeThreadedGsRenderer(std::move(b.renderer));
     b.renderer->SetScaleRule(g_rule_begin, g_rule_end, g_rule_fbw);
     b.renderer->SetScale(scale);
+    for (const auto& [fbp, own] : g_own_pixels) b.renderer->SetTargetPixels(fbp, own.gs_width, own.gs_height, own.width, own.height);
     // Nothing on the GPU now: the images stale (as Rescale's, nothing written back - there is nothing to read),
     for (auto& [key, o] : b.owned) {
         o.stale = true;
@@ -3758,8 +3828,8 @@ static bool FullPicture(std::vector<u32>* pixels, u32* width, u32* height) {
         if (found != g_bridge->owned.end() && !found->second.stale &&
             g_bridge->renderer->ReadTargetFull(fbp, fbw, psm, &all, &w, &h)) {
             const u32 k = g_bridge->renderer->Scale();
-            *width = std::min(w, 640u * k);
-            *height = std::min(h, std::min(gs::TheGs().ShownLines(), 448u) * k);
+            *width = w, *height = h;
+            PicturePart(fbp, k, std::min(gs::TheGs().ShownLines(), 448u), width, height);
             pixels->resize(std::size_t(*width) * *height);
             for (u32 y = 0; y < *height; ++y)
                 for (u32 x = 0; x < *width; ++x) {
@@ -3796,6 +3866,14 @@ static bool PresentPage(ps2gpu::Display& display) {
     }
     display.Present(shown.data(), w, h);
     return true;
+}
+
+void SaveFullFrame(const std::string& path) {
+    std::vector<u32> pixels;
+    u32 w = 0, h = 0;
+    if (!FullPicture(&pixels, &w, &h)) return;
+    for (u32& c : pixels) c = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);     // (WriteBmp's order)
+    WriteBmp(path, pixels, w, w, h);
 }
 
 void SavePageFrame(const std::string& path) {
@@ -3846,8 +3924,9 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
             const u32 k = g_bridge->renderer->Scale();
             const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);    // 224 in field mode
             GivePictureLabels(display, fbp);
-            if (due_ns) display.PresentImageAt(image, layout, std::min(w, 640u * k), std::min(h, lines * k), due_ns);
-            else display.PresentImage(image, layout, std::min(w, 640u * k), std::min(h, lines * k));
+            PicturePart(fbp, k, lines, &w, &h);
+            if (due_ns) display.PresentImageAt(image, layout, w, h, due_ns);
+            else display.PresentImage(image, layout, w, h);
             return;
         }
     }
@@ -3903,7 +3982,8 @@ int HoldGpuPicture(ps2gpu::Display& display) {
         return -1;
     const u32 k = g_bridge->renderer->Scale();
     const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);
-    return display.HoldImage(image, layout, std::min(w, 640u * k), std::min(h, lines * k));
+    PicturePart(fbp, k, lines, &w, &h);
+    return display.HoldImage(image, layout, w, h);
 }
 
 /* At a frame's end on the GS thread (PS2HOST_GS_BETWEEN): the picture
@@ -4058,6 +4138,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         };
         g.on_clut_load = [](u64 tex0, u64 texa) { return LoadClut(*g_bridge, tex0, texa); };
         g.on_transfer_done = [] { ApplyPatch(*g_bridge); };
+        g.on_targets = OnTargets;
         g.on_picture = [](const gs::Gs::Shown& s, std::vector<u32>* pixels) {
             auto found = g_bridge->owned.find(std::make_tuple(s.fbp, s.fbw, s.psm, false));
             if (found == g_bridge->owned.end() || found->second.stale || s.x || s.y || (s.psm != gs::PSMCT32 && s.psm != gs::PSMCT24))
@@ -4116,6 +4197,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             g_after_effects = false;
             const u32 scale = WantedScale(WindowDisplay());
             if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
+            g_scale_now.store(g_bridge->renderer->Scale(), std::memory_order_relaxed);
             // The game's scale rule (SetGpuScaleRule), between frames too.
             static u32 rule[3] = {};
             const u32 wanted[3] = {g_rule_begin, g_rule_end, g_rule_fbw};
@@ -4153,6 +4235,15 @@ void PresentWaiting() {
         // (Its blank, for the GPU's done time: the locked blanks' lead, NoteGpuDone.)
         if (!pace && !VirtualClock()) display->SetPresentTag(FrameEndedNs(g_present_frame));
         const u64 due = pace ? FrameDue(g_present_frame) : 0;
+        if (latency::On()) {
+            u32 fbp = 0, fbw = 0, psm = 0;
+            gs::TheGs().Displayed(&fbp, &fbw, &psm);
+            double period = 0;
+            u64 blank = 0;
+            WindowRefreshTiming(&period, &blank);
+            latency::Note("given", 0, "%llu,%X,%llu,%llu,%llu,%.0f", (unsigned long long)g_present_frame, fbp, (unsigned long long)due,
+                          (unsigned long long)FrameEndedNs(g_present_frame), (unsigned long long)blank, period);
+        }
         std::vector<u32> cover;
         u32 movie_w = 0, movie_h = 0;
         if (g_held >= 0 && !PageShown() && !LoadingScreen(&cover) && !MoviePicture(&cover, &movie_w, &movie_h)) {
@@ -4185,8 +4276,11 @@ std::string GpuCaptureScreen(const std::string& dir) {
     u32 w = 0, h = 0;
     char text[160];
     const u32 k = s.renderer->Scale();
-    if (s.renderer->ReadTargetFull(fbp, fbw, psm, &pixels, &w, &h))
-        WriteBmp(dir + "/screen.bmp", pixels, w, std::min(w, 640u * k), std::min(h, 448u * k));
+    if (s.renderer->ReadTargetFull(fbp, fbw, psm, &pixels, &w, &h)) {
+        const u32 stride = w;
+        PicturePart(fbp, k, 448, &w, &h);
+        WriteBmp(dir + "/screen.bmp", pixels, stride, w, h);
+    }
     if (s.renderer->ReadTarget(fbp, fbw, psm, &pixels, &w, &h)) {
         WriteBmp(dir + "/screen_1x.bmp", pixels, w, std::min(w, 640u), std::min(h, 448u));
     } else {
@@ -4379,6 +4473,7 @@ void GpuShadowFrame(gs::u64, const std::string&) {}
 void GpuReplayMesh(gs::u64, const gs::u32*, gs::u32) {}
 std::string GpuShadowSummary() { return ""; }
 void SavePageFrame(const std::string&) {}
+void SaveFullFrame(const std::string&) {}
 bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     return gs::TheGs().Picture(pixels, width, height);
 }
