@@ -28,6 +28,14 @@
 #include "xxhash.h"
 #define BCDEC_IMPLEMENTATION
 #include "bcdec.h"
+/* stb_image's memory for one picture: no more at once than a picture of the size it says can need (LoadPng). A small
+   file may unpack to any number of bytes. */
+static thread_local std::size_t t_png_most = ~std::size_t(0);
+static void* PngMalloc(std::size_t size) { return size > t_png_most ? nullptr : std::malloc(size); }
+static void* PngRealloc(void* was, std::size_t size) { return size > t_png_most ? nullptr : std::realloc(was, size); }
+#define STBI_MALLOC(size) PngMalloc(size)
+#define STBI_REALLOC(was, size) PngRealloc(was, size)
+#define STBI_FREE(was) std::free(was)
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO
@@ -560,9 +568,25 @@ std::shared_ptr<Image> LoadDds(const std::vector<u8>& file) {
     return Rgba(std::move(levels), width, height);
 }
 
+// The largest picture taken, as a DDS's; and the largest file (8192 x 8192 as RGBA with its mipmaps is 358 MB).
+constexpr u32 kLongestSide = 8192;
+constexpr std::size_t kLargestFile = std::size_t(512) << 20;
+
+/* A PNG as RGBA (stbi_image_free), or none: its size looked at before any memory is asked for. */
+unsigned char* DecodePng(const u8* file, std::size_t size, u32 most, int* w, int* h, int* channels) {
+    if (size > kLargestFile || !stbi_info_from_memory(file, int(size), w, h, channels) || *w <= 0 || *h <= 0 ||
+        u32(*w) > most || u32(*h) > most)
+        return nullptr;
+    // (sixteen bits a channel at most, a byte before each line, twice for the buffer that grows; the file's own bytes)
+    t_png_most = 2 * (std::size_t(*w) * std::size_t(*h) * 8 + std::size_t(*h) * 16 + 65536) + 2 * size;
+    unsigned char* data = stbi_load_from_memory(file, int(size), w, h, channels, 4);
+    t_png_most = ~std::size_t(0);
+    return data;
+}
+
 std::shared_ptr<Image> LoadPng(const std::vector<u8>& file) {
     int w = 0, h = 0, channels = 0;
-    unsigned char* data = stbi_load_from_memory(file.data(), int(file.size()), &w, &h, &channels, 4);
+    unsigned char* data = DecodePng(file.data(), file.size(), kLongestSide, &w, &h, &channels);
     if (!data) return nullptr;
     std::vector<u32> level(std::size_t(w) * h);
     std::memcpy(level.data(), data, level.size() * 4);
@@ -584,7 +608,7 @@ std::shared_ptr<Image> Load(const std::filesystem::path& path) {
     std::fseek(f, 0, SEEK_END);
     const long size = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    if (size > 0) {
+    if (size > 0 && std::size_t(size) <= kLargestFile) {
         bytes.resize(std::size_t(size));
         if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) bytes.clear();
     }
@@ -593,6 +617,15 @@ std::shared_ptr<Image> Load(const std::filesystem::path& path) {
     std::string ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](char ch) { return char(std::tolower(ch)); });
     return ext == ".dds" ? LoadDds(bytes) : LoadPng(bytes);
+}
+
+/* Load on a reader's thread: a picture there is no memory for is one that cannot be read, not the game's end. */
+std::shared_ptr<Image> Loaded(const std::filesystem::path& path) {
+    try {
+        return Load(path);
+    } catch (const std::exception&) {
+        return nullptr;
+    }
 }
 
 // ------------------------------------------------------------------ the pack
@@ -656,11 +689,11 @@ struct Pack {
                 auto found = materials.find(name);
                 if (found != materials.end()) material = found->second;
             }
-            std::shared_ptr<Image> loaded = Load(file.path);
+            std::shared_ptr<Image> loaded = Loaded(file.path);
             if (loaded) loaded->id = file.id;
             if (loaded && !material.path.empty()) {
                 // (its surface detail beside it: the same levels' sizes need not be)
-                std::shared_ptr<Image> detail = Load(material.path);
+                std::shared_ptr<Image> detail = Loaded(material.path);
                 if (detail) {
                     detail->id = material.id;
                     loaded->material = detail;
@@ -879,8 +912,7 @@ bool SetOverride(const std::string& text, const std::uint8_t* png, std::size_t b
 
 bool ReadPng(const std::vector<std::uint8_t>& png, std::uint32_t most, std::vector<std::uint32_t>* rgba, std::uint32_t* width, std::uint32_t* height) {
     int w = 0, h = 0, channels = 0;
-    if (!stbi_info_from_memory(png.data(), int(png.size()), &w, &h, &channels) || w <= 0 || h <= 0 || u32(w) > most || u32(h) > most) return false;
-    unsigned char* data = stbi_load_from_memory(png.data(), int(png.size()), &w, &h, &channels, 4);
+    unsigned char* data = DecodePng(png.data(), png.size(), most, &w, &h, &channels);
     if (!data) return false;
     rgba->resize(std::size_t(w) * std::size_t(h));
     std::memcpy(rgba->data(), data, rgba->size() * 4);
