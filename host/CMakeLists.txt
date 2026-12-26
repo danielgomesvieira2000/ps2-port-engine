@@ -294,6 +294,7 @@ if(ANDROID)
     add_library(ps2host_tests OBJECT EXCLUDE_FROM_ALL ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp)
 else()
 add_executable(ps2host_tests ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp
+                             ${CMAKE_CURRENT_LIST_DIR}/tests/damaged_files.cpp
                              ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp)
 endif()
 target_link_libraries(ps2host_tests PRIVATE ps2host)
