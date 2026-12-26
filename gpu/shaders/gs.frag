@@ -76,6 +76,15 @@ layout(constant_id = 0) const uint kFeatures = 0xFFFFFFFFu;
 const uint kTextured = 1u, kReplaced = 2u, kMip = 4u, kLinear = 8u, kExpand = 16u, kFine = 32u, kSnap = 64u,
            kFog = 128u, kAlphaTest = 256u, kPabe = 512u, kLogic = 1024u, kSixteen = 2048u;
 bool Has(uint feature) { return (kFeatures & feature) != 0u; }
+// A game's tags in blend_ops: 19 the paint, 21 a soft particle, 27 a surface's detail.
+#ifdef D3D11
+// (Direct3D 11's drivers keep what a draw never does and its registers, branched over or not: a second shader
+// without the three, for the draws that carry none of their bits - gfx_d3d11.cpp's ApplyGraphics looks at each draw's.)
+layout(constant_id = 1) const uint kTags = 1u;
+bool Told(uint bit) { return kTags != 0u && ((p.blend_ops >> bit) & 1u) != 0u; }
+#else
+bool Told(uint bit) { return ((p.blend_ops >> bit) & 1u) != 0u; }
+#endif
 const float kEdge = 1.0 / 16384.0;       // Sample's nudge past a texel's edge
 
 float Ta0() { return float(p.texa & 255u); }
@@ -433,6 +442,9 @@ vec4 Sample(vec2 uv) {
             }
         }
     }
+#ifdef D3D11
+    if (!Has(kMip)) return Sample(uv, 0, linear);       // (one level, known as it is compiled: no loop)
+#endif
     vec4 c0 = vec4(0.0), c1 = vec4(0.0);
     [[dont_unroll]] for (int i = 0; i < levels; ++i) {
         const vec4 c = Sample(uv, n + i, linear);
@@ -478,7 +490,7 @@ bool Detailed() {
 #ifdef SHADER_BLEND
     return false;
 #else
-    return ((p.blend_ops >> 27) & 1u) != 0u;
+    return Told(27u);
 #endif
 }
 
@@ -598,17 +610,24 @@ void main() {
             vec2 at[4] = vec2[4](uv, uv, uv, uv);
             int taps = 1;
             const vec2 dx = dFdx(uv), dy = dFdy(uv);
-            if (((p.blend_ops >> 19) & 1u) != 0u && max(length(dx), length(dy)) > 1.5) {
+            if (Told(19u) && max(length(dx), length(dy)) > 1.5) {
                 const vec2 a = 0.25 * (dx + dy), b = 0.25 * (dx - dy);
                 at = vec2[4](uv + a, uv + b, uv - b, uv - a);
                 taps = 4;
             }
-            vec4 sum = vec4(0.0);
-            [[dont_unroll]] for (int i = 0; i < taps; ++i) {
-                const vec4 c = Sample(at[i]);
-                sum = i == 0 ? c : sum + c;
+#ifdef D3D11
+            if (kTags == 0u) {
+                t = Sample(uv);
+            } else
+#endif
+            {
+                vec4 sum = vec4(0.0);
+                [[dont_unroll]] for (int i = 0; i < taps; ++i) {
+                    const vec4 c = Sample(at[i]);
+                    sum = i == 0 ? c : sum + c;
+                }
+                t = taps == 1 ? sum : floor(sum * 0.25 + 0.5);
             }
-            t = taps == 1 ? sum : floor(sum * 0.25 + 0.5);
         }
         vec3 product = floor(t.rgb * v.rgb / 128.0);
         if (p.tfx == 0u) {
@@ -659,7 +678,7 @@ void main() {
         if (p.pabe == 2u && c.a >= 128.0) discard;
     }
 
-    if (((p.blend_ops >> 19) & 1u) != 0u) {
+    if (Told(19u)) {
         // A car's paint taking its reflection from a sphere map (a game's
         // tag): the map's centre the view straight back, its rim grazing -
         // N.V = sqrt(1 - r^2) - and a Fresnel term (Schlick's, softened) on
@@ -681,7 +700,7 @@ void main() {
     }
 
 #ifndef SHADER_BLEND
-    if (((p.blend_ops >> 21) & 1u) != 0u) {
+    if (Told(21u)) {
         // A soft particle (a game's tag): faded as it nears what is behind
         // it, so smoke and fire meet the road and the cars without a seam.
         const vec4 scene = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0);

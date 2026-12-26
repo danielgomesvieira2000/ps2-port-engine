@@ -53,6 +53,7 @@
 #include "ps2gpu/vblank_fit.h"
 #endif
 #include "ps2host/refresh_lock.h"
+#include "damaged_files.h"
 
 /* vu_corpus.cpp (vurecomp.py --corpus, as the build goes): the random programs, compiled. */
 const ps2host::VuCompiled* VuGeneratedPrograms(std::size_t* count);
@@ -2998,6 +2999,7 @@ void PartsOfTheMixer() {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--save-worker") == 0) return SaveWorker(argv[2]);
+    if (argc == 2 && std::strcmp(argv[1], "--worker-fails") == 0) return DrawingWorkerFails();
     const std::string program = argc > 0 ? std::filesystem::absolute(argv[0]).string() : std::string();
     NumberedPacketsDrawNatively();
     PassesDrawNatively();
@@ -3044,6 +3046,14 @@ int main(int argc, char** argv) {
     SaveValuesReadBack();
     SaveFilesSurviveDamage();
     SaveFilesAreSharedByPrograms(program);
+    DamagedFilesAreRefused(Check);
+    {
+        std::string line = "\"" + program + "\" --worker-fails";
+#ifdef _WIN32
+        line = "\"" + line + "\"";                      // cmd takes the outer pair off
+#endif
+        Check(std::system(line.c_str()) == 0, "an error on the drawing worker reaches the main thread");
+    }
     VuLanesAreTheModel();
     VuCompiledIsTheInterpreter();
     VuFastIsTheExactButFlags();

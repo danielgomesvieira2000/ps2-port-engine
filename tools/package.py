@@ -30,6 +30,10 @@ What is the game's own comes from its game.json:
                "extras": {path in the zip: file in the game's directory}
                - more text files for the player (a texture pack folder's
                README, say), written with Windows line ends,
+               "programs": [the Windows build's other programs that go
+               with the game, "Tool.exe"], checked as the game is,
+               "notices": {what: file in the game's directory} - the
+               licences of what these are built with, beside the port's own,
                "github": "owner/repository" - where the game's update
                check (engine/host/src/updater.cpp) finds its releases,
                and its crash reports' GitHub issues}.
@@ -172,7 +176,7 @@ def check_linux(exe, roots):
     return needed
 
 
-def notices(title, deps, headers):
+def notices(title, deps, headers, more=()):
     heading = "Third-party software in the %s PC port" % title
     lines = [heading, "=" * len(heading), ""]
     for name, folder, files in LICENCES:
@@ -188,6 +192,9 @@ def notices(title, deps, headers):
         path = os.path.join(ENGINE, relative)
         if not os.path.exists(path):
             fail("no licence for %s at %s" % (name, path))
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines += ["-" * 72, name, "-" * 72, f.read().strip(), ""]
+    for name, path in more:
         with open(path, encoding="utf-8", errors="replace") as f:
             lines += ["-" * 72, name, "-" * 72, f.read().strip(), ""]
     return "\r\n".join(lines)
@@ -223,10 +230,16 @@ def main():
     if os.path.exists(os.path.join(build, "port", "icon.ico")):
         fail("build/port/icon.ico is the disc-made logo (the publisher's artwork): delete it, build again")
     roots = {os.path.expanduser("~"), root}
+    programs = [os.path.join(cmake, name) for name in release.get("programs") or []]
+    for path in programs:
+        if not os.path.exists(path):
+            fail("no %s in %s: build first" % (os.path.basename(path), cmake))
+        check_executable(build, path, roots)
     dlls = []
     for path in (exe, exe_sse4):
         dlls = check_executable(build, path, roots)
-    text = notices(title, os.path.join(cmake, "_deps"), os.path.join(cmake, "ps2host", "third_party"))
+    more = [(what, os.path.join(game, path)) for what, path in (release.get("notices") or {}).items()]
+    text = notices(title, os.path.join(cmake, "_deps"), os.path.join(cmake, "ps2host", "third_party"), more)
     with open(os.path.join(game, "port", "release", "README.txt"), encoding="utf-8") as f:
         readme = f.read().replace("{version}", version)
     name = "%s-%s" % (release.get("name") or re.sub(r"[^A-Za-z0-9]", "", title) + "-PC", version)
@@ -236,6 +249,8 @@ def main():
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(exe, "%s/%s.exe" % (name, target))
         z.write(exe_sse4, "%s/%s-sse4.exe" % (name, target))
+        for path in programs:
+            z.write(path, "%s/%s" % (name, os.path.basename(path)))
         z.writestr("%s/README.txt" % name, readme.replace("\n", "\r\n"))
         z.writestr("%s/THIRD-PARTY-NOTICES.txt" % name, text)
         for inside, source in (release.get("extras") or {}).items():

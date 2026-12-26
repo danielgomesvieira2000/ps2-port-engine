@@ -50,6 +50,11 @@ struct UpdateGame {
    version was put in place and started - this process should end now. */
 bool CheckForUpdate(const std::filesystem::path& folder, const UpdateGame& game);
 
+/* The update's own steps: a release's files (`from`) put over the game's, those in use moved aside; and at the next
+   start what an update left deleted - only what it made itself. */
+bool InstallUpdate(const std::filesystem::path& from, const std::filesystem::path& folder, std::string* why);
+void TidyAfterUpdate(const std::filesystem::path& folder);
+
 /* "0.6.2-alpha" against "0.6.1-alpha": -1, 0 or 1 by their numbers. */
 int CompareVersions(const std::string& a, const std::string& b);
 

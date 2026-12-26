@@ -612,6 +612,12 @@ bool DrawsWithGpu() { return g_draws_with_gpu; }
 
 void AfterSettings(std::function<void()> work) { SettingsWork().push_back(std::move(work)); }
 
+static std::vector<std::function<void()>> g_at_end;
+void AtEnd(std::function<void()> work) { g_at_end.push_back(std::move(work)); }
+void RunAtEnd() {
+    for (const auto& work : std::exchange(g_at_end, {})) work();
+}
+
 bool Overridden(u32 address) { return g_overrides.count(address) != 0; }
 
 bool OverriddenInOverlay(const char* overlay, u32 address) {

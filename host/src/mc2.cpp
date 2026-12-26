@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -244,6 +245,12 @@ void WriteFile(lifted::Context& c) {
     std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(offset);
     file.write(reinterpret_cast<const char*>(bytes.data()), size);
+    file.close();
+    if (!file) {                                    // (the PC's disk full, or the file not to be written)
+        std::fprintf(stderr, "[mc2] %s could not be written\n", path.filename().u8string().c_str());
+        c.r[2] = Result(kNoSpace);
+        return;
+    }
     c.r[2] = Result(size);
 }
 
@@ -261,7 +268,8 @@ void Create(lifted::Context& c) {
     if (FreeKb() < (directory ? 2u : 1u)) { c.r[2] = Result(kNoSpace); return; }
     if (directory) fs::create_directory(path, error);
     else std::ofstream(path, std::ios::binary);
-    c.r[2] = 0;
+    std::error_code there;
+    c.r[2] = fs::exists(path, there) ? 0 : Result(kNoSpace);
 }
 
 void GetDir(lifted::Context& c) {
