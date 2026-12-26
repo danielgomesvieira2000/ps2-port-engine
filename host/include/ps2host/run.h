@@ -239,6 +239,10 @@ bool GpuPrimary();
 /* The GPU renderer's internal resolution, now (a GS replay's; a run takes
    the "resolution" setting between frames). */
 void GpuSetScale(u32 scale);
+/* That resolution as a run draws now: 1 the PS2's own, or without the GPU. Any thread. */
+u32 GpuScaleNow();
+/* A port that narrows its game's 2D on a wider picture: a sprite keeps all its texels across (ps2gpu's). Any thread. */
+void SetGpuWholeSprites(bool on);
 /* F12 or L3+R3 (the window's): capture the next frame. */
 void RequestCapture();
 /* A port's own at each capture, given its folder (Burnout 3: the threads,

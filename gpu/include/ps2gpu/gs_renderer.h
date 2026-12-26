@@ -45,6 +45,10 @@ constexpr std::uint32_t kMeshLitPixels = 1, kMeshPrecise = 2;
    thread; the renderer takes it at its next frame. */
 void SetGpuMsaa(std::uint32_t samples);
 std::uint32_t GpuMsaa();
+/* The port narrows the game's 2D on a wider picture: a sprite with more texels across than GS pixels keeps all of them
+   where the target is drawn larger, not only those the GS's own pixels would read. Off, the default: as the GS. Any thread. */
+void SetGpuWholeSprites(bool on);
+bool GpuWholeSprites();
 /* Drawn larger (an internal resolution): a vertex on the target's top or left edge reaches half a pixel out
    (gs.vert's edge), so the larger picture's first row and column are drawn by what starts at 0 - a whole-screen
    overlay (Outbreak's fades) - on by default. It stretches a primitive touching the edge by that half pixel,

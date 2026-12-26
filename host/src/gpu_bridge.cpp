@@ -3632,6 +3632,9 @@ u32 ResolutionScale(const ps2gpu::Display* display) {
     }
     return 1;
 }
+std::atomic<u32> g_scale_now{1};
+void SetGpuWholeSprites(bool on) { ps2gpu::SetGpuWholeSprites(on); }
+u32 GpuScaleNow() { return g_scale_now.load(std::memory_order_relaxed); }
 u32 WantedScale(const ps2gpu::Display* display) {
     return std::min(8u, ResolutionScale(display) * SupersamplingFactor());
 }
@@ -4193,6 +4196,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             g_after_effects = false;
             const u32 scale = WantedScale(WindowDisplay());
             if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
+            g_scale_now.store(g_bridge->renderer->Scale(), std::memory_order_relaxed);
             // The game's scale rule (SetGpuScaleRule), between frames too.
             static u32 rule[3] = {};
             const u32 wanted[3] = {g_rule_begin, g_rule_end, g_rule_fbw};
