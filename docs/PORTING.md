@@ -138,7 +138,8 @@ F1 shows or hides an FPS counter (the pictures shown a second; setting
 engine's PC settings panel over
 any game (`host/src/pc_menu.cpp`): resolution, aspect ratio, fullscreen,
 v-sync, frame pacing and the texture pack, applied at once and saved in
-`pc_settings.ini`; the game gets no input while it is open. A port can also
+`pc_settings.ini`; the game gets no input while it is open. L3 + R3 is also F12's
+capture (a quarter of a second's halt) unless the port says `SetPadCapture(false)`. A port can also
 put its settings in the game's own menus (Burnout 3's PC SETTINGS).
 
 The window's title is game.json's `title`. The executable's icon (the
