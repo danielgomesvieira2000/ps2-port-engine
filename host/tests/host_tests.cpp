@@ -2702,6 +2702,11 @@ void WorldScaleFollowsTheGpu() {
         pc.Play(5, 9, 2);
         pc.now += 6;
         pc.Play(5, 9, 2);
+        for (int i = 0; i < 7; ++i) {       // (a door's: a quarter of a second at four times the cost)
+            pc.now += 0.04, pc.busy += 40, ++pc.pictures;
+            pc.changes += pc.rule.Look(pc.now, pc.busy, pc.pictures, 60, 50) != 100;
+        }
+        pc.Play(5, 9, 2);
         Check(pc.rule.percent() == 100 && !pc.changes, "a hitch is no reason");
         for (int i = 0; i < 600; ++i) pc.now += 0.05, pc.busy += 9, ++pc.pictures, pc.rule.Look(pc.now, pc.busy, pc.pictures, 60, 50);
         Check(pc.rule.percent() == 100, "nor is a slow processor");

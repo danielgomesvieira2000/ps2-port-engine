@@ -32,6 +32,7 @@ private:
     bool begun_ = false, settle_ = false;
     double from_ = 0, busy_ = 0, load_ = 0, rate_ = 0;
     std::uint64_t pictures_ = 0;
+    double least_over_ = 0;                         // the least load of the looks over_ counts
     int over_ = 0;                                  // looks in a row that were too much
     double room_since_ = -1;                        // since when the next step up would have fitted
     double rose_ = -1e9, wait_ = 3;
