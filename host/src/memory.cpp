@@ -86,7 +86,7 @@ u8* Memory::Translate(u32 address, u32 size) {
     switch (address >> 28) {
         case 0x0: case 0x2: case 0x3: {
             const u32 offset = address & 0x0FFFFFFFu;
-            if (offset < kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize) {
+            if (offset < kRdramSize && size <= kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize) {
                 if (!guarded_.empty()) Guarded(offset, size);
                 return ram_ + offset;
             }

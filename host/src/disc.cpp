@@ -81,6 +81,7 @@ bool Disc::Open(const std::string& path) {
     if (file_) std::fclose(file_);
     file_ = nullptr;
     memory_.clear();
+    next_virtual_ = 0;
     std::string image = path;
     if (image.size() > 4 && Upper(image.substr(image.size() - 4)) == ".CUE") {
         image = CueImage(path);
@@ -111,6 +112,7 @@ bool Disc::Open(const std::string& path) {
 
 void Disc::Use(std::vector<u8> image) {
     memory_ = std::move(image);
+    next_virtual_ = 0;
     size_ = memory_.size();
     DetectFormat();
     files_.clear();
@@ -134,7 +136,7 @@ bool Disc::IsCd() const {
 }
 
 bool Disc::ReadBytes(u64 offset, u64 length, u8* out) {
-    if (offset + length > size_) return false;
+    if (length > size_ || offset > size_ - length) return false;
     if (!memory_.empty()) {
         std::memcpy(out, memory_.data() + offset, size_t(length));
         return true;
@@ -206,6 +208,24 @@ bool Disc::ReadPattern(u32 lsn, u32 count, u32 pattern, u8* out) {
     return true;
 }
 
+/* Whether a file or directory of `size` bytes from `lsn` is on the disc (the image, and what is laid over it):
+   what a damaged image's directory says may be anything, and was asked for as memory. */
+bool Disc::Holds(u32 lsn, u32 size) const {
+    return u64(lsn) + (u64(size) + kSectorSize - 1) / kSectorSize <= std::max(sectors_, next_virtual_);
+}
+
+namespace {
+
+constexpr u32 kLargestDirectory = 16u << 20;        // (a directory record is 34 bytes or more: half a million files)
+
+/* The directory record at `at` of `size` bytes: its length, 0 where it is not a whole one. */
+u32 RecordLength(const u8* data, u64 at, u64 size) {
+    const u32 length = data[at];
+    return length < 34 || at + length > size || 33u + data[at + 32] > length ? 0 : length;
+}
+
+}  // namespace
+
 bool Disc::Find(const std::string& path, File* out) {
     // The primary volume descriptor, sector 16, holds the root directory's record.
     std::vector<u8> sector(kSectorSize);
@@ -221,16 +241,18 @@ bool Disc::Find(const std::string& path, File* out) {
         const std::string part = Bare(rest.substr(0, end));
         rest = end == std::string::npos ? "" : rest.substr(end);
         // Scan the directory's records for this part.
+        if (directory.size > kLargestDirectory || !Holds(directory.lsn, directory.size)) return false;
         const u32 sectors = (directory.size + kSectorSize - 1) / kSectorSize;
         std::vector<u8> data(size_t(sectors) * kSectorSize);
         if (!Read(directory.lsn, sectors, data.data())) return false;
         bool found = false;
         for (u32 at = 0; at < directory.size;) {
-            const u8 length = data[at];
-            if (length == 0) {                  // records never cross a sector boundary
+            if (data[at] == 0) {                // records never cross a sector boundary
                 at = (at / kSectorSize + 1) * kSectorSize;
                 continue;
             }
+            const u32 length = RecordLength(data.data(), at, data.size());
+            if (!length) return false;          // (damaged)
             const u8 name_length = data[at + 32];
             const std::string name(reinterpret_cast<const char*>(&data[at + 33]), name_length);
             if (name_length > 1 || (name_length == 1 && name[0] > 1)) {
@@ -250,8 +272,8 @@ bool Disc::Find(const std::string& path, File* out) {
 
 bool Disc::ReadFile(const std::string& path, std::vector<u8>* out) {
     File file;
-    if (!Find(path, &file)) return false;
-    out->assign(size_t(file.size + kSectorSize - 1) / kSectorSize * kSectorSize, 0);
+    if (!Find(path, &file) || !Holds(file.lsn, file.size)) return false;
+    out->assign((size_t(file.size) + kSectorSize - 1) / kSectorSize * kSectorSize, 0);
     if (!Read(file.lsn, u32(out->size() / kSectorSize), out->data())) return false;
     out->resize(file.size);
     return true;
@@ -375,14 +397,16 @@ bool Disc::PlaceFile(Overlaid& file) {
     std::vector<u8> sector(kSectorSize);
     if (!Read(16, 1, sector.data()) || sector[0] != 1 || std::memcmp(&sector[1], "CD001", 5) != 0) return false;
     Dir dir{Le32(&sector[156 + 2]), Le32(&sector[156 + 10]), 16, 156};
+    const auto whole = [&](const Dir& d) { return d.size && d.size <= kLargestDirectory && Holds(d.lsn, d.size); };
+    if (!whole(dir)) return false;
     // A record of `d` by name: its sector and offset.
     auto find = [&](const Dir& d, const std::string& name, u32* at_lsn, u32* at) {
         const u32 sectors = (d.size + kSectorSize - 1) / kSectorSize;
         for (u32 s = 0; s < sectors; ++s) {
             if (!Read(d.lsn + s, 1, sector.data())) return false;
             for (u32 o = 0; o < kSectorSize;) {
-                const u8 length = sector[o];
-                if (length == 0 || o + length > kSectorSize) break;
+                const u32 length = RecordLength(sector.data(), o, kSectorSize);
+                if (length == 0) break;
                 const u8 n = sector[o + 32];
                 const std::string got(reinterpret_cast<const char*>(&sector[o + 33]), n);
                 if ((n > 1 || (n == 1 && got[0] > 1)) && Bare(got) == Bare(name)) {
@@ -432,6 +456,7 @@ bool Disc::PlaceFile(Overlaid& file) {
             Read(at_lsn, 1, sector.data());
             if (!(sector[at + 25] & 2)) return false;           // a file of that name
             dir = Dir{Le32(&sector[at + 2]), Le32(&sector[at + 10]), at_lsn, at};
+            if (!whole(dir)) return false;
             continue;
         }
         // A new directory: "." and "..", then its record in this one.
