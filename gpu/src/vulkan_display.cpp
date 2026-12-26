@@ -72,7 +72,6 @@ public:
     std::atomic<double> fps_{0.0};
     std::chrono::steady_clock::time_point fps_since_{};
     std::uint64_t fps_presents_ = 0;
-    void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
     /* The overlay into the swapchain image (TRANSFER_DST) being made. */
     void DrawOverlay(VkImage target);
     /* The reticle into it, before the overlay (DrawReticle). */
@@ -252,7 +251,6 @@ private:
     // smoothed by fxaa.comp into post_out_ (its size), or brought down to the
     // shown size by downsample.comp (supersampling's) - which goes to the
     // window instead.
-    std::atomic<int> anti_aliasing_{int(AntiAliasing::kOff)};
     VkImage post_in_ = VK_NULL_HANDLE, post_out_ = VK_NULL_HANDLE;
     VkDeviceMemory post_in_memory_ = VK_NULL_HANDLE, post_out_memory_ = VK_NULL_HANDLE;
     VkImageView post_in_view_ = VK_NULL_HANDLE, post_out_view_ = VK_NULL_HANDLE;

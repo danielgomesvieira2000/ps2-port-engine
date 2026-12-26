@@ -162,6 +162,9 @@ public:
     static constexpr std::size_t kLabels = 8, kLabelPixels = 256 * 1024;
     virtual void SetLabels(std::vector<Label> labels) { (void)labels; }
     virtual std::uint32_t PixelWidth() const { return 0; }
+    /* What is shown beside the picture - overlay, reticle, shape, smoothing, the window's size - as a number: another one,
+       and the same picture must be shown again. 0: not known. */
+    virtual std::uint64_t Beside() const { return 0; }
     /* The mouse for a panel over the game (its own clicks: not the game's
        TakeMouse) - the pointer in the window's pixels, the buttons gone down
        and the wheel turned since the last call. */

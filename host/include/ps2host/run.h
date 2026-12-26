@@ -444,6 +444,8 @@ u64 FrameDue(u64 frame);
    FrameShown: the display's word for it, by the time it was due. */
 u64 FrameWasShown(u64 frame);
 void FrameShown(u64 due_ns, u64 shown_ns);
+/* The picture due then was the one on the screen already: not shown again, and not late. */
+void PictureLeftOut(u64 due_ns);
 /* How long the GS thread has worked, in all (microseconds). */
 u64 GsBusyMicroseconds();
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;

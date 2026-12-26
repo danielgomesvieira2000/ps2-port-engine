@@ -3899,8 +3899,30 @@ void GivePictureLabels(ps2gpu::Display& display, u32 fbp) {
     display.SetLabels(std::move(labels));
 }
 
+/* The picture shown last, that it is not copied, smoothed and shown again while nothing of it has changed: at FRAME RATE 30
+   each came up twice, and cost a weak chip a second time what the window's every pixel costs. The screen keeps what it has.
+   Shown again after three left out all the same (a window dragged out from behind another). PS2HOST_SHOW_AGAIN=1: always. */
+struct LastShown {
+    std::uint64_t image = 0, serial = 0, beside = 0;
+    u32 width = 0, height = 0;
+    int left_out = 0;
+} g_shown_picture;
+bool ShownAlready(ps2gpu::Display& display, std::uint64_t image, std::uint64_t serial, u32 width, u32 height) {
+    static const bool always = [] { const char* e = std::getenv("PS2HOST_SHOW_AGAIN"); return e && *e != '0'; }();
+    const LastShown now{image, serial, display.Beside(), width, height, 0};
+    LastShown& was = g_shown_picture;
+    if (!always && now.beside && !display.Vrr() && was.image == image && was.serial == serial && was.beside == now.beside &&
+        was.width == width && was.height == height && was.left_out < 3) {
+        ++was.left_out;
+        return true;
+    }
+    was = now;
+    return false;
+}
+
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     std::vector<u32> cover;
+    const LastShown before = std::exchange(g_shown_picture, {});     // (another picture below: this one forgotten)
     u32 cover_w = 0, cover_h = 0;
     if (MoviePicture(&cover, &cover_w, &cover_h)) {     // a port's movie at its own resolution
         display.Present(cover.data(), cover_w, cover_h);
@@ -3923,8 +3945,10 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
             // internal resolution.
             const u32 k = g_bridge->renderer->Scale();
             const u32 lines = std::min(gs::TheGs().ShownLines(), 448u);    // 224 in field mode
-            GivePictureLabels(display, fbp);
             PicturePart(fbp, k, lines, &w, &h);
+            g_shown_picture = before;
+            if (due_ns && ShownAlready(display, image, found->second.drawn_serial, w, h)) return PictureLeftOut(due_ns);
+            GivePictureLabels(display, fbp);
             if (due_ns) display.PresentImageAt(image, layout, w, h, due_ns);
             else display.PresentImage(image, layout, w, h);
             return;
