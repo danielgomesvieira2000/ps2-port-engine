@@ -58,6 +58,7 @@ static bool KeepRefresh(bool display_rate) {
 }
 #endif
 
+std::atomic<std::uint64_t> g_left_out_ns{0};      // PictureLeftOut's
 std::atomic<std::uint64_t> g_late_pictures{0};    // LatePictures
 
 namespace {
@@ -422,7 +423,9 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
             if (dropped) {
                 g_late_pictures.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if (last_shown && shown_ns - last_shown > BlankPeriodNs() * 3 / 2)
+                // (one left out, being the one shown already, was there on time)
+                const std::uint64_t there = std::max(last_shown, std::min(shown_ns, g_left_out_ns.load(std::memory_order_relaxed)));
+                if (last_shown && shown_ns - there > BlankPeriodNs() * 3 / 2)
                     g_late_pictures.fetch_add(1, std::memory_order_relaxed);
                 last_shown = shown_ns;
             }
@@ -1291,6 +1294,10 @@ bool WindowGpuBoosted() {
     return false;
 }
 
+void PictureLeftOut(std::uint64_t due_ns) {
+    g_left_out_ns.store(due_ns, std::memory_order_relaxed);
+    FrameShown(due_ns, due_ns);
+}
 std::uint64_t LatePictures() { return g_late_pictures.load(std::memory_order_relaxed); }
 
 float WindowRefreshRate() {

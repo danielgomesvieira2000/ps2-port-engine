@@ -447,6 +447,8 @@ u64 FrameDue(u64 frame);
    FrameShown: the display's word for it, by the time it was due. */
 u64 FrameWasShown(u64 frame);
 void FrameShown(u64 due_ns, u64 shown_ns);
+/* The picture due then was the one on the screen already: not shown again, and not late. */
+void PictureLeftOut(u64 due_ns);
 /* How long the GS thread has worked, in all (microseconds). */
 u64 GsBusyMicroseconds();
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;
@@ -654,6 +656,10 @@ void SendPictureLabels(u32 fbp, std::vector<PictureLabel> labels);
 /* ...those a number stands for, taken once (the GS thread's). */
 std::vector<PictureLabel> TakePictureLabels(u32 number);
 bool WindowPixelSize(u32* width, u32* height);
+/* The internal resolution is at least this many times the game's own, whatever the setting "resolution" is (1: the setting's
+   alone). A port's whose pictures have a size of their own (SendTargetPixels): what is drawn beside them - shadows - goes by
+   it still. */
+void SetGpuLeastScale(u32 scale);
 /* The size of the picture on the window, in the window's pixels (its shape PictureAspect's), times supersampling's factor;
    without a window PS2HOST_TEST_PICTURE's (2560x1440), a test's. False: not known. */
 bool ShownPixelSize(u32* width, u32* height);
@@ -663,6 +669,24 @@ bool ShownPixelSize(u32* width, u32* height);
 void SendTargetPixels(u32 fbp, u32 gs_width, u32 gs_height, u32 width, u32 height);
 /* ...and width x height pixels from its corner put into another at (x, y), pixel for pixel. Both `fbw` wide, in `psm`. */
 void SendTargetCopy(u32 from_fbp, u32 to_fbp, u32 fbw, u32 psm, u32 x, u32 y, u32 width, u32 height);
+/* A picture's world and its 2D: from SendWorldBegin on, in its turn among the drawing, what goes into the target at `fbp`
+   (its first gs_width x gs_height GS pixels a picture) is drawn at WorldScaleNow() hundredths of the target's pixels each
+   way, until SendWorldEnd stretches it over the target: what follows is at its own pixels again. The scale is the setting
+   "world_scale"'s - "auto": by the GPU's time (world_scale.h), 100 to 50 - and never less than the game's own pixels; at 100
+   the two do nothing. `cut`: the camera jumped here; `film`: a scene plays - there "auto" changes with a cut alone, unless
+   the pictures come late. */
+void SendWorldBegin(u32 fbp, u32 fbw, u32 psm, u32 gs_width, u32 gs_height, bool cut, bool film);
+void SendWorldEnd();
+/* The two as payloads (scene_2d.h), for a list of draws of the port's own. */
+std::vector<u32> WorldBeginWords(u32 fbp, u32 fbw, u32 psm, u32 gs_width, u32 gs_height, u32 zbp, bool cut, bool film);
+std::vector<u32> WorldEndWords();
+/* The GPU's speed measured, between frames, some rounds within two seconds or so (a GPU just woken is slow at first: the
+   fastest counts): asked for, and its nanoseconds for a pixel of a fixed work (GsRenderer::MeasurePixel) - 0 until it is
+   done, below 0: it cannot be. Any thread. */
+void AskGpuSpeed();
+double GpuSpeed();
+/* As the last picture had it (100: whole). Any thread. */
+int WorldScaleNow();
 bool TakePanelMouse(PanelMouseState* state);
 /* The PC settings for a game's own menu (a port's PC SETTINGS screen): each
    one's short name and value in capitals (RESOLUTION, 2X) and a line of help;

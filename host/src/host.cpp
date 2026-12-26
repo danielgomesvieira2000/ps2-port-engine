@@ -1009,7 +1009,10 @@ int Run(const Options& options) {
     }
     for (const auto& work : SettingsWork()) work();
     mixer::SettingsLoaded();                                    // (which mixer plays is one of them)
-    if (options.window) OpenWindow(L"PS2 port", 1280, 896);      // or the game's title (SetGameTitle)
+    int window_width = 1280, window_height = 896;
+    // (PS2HOST_TEST_PICTURE=<width>x<height>: a test's window, as large as the picture of a run without one)
+    if (const char* asked = std::getenv("PS2HOST_TEST_PICTURE")) std::sscanf(asked, "%dx%d", &window_width, &window_height);
+    if (options.window) OpenWindow(L"PS2 port", window_width, window_height);      // or the game's title (SetGameTitle)
     iop::SetTrace(options.iop_trace);
     gs::TheGs().trace = options.gs_trace;
     SetGsTraceFrame(options.gs_trace_frame);

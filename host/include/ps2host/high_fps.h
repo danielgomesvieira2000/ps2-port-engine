@@ -174,6 +174,9 @@ double HighFpsDrawnUsually();
    steps and its pictures here. */
 void SpeedStep();
 void SpeedPicture();
+/* The pictures counted so far, and how many a second are asked for: FRAME RATE's, or the game's own. Any thread. */
+std::uint64_t SpeedPictures();
+double SpeedRate();
 /* A test's slow PC: PS2HOST_TEST_SLOW=WHERE:MS[,MS2,N] - each picture held up
    MS more (every Nth MS2), "ee" in the game's thread, "gs" in the drawing's.
    Called there with its name; nothing without the switch or in virtual time. */

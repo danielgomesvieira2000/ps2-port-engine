@@ -47,6 +47,7 @@ int VkLegacyForced() {
 
 std::uint32_t VkInstanceVersion() { return VkLegacyForced() ? VK_API_VERSION_1_2 : VK_API_VERSION_1_3; }
 
+/* PS2HOST_GPU=<part of its name> picks the GPU, as on Direct3D 11 (a test's): "intel", "4070". */
 int VkDeviceScore(const VkPhysicalDeviceProperties& p) {
     int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
     if (const char* want = std::getenv("PS2HOST_GPU")) {
@@ -129,6 +130,7 @@ void VkDeviceSetup::Fill(VkPhysicalDevice gpu, VkPath path, bool baked) {
     features.features.samplerAnisotropy = supported.samplerAnisotropy;           // texture packs' samplers
     features.features.shaderCullDistance = supported.shaderCullDistance;         // gs_mesh.vert's guard band (ADC)
     features.features.shaderClipDistance = supported.shaderClipDistance;         // ...its enhanced draws' clipping
+    if (std::getenv("PS2HOST_GPU_PIXELS")) features.features.pipelineStatisticsQuery = supported.pipelineStatisticsQuery;   // (a measure)
     features.features.robustBufferAccess = supported.robustBufferAccess;         // a read past a buffer's end: 0s,
                                                                                  // not the device lost (a frozen game)
     if (path == kVk13) {

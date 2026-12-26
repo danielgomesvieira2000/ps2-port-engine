@@ -16,6 +16,8 @@ namespace ps2host {
 /* Reads the settings from `path` (none yet is no error) and keeps it as the
    file later changes go to. */
 void LoadSettings(const std::string& path);
+/* Whether LoadSettings found none: the first start. */
+bool SettingsWereNew();
 /* Where they are kept ("" before LoadSettings). */
 const std::string& SettingsPath();
 

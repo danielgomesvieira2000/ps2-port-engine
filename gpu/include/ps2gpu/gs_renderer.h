@@ -288,6 +288,22 @@ public:
         std::uint32_t x = 0, y = 0, width = 0, height = 0;
     };
     virtual void CopyTarget(const TargetCopy& copy) { (void)copy; }
+    /* A picture's world at fewer pixels than its 2D: from BeginWorld on what is drawn into the target at FBP - and the depth
+       buffer with it - is in an image of its own, its first gs_width by gs_height GS pixels width by height of it; EndWorld
+       puts that over the target, stretched to the target's own pixels (a cubic kept within its neighbours: no softer than it
+       must be, no rings), and what follows is drawn there. Nothing happens where it would be no smaller. `sharpness`: the
+       cubic's (0.5 Catmull and Rom's, more is sharper), 0 plain bilinear. */
+    struct World {
+        std::uint32_t fbp = 0, fbw = 0, psm = 0, target_width = 0, target_height = 0;      // (the target as it was made)
+        std::uint32_t gs_width = 0, gs_height = 0, width = 0, height = 0;
+        std::uint32_t zbp = 0;                  // (the depth buffer drawn with: the target's own is empty after EndWorld)
+        float sharpness = 0.5f;
+    };
+    virtual void BeginWorld(const World& world) { (void)world; }
+    virtual void EndWorld() {}
+    /* How fast this GPU is: the nanoseconds it takes for a pixel of a fixed piece of work (EndWorld's stretching, 1920 by 1080
+       pixels of it several times over). Waits for the GPU, some milliseconds on a weak one; 0 where it keeps no time. */
+    virtual double MeasurePixel() { return 0; }
     /* A texture, RGBA in memory (alpha as the GS has it, 0x80 is 1.0), rows
        top-down. Replaces what the key named. */
     virtual void UploadTexture(std::uint64_t key, const std::uint32_t* pixels, std::uint32_t width,
@@ -534,6 +550,10 @@ std::string RendererCounters();
 std::uint64_t GpuBusyNanoseconds();
 /* PS2HOST_GPU_PROFILE: the GPU's time since the last call, by what it did. */
 std::string GpuProfileReport();
+/* PS2HOST_GPU_REPORT=<from>-<to>[/<blanks a picture, 2>] (the bridge's): the GPU's time for a picture over those frames, by part with
+   PS2HOST_GPU_PROFILE and PS2HOST_RENDER_CENSUS=time, pixels with PS2HOST_GPU_PIXELS, the display's own work, the targets.
+   `begin`: counted from here on. The parts are timed at each draw, which slows a GPU: the whole is right without PROFILE. */
+std::string GpuReport(double pictures, bool begin);
 
 }  // namespace ps2gpu
 

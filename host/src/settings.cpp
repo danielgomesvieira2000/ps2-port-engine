@@ -67,13 +67,19 @@ bool Damaged(const std::string& text) { return text.empty() || text.find('\0') !
 
 }  // namespace
 
+namespace {
+bool g_new = false;
+}
+bool SettingsWereNew() { return g_new; }
+
 void LoadSettings(const std::string& path) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_path = path;
     g_values.clear();
     g_file.clear();
     std::string text, before;
-    g_damaged = Text(path, &text) && Damaged(text);
+    g_new = !Text(path, &text);
+    g_damaged = !g_new && Damaged(text);
     if (g_damaged) {
         const bool other = Text(Backup(), &before) && !Damaged(before);
         std::fprintf(stderr, "[settings] %s is damaged: %s\n", path.c_str(),

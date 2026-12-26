@@ -47,6 +47,8 @@
 #include <iterator>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <future>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -109,6 +111,11 @@
 #include "d3d_gs_frag_single_lit_hlsl.h"
 #include "d3d_gs_frag_blend_lit_hlsl.h"
 #include "d3d_gs_frag_uint_lit_hlsl.h"
+#include "d3d_gs_mesh_fused_vert_dxbc.h"
+#include "d3d_gs_mesh_chars_fused_vert_dxbc.h"
+#include "d3d_gs_mesh_rw_fused_vert_dxbc.h"
+#include "d3d_gs_mesh_enh_fused_vert_dxbc.h"
+#include "d3d_gs_mesh_chars_enh_fused_vert_dxbc.h"
 #include "d3d_date_vert_dxbc.h"
 #include "d3d_date_frag_dxbc.h"
 #include "d3d_depth_load_frag_dxbc.h"
@@ -152,6 +159,8 @@
 #include "d3d_effects_14_dxbc.h"
 #include "effects_15.h"
 #include "d3d_effects_15_dxbc.h"
+#include "effects_16.h"
+#include "d3d_effects_16_dxbc.h"
 
 namespace ps2gpu {
 namespace d3d11 {
@@ -229,6 +238,9 @@ struct Sampler {
     ID3D11SamplerState* state = nullptr;
 };
 
+struct Slot;
+std::vector<Slot> Reflect(const void* dxbc, std::size_t bytes);
+
 struct Descriptor {
     gfx::Binding type = gfx::Binding::kSampledImage;
     View* view = nullptr;
@@ -271,7 +283,7 @@ struct Variant {
     std::vector<std::uint8_t> dxbc;
 };
 std::mutex g_variants_lock;
-std::map<std::pair<const char*, std::uint32_t>, std::shared_ptr<Variant>> g_variants;
+std::map<std::tuple<const char*, std::uint32_t, bool>, std::shared_ptr<Variant>> g_variants;
 
 std::filesystem::path VariantDir() {
     std::filesystem::path dir = PipelineCacheDir();
@@ -295,16 +307,17 @@ bool WholeDxbc(const std::vector<std::uint8_t>& code) {
     return size == code.size();
 }
 
-std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value) {
+std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value, bool tags) {
     {
         std::lock_guard<std::mutex> hold(g_variants_lock);
-        auto found = g_variants.find({hlsl, value});
+        auto found = g_variants.find({hlsl, value, tags});
         if (found != g_variants.end()) return found->second;
     }
     auto v = std::make_shared<Variant>();
     const std::size_t length = std::strlen(hlsl);
     char name[64];
-    std::snprintf(name, sizeof name, "%016llx_%08x.dxbc", static_cast<unsigned long long>(Fnv(hlsl, length)), value);
+    std::snprintf(name, sizeof name, "%016llx_%08x%s.dxbc", static_cast<unsigned long long>(Fnv(hlsl, length)), value,
+                  tags ? "" : "_plain");
     const std::filesystem::path file = VariantDir() / name;
     if (std::ifstream in{file, std::ios::binary}) v->dxbc.assign(std::istreambuf_iterator<char>(in), {});
     if (!v->dxbc.empty() && !WholeDxbc(v->dxbc)) {
@@ -314,7 +327,9 @@ std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value) {
     if (v->dxbc.empty()) {
         char define[32];
         std::snprintf(define, sizeof define, "%uu", value);
-        const D3D_SHADER_MACRO macros[] = {{"SPIRV_CROSS_CONSTANT_ID_0", define}, {nullptr, nullptr}};
+        const D3D_SHADER_MACRO macros[] = {{"SPIRV_CROSS_CONSTANT_ID_0", define},
+                                           {"SPIRV_CROSS_CONSTANT_ID_1", tags ? "1u" : "0u"},
+                                           {nullptr, nullptr}};
         ID3DBlob* code = nullptr;
         ID3DBlob* errors = nullptr;
         if (SUCCEEDED(D3DCompile(hlsl, length, "gs.frag", macros, nullptr, "main", "ps_5_0",
@@ -323,13 +338,116 @@ std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value) {
             v->dxbc.assign(bytes, bytes + code->GetBufferSize());
             PutWhole(file, v->dxbc.data(), v->dxbc.size());
         } else {
+            if (errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
             Unsupported("a specialisation of gs.frag that fxc did not compile (the whole shader draws)");
         }
         Release(code);
         Release(errors);
     }
     std::lock_guard<std::mutex> hold(g_variants_lock);
-    return g_variants.emplace(std::make_pair(hlsl, value), v).first->second;
+    return g_variants.emplace(std::make_tuple(hlsl, value, tags), v).first->second;
+}
+
+/* Whether a vertex shader's mad is a fused multiply-add here. Direct3D 11 leaves it to the GPU (either rounding is
+   allowed), and the native meshes' vertex shaders need a product's exact error (gs_mesh_common.glsl): by one mad where it
+   is fused, else by Dekker's splitting, several times the work. Tried once on the device: products of 1,024 pairs, each
+   one's error drawn as a point and compared with the processor's fma. */
+const char kFusedProbe[] = R"(
+cbuffer Bits : register(b0) { uint4 k; };
+struct Out { float4 at : SV_Position; nointerpolation uint bits : TEXCOORD0; };
+Out vs_main(uint id : SV_VertexID) {
+    const uint ha = (id + 1) * k.x, hb = (id + 1) * k.y;
+    const float a = asfloat((ha & 0x807FFFFF) | (112 + (ha >> 23) % 30) << 23), b = asfloat((hb & 0x807FFFFF) | (112 + (hb >> 23) % 30) << 23);
+    precise float r = a * b;
+    precise float e = mad(a, b, -r);
+    Out o;
+    o.at = float4((id + 0.5) / 512.0 - 1.0, 0, 0, 1);
+    o.bits = asuint(e);
+    return o;
+}
+uint ps_main(Out i) : SV_Target { return i.bits; }
+)";
+constexpr UINT kProbes = 1024;
+
+template <typename T>
+struct Held {                               // (released as it goes)
+    T* p = nullptr;
+    ~Held() { if (p) p->Release(); }
+};
+
+bool ProbeFused() {
+    ID3D11Device* dev = g_gpu->device;
+    ID3D11DeviceContext* c = g_gpu->context;
+    Held<ID3DBlob> vs_code, ps_code;
+    Held<ID3D11VertexShader> vs;
+    Held<ID3D11PixelShader> ps;
+    Held<ID3D11Buffer> bits;
+    Held<ID3D11Texture2D> target, staging;
+    Held<ID3D11RenderTargetView> view;
+    const std::uint32_t k[4] = {0x9E3779B1u, 0x85EBCA77u, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{k, 0, 0};
+    const D3D11_BUFFER_DESC bd{sizeof k, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kProbes;
+    td.Height = td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32_UINT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.BindFlags = 0;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    constexpr UINT kBest = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    if (FAILED(D3DCompile(kFusedProbe, sizeof kFusedProbe - 1, "fused", nullptr, nullptr, "vs_main", "vs_5_0", kBest, 0, &vs_code.p, nullptr)) ||
+        FAILED(D3DCompile(kFusedProbe, sizeof kFusedProbe - 1, "fused", nullptr, nullptr, "ps_main", "ps_5_0", kBest, 0, &ps_code.p, nullptr)) ||
+        FAILED(dev->CreateVertexShader(vs_code.p->GetBufferPointer(), vs_code.p->GetBufferSize(), nullptr, &vs.p)) ||
+        FAILED(dev->CreatePixelShader(ps_code.p->GetBufferPointer(), ps_code.p->GetBufferSize(), nullptr, &ps.p)) ||
+        FAILED(dev->CreateBuffer(&bd, &data, &bits.p)) || FAILED(dev->CreateTexture2D(&td, nullptr, &target.p)) ||
+        FAILED(dev->CreateTexture2D(&sd, nullptr, &staging.p)) ||
+        FAILED(dev->CreateRenderTargetView(target.p, nullptr, &view.p)))
+        return false;
+    const float clear[4] = {};
+    const D3D11_VIEWPORT vp{0, 0, float(kProbes), 1, 0, 1};
+    c->ClearState();
+    c->ClearRenderTargetView(view.p, clear);
+    c->OMSetRenderTargets(1, &view.p, nullptr);
+    c->RSSetViewports(1, &vp);
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c->VSSetShader(vs.p, nullptr, 0);
+    c->VSSetConstantBuffers(0, 1, &bits.p);
+    c->PSSetShader(ps.p, nullptr, 0);
+    c->Draw(kProbes, 0);
+    c->ClearState();
+    c->CopyResource(staging.p, target.p);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(c->Map(staging.p, 0, D3D11_MAP_READ, 0, &m))) return false;
+    bool fused = true;
+    for (UINT id = 0; id < kProbes && fused; ++id) {
+        const auto value = [](std::uint32_t h) {
+            const std::uint32_t w = (h & 0x807FFFFFu) | (112 + (h >> 23) % 30) << 23;
+            float f;
+            std::memcpy(&f, &w, 4);
+            return f;
+        };
+        const float a = value((id + 1) * k[0]), b = value((id + 1) * k[1]);
+        const volatile float r = a * b;
+        const float e = std::fma(a, b, -r);
+        float drawn;
+        std::memcpy(&drawn, static_cast<const std::uint8_t*>(m.pData) + id * 4, 4);
+        fused = drawn == e;                 // (a zero's sign aside)
+    }
+    c->Unmap(staging.p, 0);
+    return fused;
+}
+/* (Asked as the renderer's shaders are made: on its thread, before anything is drawn.) */
+bool Fused() {
+    static const bool fused = [] {
+        std::lock_guard<std::mutex> hold(g_gpu->context_lock);
+        const char* e = std::getenv("PS2HOST_D3D11_FUSED");             // (0, 1: to compare)
+        const bool found = ProbeFused();
+        std::fprintf(stderr, "[d3d11] a vertex shader's multiply-add is %s%s\n", found ? "fused" : "not fused", e ? " (PS2HOST_D3D11_FUSED set)" : "");
+        return e && *e ? *e == '1' : found;
+    }();
+    return fused;
 }
 
 /* A shader's resources by register, from its reflection. */
@@ -339,6 +457,28 @@ struct Slot {
     bool uint_uav = false;                  // a typed UAV of uints (the words view)
 };
 
+/* A pixel shader and what it reads, by register. */
+struct MadeShader {
+    ID3D11PixelShader* shader = nullptr;
+    std::vector<Slot> slots;
+};
+MadeShader MakePixelShader(const void* code, std::size_t bytes) {
+    MadeShader made;
+    if (FAILED(g_gpu->device->CreatePixelShader(code, bytes, nullptr, &made.shader))) made.shader = nullptr;
+    else made.slots = Reflect(code, bytes);
+    return made;
+}
+/* The whole gs.frag, one for all pipelines (490 KB for the driver to compile): what draws until a variant is there. */
+std::mutex g_whole_shaders_lock;
+std::map<const void*, MadeShader> g_whole_shaders;
+MadeShader WholeShader(const void* code, std::size_t bytes) {
+    std::lock_guard<std::mutex> hold(g_whole_shaders_lock);
+    auto found = g_whole_shaders.find(code);
+    if (found == g_whole_shaders.end()) found = g_whole_shaders.emplace(code, MakePixelShader(code, bytes)).first;
+    if (found->second.shader) found->second.shader->AddRef();
+    return found->second;
+}
+
 struct Pipeline {
     bool compute = false;
     ID3D11ComputeShader* cs = nullptr;
@@ -347,6 +487,14 @@ struct Pipeline {
     ID3D11InputLayout* layout = nullptr;
     ID3D11BlendState* blend = nullptr;
     std::vector<Slot> vs_slots, ps_slots, cs_slots;
+    /* gs.frag without a game's tags (its kTags 0), for the draws whose blend_ops carry none; `ps` is then the whole
+       shader until a draw with a tag asked for the variant with them (Tagged). Null: `ps` draws everything. */
+    ID3D11PixelShader* plain = nullptr;
+    std::vector<Slot> plain_slots;
+    const char* hlsl = nullptr;
+    std::uint32_t features = 0;
+    bool tagged_asked = false;
+    std::future<MadeShader> tagged;
     std::uint32_t strides[4] = {};
     // Depth and stencil as made, or the command list's (dynamic:
     // GraphicsDesc::set_depth_stencil).
@@ -570,19 +718,22 @@ struct KnownShader {
     std::size_t spirv_bytes;
     const void* dxbc;
     std::size_t dxbc_bytes;
+    const void* fused = nullptr;            // the same for a GPU whose mad is fused (Fused): the same results, less work
+    std::size_t fused_bytes = 0;
 };
 
 #define PS2GPU_SHADER(spv, hlsl) {spv, sizeof spv, hlsl, sizeof hlsl}
+#define PS2GPU_SHADER_FUSED(spv, hlsl, with) {spv, sizeof spv, hlsl, sizeof hlsl, with, sizeof with}
 const KnownShader kShaders[] = {
     // (the native meshes': the renderer's modules, their DXBC made without fused multiply-adds)
-    PS2GPU_SHADER(spirv_gs_mesh_clip_vert, dxbc_d3d_gs_mesh_vert),
+    PS2GPU_SHADER_FUSED(spirv_gs_mesh_clip_vert, dxbc_d3d_gs_mesh_vert, dxbc_d3d_gs_mesh_fused_vert),
     PS2GPU_SHADER(spirv_gs_mesh_gen_clip_vert, dxbc_d3d_gs_mesh_gen_vert),     // (PS2HOST_MESH_GENERATED)
     PS2GPU_SHADER(spirv_gs_mesh_chars_gen_vert, dxbc_d3d_gs_mesh_chars_gen_vert),
-    PS2GPU_SHADER(spirv_gs_mesh_chars_vert, dxbc_d3d_gs_mesh_chars_vert),
-    PS2GPU_SHADER(spirv_gs_mesh_rw_nofma_vert, dxbc_d3d_gs_mesh_rw_vert),
+    PS2GPU_SHADER_FUSED(spirv_gs_mesh_chars_vert, dxbc_d3d_gs_mesh_chars_vert, dxbc_d3d_gs_mesh_chars_fused_vert),
+    PS2GPU_SHADER_FUSED(spirv_gs_mesh_rw_nofma_vert, dxbc_d3d_gs_mesh_rw_vert, dxbc_d3d_gs_mesh_rw_fused_vert),
     PS2GPU_SHADER(spirv_gs_mesh_rw_gen_nofma_vert, dxbc_d3d_gs_mesh_rw_gen_vert),     // (PS2HOST_MESH_GENERATED)
-    PS2GPU_SHADER(spirv_gs_mesh_enh_vert, dxbc_d3d_gs_mesh_enh_vert),
-    PS2GPU_SHADER(spirv_gs_mesh_chars_enh_vert, dxbc_d3d_gs_mesh_chars_enh_vert),
+    PS2GPU_SHADER_FUSED(spirv_gs_mesh_enh_vert, dxbc_d3d_gs_mesh_enh_vert, dxbc_d3d_gs_mesh_enh_fused_vert),
+    PS2GPU_SHADER_FUSED(spirv_gs_mesh_chars_enh_vert, dxbc_d3d_gs_mesh_chars_enh_vert, dxbc_d3d_gs_mesh_chars_enh_fused_vert),
     PS2GPU_SHADER(spirv_gs_frag_lit, dxbc_d3d_gs_frag_lit),
     PS2GPU_SHADER(spirv_gs_frag_single_lit, dxbc_d3d_gs_frag_single_lit),
     PS2GPU_SHADER(spirv_gs_frag_blend_lit, dxbc_d3d_gs_frag_blend_lit),
@@ -616,8 +767,10 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_effects_13, dxbc_d3d_effects_13),
     PS2GPU_SHADER(spirv_effects_14, dxbc_d3d_effects_14),
     PS2GPU_SHADER(spirv_effects_15, dxbc_d3d_effects_15),
+    PS2GPU_SHADER(spirv_effects_16, dxbc_d3d_effects_16),
 };
 #undef PS2GPU_SHADER
+#undef PS2GPU_SHADER_FUSED
 
 std::vector<Slot> Reflect(const void* dxbc, std::size_t bytes) {
     std::vector<Slot> slots;
@@ -954,6 +1107,7 @@ struct Exec {
     UINT ib_bound_offset = ~0u;
     DescriptorSet* stage_sets[4] = {};      // the graphics stages' resources as bound from these
     Pipeline* stage_pipeline = nullptr;
+    ID3D11PixelShader* ps_applied = nullptr;
     std::uint64_t stage_version = 0;
     ID3D11DepthStencilState* depth_bound = nullptr;
     UINT reference_bound = ~0u;
@@ -1190,6 +1344,29 @@ ID3D11DepthStencilState* DepthState(const Exec& x, const Pipeline& p) {
     return state;
 }
 
+constexpr std::size_t kBlendOpsAt = 120;    // gs.frag's Params: blend_ops
+constexpr std::uint32_t kTagBits = 1u << 19 | 1u << 21 | 1u << 27;      // (what gs.frag asks Told for)
+
+/* The variant with the tags, for a pipeline a tagged draw came to: compiled aside (the whole shader draws meanwhile),
+   or at once in a scripted run, whose pictures must not hang on when. */
+void Tagged(Pipeline* p) {
+    if (!p->tagged_asked) {
+        p->tagged_asked = true;
+        const auto how = PipelineCacheDir().empty() ? std::launch::deferred : std::launch::async;
+        p->tagged = std::async(how, [hlsl = p->hlsl, features = p->features] {
+            const std::shared_ptr<Variant> v = Specialised(hlsl, features, true);
+            return v->dxbc.empty() ? MadeShader{} : MakePixelShader(v->dxbc.data(), v->dxbc.size());
+        });
+        if (how == std::launch::deferred) p->tagged.wait();
+    }
+    if (!p->tagged.valid() || p->tagged.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    MadeShader made = p->tagged.get();
+    if (!made.shader) return;               // (none: the whole one goes on)
+    Release(p->ps);
+    p->ps = made.shader;
+    p->ps_slots = std::move(made.slots);
+}
+
 void ApplyGraphics(Exec& x) {
     Pipeline* p = x.graphics;
     ID3D11DeviceContext* c = g_gpu->context;
@@ -1198,11 +1375,21 @@ void ApplyGraphics(Exec& x) {
         c->OMSetRenderTargets(rtv ? 1 : 0, rtv ? &rtv : nullptr, x.dsv);
         x.colour_uint = p->logic;
     }
+    // The pixel shader by this draw's own bits.
+    std::uint32_t blend_ops;
+    std::memcpy(&blend_ops, x.push[0] + kBlendOpsAt, 4);
+    const bool plain = p->plain && !(blend_ops & kTagBits);
+    if (p->plain && !plain) Tagged(p);
+    ID3D11PixelShader* const ps = plain ? p->plain : p->ps;
+    if (x.applied != p || x.ps_applied != ps) {
+        c->PSSetShader(ps, nullptr, 0);
+        if (x.ps_applied != ps) x.stage_pipeline = nullptr;     // (its resources' registers its own)
+        x.ps_applied = ps;
+    }
     if (x.applied != p) {
         c->IASetInputLayout(p->layout);
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c->VSSetShader(p->vs, nullptr, 0);
-        c->PSSetShader(p->ps, nullptr, 0);
         const float factor[4] = {0, 0, 0, 0};
         c->OMSetBlendState(p->blend, factor, 0xFFFFFFFFu);
         c->RSSetState(g_gpu->scissored);
@@ -1215,8 +1402,6 @@ void ApplyGraphics(Exec& x) {
         x.depth_bound = depth;
         x.reference_bound = reference;
     }
-    PushConstants(x, false);
-    if (x.dynamic_at != x.dynamic_bound) BindDynamic(x);       // (cheap: a native draw changes it, others do not)
     const std::uint64_t version = g_descriptor_version.load(std::memory_order_relaxed);
     // The stages' resources, unless bound from the same sets, unwritten
     // since, for this pipeline (anything binding an output - a pass, a
@@ -1229,10 +1414,12 @@ void ApplyGraphics(Exec& x) {
         BindStage(x.sets[0], p->vs_slots,
                   [&](UINT reg, ID3D11ShaderResourceView* v) { c->VSSetShaderResources(reg, 1, &v); },
                   [&](UINT reg, ID3D11SamplerState* s) { c->VSSetSamplers(reg, 1, &s); }, nullptr, nullptr);
-        BindStage(x.sets[0], p->ps_slots,
+        BindStage(x.sets[0], plain ? p->plain_slots : p->ps_slots,
                   [&](UINT reg, ID3D11ShaderResourceView* v) { c->PSSetShaderResources(reg, 1, &v); },
                   [&](UINT reg, ID3D11SamplerState* s) { c->PSSetSamplers(reg, 1, &s); }, nullptr, nullptr);
     }
+    PushConstants(x, false);
+    if (x.dynamic_at != x.dynamic_bound) BindDynamic(x);       // (cheap: a native draw changes it, others do not)
     if (std::memcmp(&x.viewport, &x.viewport_bound, sizeof x.viewport) != 0) {
         c->RSSetViewports(1, &x.viewport);
         x.viewport_bound = x.viewport;
@@ -2139,21 +2326,28 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
         const std::uint32_t features = desc.fragment_constant ? *desc.fragment_constant : 0xFFFFFFFFu;
         std::shared_ptr<Variant> variant;
         static const bool whole = std::getenv("PS2HOST_D3D11_WHOLE_SHADER") != nullptr;    // (to compare)
+        static const bool tagged_all = std::getenv("PS2HOST_D3D11_TAGGED") != nullptr;      // (to compare)
         if (hlsl && features != 0xFFFFFFFFu && !whole) {
-            variant = Specialised(hlsl, features);
-            if (!variant->dxbc.empty()) {
+            variant = Specialised(hlsl, features, tagged_all);
+            if (!variant->dxbc.empty() && !tagged_all) {
+                MadeShader made = MakePixelShader(variant->dxbc.data(), variant->dxbc.size());
+                p->plain = made.shader;             // (none, the kept one damaged: the whole shader draws)
+                p->plain_slots = std::move(made.slots);
+                p->hlsl = hlsl;
+                p->features = features;
+            } else if (!variant->dxbc.empty()) {
                 code = variant->dxbc.data();
                 bytes = variant->dxbc.size();
             }
         }
-        HRESULT made = dev->CreatePixelShader(code, bytes, nullptr, &p->ps);
-        if (FAILED(made) && variant && code == variant->dxbc.data()) {      // (the kept one damaged: the whole shader draws)
-            code = p->logic ? ps->uint_dxbc : ps->dxbc;
-            bytes = p->logic ? ps->uint_dxbc_bytes : ps->dxbc_bytes;
-            made = dev->CreatePixelShader(code, bytes, nullptr, &p->ps);
-        }
-        if (FAILED(made)) return false;
-        p->ps_slots = Reflect(code, bytes);
+        const void* const all = p->logic ? ps->uint_dxbc : ps->dxbc;
+        const std::size_t all_bytes = p->logic ? ps->uint_dxbc_bytes : ps->dxbc_bytes;
+        MadeShader made;
+        if (code != all) made = MakePixelShader(code, bytes);
+        if (!made.shader) made = hlsl ? WholeShader(all, all_bytes) : MakePixelShader(all, all_bytes);     // (a kept one damaged: too)
+        if (!made.shader) return false;
+        p->ps = made.shader;
+        p->ps_slots = std::move(made.slots);
     }
     // The vertex input: location n is TEXCOORDn (SPIRV-Cross's naming).
     if (desc.vertex_field_count) {
@@ -2218,9 +2412,14 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
 }
 
 void DestroyPipelineObjects(Pipeline* p) {
+    if (p->tagged.valid()) {                // (asked for, never drawn with)
+        MadeShader made = p->tagged.get();
+        Release(made.shader);
+    }
     Release(p->cs);
     Release(p->vs);
     Release(p->ps);
+    Release(p->plain);
     Release(p->layout);
     Release(p->blend);
 }
@@ -2260,6 +2459,9 @@ public:
         }
         for (QueryPool* p : {&timestamps_, &profile_})
             for (ID3D11Query*& q : p->queries) Release(q);
+        std::lock_guard<std::mutex> whole(g_whole_shaders_lock);
+        for (auto& [code, made] : g_whole_shaders) Release(made.shader);
+        g_whole_shaders.clear();
     }
 
     gfx::Made MakeImage(const gfx::ImageDesc& desc, gfx::Image* made) override {
@@ -2369,6 +2571,7 @@ public:
             if (k.spirv_bytes == bytes && Fnv(k.spirv, k.spirv_bytes) == hash) {
                 m->dxbc = k.dxbc;
                 m->dxbc_bytes = k.dxbc_bytes;
+                if (k.fused && Fused()) m->dxbc = k.fused, m->dxbc_bytes = k.fused_bytes;
                 if (k.dxbc == dxbc_d3d_gs_frag || k.dxbc == dxbc_d3d_gs_frag_single) {
                     m->uint_dxbc = dxbc_d3d_gs_frag_uint;
                     m->uint_dxbc_bytes = sizeof dxbc_d3d_gs_frag_uint;

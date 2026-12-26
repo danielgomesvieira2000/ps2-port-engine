@@ -92,6 +92,9 @@ int main(int argc, char** argv) {
             hlsl.insert(at == std::string::npos ? 0 : at,
                         "cbuffer PS2GPU_Dynamic : register(b12)\n{\n    uint _ps2gpu_dynamic : packoffset(c0.x);\n};\n\n");
         }
+        // A fused multiply-add's result as `precise` as the shader has it (SPIRV-Cross keeps that for the plain operations,
+        // not for mad): the native meshes' exact errors, which the compiler may otherwise work out another way.
+        hlsl = std::regex_replace(hlsl, std::regex("(\\n\\s*)(float[234]? \\w+ = mad\\()"), "$1precise $2");
         std::ofstream out(argv[2], std::ios::binary);
         out << hlsl;
         if (!out) return 1;

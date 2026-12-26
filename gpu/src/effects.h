@@ -31,8 +31,19 @@ public:
         std::uint32_t pw = 0, ph = 0, scale = 1;
         gfx::View depth_view = nullptr;
         gfx::View stencil_view = nullptr;    // the depth buffer's stencil (bit 2: paint)
+        gfx::Rect area{};                    // the effect's rectangle in image pixels, of a target with a size of its own
     };
     void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target);
+    /* The first from_w by from_h pixels of `from` stretched over the first w by h of `to` (GsRenderer::EndWorld); both in
+       kStorage, storage-capable. */
+    void Stretch(gfx::Commands* cmd, gfx::View from, std::uint32_t from_w, std::uint32_t from_h, gfx::View to,
+                 std::uint32_t w, std::uint32_t h, float sharpness);
+    /* The scratch images of a view of this size: gone (the work that used them done). */
+    void ForgetSize(std::uint32_t w, std::uint32_t h);
+    /* Descriptor sets are made as images come and are not given back one by one: true, they are nearly used up, and Renew -
+       the device idle - makes room. */
+    bool Full() const { return made_ >= 960; }
+    void Renew();
     /* Drops every scratch image and descriptor set (the device idle: a new
        internal resolution). */
     void Forget();
@@ -56,7 +67,7 @@ private:
         bool made = false;
     };
     enum Pass { kTint, kAo, kAoBlurX, kAoBlurY, kAoApply, kBlur, kCopy, kBloomDown, kBloomUp, kBloomApply, kGrade,
-                kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kPasses };
+                kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kPasses };
     struct Push {
         std::int32_t rect[4];
         std::int32_t size[4];
@@ -86,6 +97,7 @@ private:
     Scratch scene_;                         // the scene's depth (SceneDepth)
     std::map<std::uint64_t, Set> sets_;     // by w << 32 | h
     std::map<std::array<gfx::View, 6>, gfx::Set> descriptors_;
+    std::uint32_t made_ = 0;                // descriptor sets of the pool's 1024
     std::uint32_t frame_ = 0;
 };
 

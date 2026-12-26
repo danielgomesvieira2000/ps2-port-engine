@@ -816,6 +816,17 @@ void SendTargetCopy(u32 from_fbp, u32 to_fbp, u32 fbw, u32 psm, u32 x, u32 y, u3
     });
 }
 
+std::vector<u32> WorldBeginWords(u32 fbp, u32 fbw, u32 psm, u32 gs_width, u32 gs_height, u32 zbp, bool cut, bool film) {
+    return {scene::kPayloadTargets, 2, fbp, fbw, psm, gs_width, gs_height, (cut ? 1u : 0u) | (film ? 2u : 0u), zbp};
+}
+std::vector<u32> WorldEndWords() { return {scene::kPayloadTargets, 3}; }
+void SendWorldBegin(u32 fbp, u32 fbw, u32 psm, u32 gs_width, u32 gs_height, u32 zbp, bool cut, bool film) {
+    Vif1Run([words = WorldBeginWords(fbp, fbw, psm, gs_width, gs_height, zbp, cut, film)] { GsNative(words.data(), u32(words.size())); });
+}
+void SendWorldEnd() {
+    Vif1Run([words = WorldEndWords()] { GsNative(words.data(), u32(words.size())); });
+}
+
 std::vector<PictureLabel> TakePictureLabels(u32 number) {
     std::lock_guard<std::mutex> hold(g_labels_lock);
     const auto found = g_labels.find(number);

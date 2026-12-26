@@ -28,6 +28,7 @@
 #include "ps2host/host.h"
 #include "ps2host/hud.h"
 #include "ps2host/libnet.h"
+#include "ps2host/world_scale.h"
 #include "ps2host/save_file.h"
 #include "ps2host/settings.h"
 #include "ps2host/run.h"
@@ -2659,6 +2660,64 @@ void PassesDrawNatively() {
 // shots and loops, every filter), envelopes, rates, volumes, let go, cut and
 // started again at random on both - what a driver reads back the same at every
 // step, the sound within the SPU2's own rounding; the reverb's presets too.
+/* The world's scale by a GPU that needs `whole` ms for a picture at 100, `fixed` of them whatever the scale. */
+void WorldScaleFollowsTheGpu() {
+    struct Pc {
+        ps2host::WorldScaleRule rule;
+        double now = 0, busy = 0, rate = 60;
+        std::uint64_t pictures = 0;
+        int changes = 0;
+        void Play(double seconds, double whole, double fixed) {
+            for (const double end = now + seconds; now < end;) {
+                const double s = rule.percent() / 100.0, cost = fixed + (whole - fixed) * s * s;
+                now += std::max(cost, 1000.0 / rate) / 1000.0, busy += cost, ++pictures;
+                const int before = rule.percent();
+                changes += rule.Look(now, busy, pictures, rate, 50) != before;
+            }
+        }
+    };
+    {   // A strong one: never less than whole.
+        Pc pc;
+        pc.Play(60, 6, 1);
+        Check(pc.rule.percent() == 100 && !pc.changes, "the world whole on a GPU with time to spare");
+    }
+    {   // A weak one: down within two seconds to what fits, and it stays there.
+        Pc pc;
+        pc.Play(2, 23, 4);
+        const int fits = pc.rule.percent();
+        Check(fits < 85 && fits >= 60, "a weak GPU's world smaller within two seconds");
+        pc.changes = 0;
+        pc.Play(120, 23, 4);
+        Check(pc.changes <= 1, "...and no to and fro");
+        // An easier room: up again, a step at a time; a harder one: down at once.
+        pc.Play(60, 8, 2);
+        Check(pc.rule.percent() == 100, "whole again where there is room");
+        pc.Play(1.5, 23, 4);
+        Check(pc.rule.percent() < 85, "down again");
+    }
+    {   // One long picture, or a room being loaded, changes nothing; nor does a slow processor.
+        Pc pc;
+        pc.Play(5, 9, 2);
+        pc.busy += 60, pc.now += 0.06;
+        pc.Play(5, 9, 2);
+        pc.now += 6;
+        pc.Play(5, 9, 2);
+        for (int i = 0; i < 7; ++i) {       // (a door's: a quarter of a second at four times the cost)
+            pc.now += 0.04, pc.busy += 40, ++pc.pictures;
+            pc.changes += pc.rule.Look(pc.now, pc.busy, pc.pictures, 60, 50) != 100;
+        }
+        pc.Play(5, 9, 2);
+        Check(pc.rule.percent() == 100 && !pc.changes, "a hitch is no reason");
+        for (int i = 0; i < 600; ++i) pc.now += 0.05, pc.busy += 9, ++pc.pictures, pc.rule.Look(pc.now, pc.busy, pc.pictures, 60, 50);
+        Check(pc.rule.percent() == 100, "nor is a slow processor");
+    }
+    {   // At the least there is, no further.
+        Pc pc;
+        pc.Play(20, 90, 30);
+        Check(pc.rule.percent() == 50, "never under the least");
+    }
+}
+
 void MixerPlaysAsTheSpu2() {
     using ps2host::iop::Spu2;
     namespace mixer = ps2host::mixer;
@@ -3015,6 +3074,7 @@ int main(int argc, char** argv) {
     SpuReverbHasNoImage();
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
+    WorldScaleFollowsTheGpu();
     MixerPlaysAsTheSpu2();
     EchoHasNoGap();
     MixerTakesTheHostsInputs();

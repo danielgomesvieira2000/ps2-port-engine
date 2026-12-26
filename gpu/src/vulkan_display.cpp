@@ -72,7 +72,6 @@ public:
     std::atomic<double> fps_{0.0};
     std::chrono::steady_clock::time_point fps_since_{};
     std::uint64_t fps_presents_ = 0;
-    void SetAntiAliasing(AntiAliasing mode) override { anti_aliasing_.store(int(mode)); }
     /* The overlay into the swapchain image (TRANSFER_DST) being made. */
     void DrawOverlay(VkImage target);
     /* The reticle into it, before the overlay (DrawReticle). */
@@ -223,11 +222,35 @@ private:
     /* Ends the command buffer, submits it and presents the image. */
     bool Submit(std::uint32_t index);
     bool dual_source_ = false;
+    /* The display's own GPU time (GpuTimed): three stamps a present - begun, smoothed, done - and two a paced copy; read as
+       their command buffer is begun again. */
+    VkQueryPool stamps_ = VK_NULL_HANDLE;
+    double stamp_ns_ = 0;
+    bool stamped_[16] = {};
+    void MakeStamps();
+    void Stamp(VkCommandBuffer cmd, int of, std::uint32_t at) {
+        if (!stamps_) return;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps_, std::uint32_t(of) * 3 + at);
+        if (at) stamped_[of] = true;
+    }
+    void StampsBegin(VkCommandBuffer cmd, int of) {
+        if (!stamps_) return;
+        const bool copy = of >= kInFlight;
+        std::uint64_t t[3] = {};
+        if (stamped_[of] && vkGetQueryPoolResults(device_, stamps_, std::uint32_t(of) * 3, copy ? 2 : 3, sizeof t, t, sizeof t[0],
+                                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const auto ns = [&](int a, int b) { return t[b] > t[a] ? std::uint64_t(double(t[b] - t[a]) * stamp_ns_) : 0; };
+            if (copy) g_display_ns[kDisplayCopy] += ns(0, 1);
+            else g_display_ns[kDisplaySmooth] += ns(0, 1), g_display_ns[kDisplayWindow] += ns(1, 2), ++g_display_pictures;
+        }
+        stamped_[of] = false;
+        vkCmdResetQueryPool(cmd, stamps_, std::uint32_t(of) * 3, 3);
+        Stamp(cmd, of, 0);
+    }
     // ANTI-ALIASING (SetAntiAliasing): the picture copied into post_in_, and
     // smoothed by fxaa.comp into post_out_ (its size), or brought down to the
     // shown size by downsample.comp (supersampling's) - which goes to the
     // window instead.
-    std::atomic<int> anti_aliasing_{int(AntiAliasing::kOff)};
     VkImage post_in_ = VK_NULL_HANDLE, post_out_ = VK_NULL_HANDLE;
     VkDeviceMemory post_in_memory_ = VK_NULL_HANDLE, post_out_memory_ = VK_NULL_HANDLE;
     VkImageView post_in_view_ = VK_NULL_HANDLE, post_out_view_ = VK_NULL_HANDLE;
@@ -478,10 +501,24 @@ bool VulkanDisplay::MakeDevice() {
         VkFenceCreateInfo unsignalled{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (!Check(vkCreateFence(device_, &unsignalled, nullptr, &acquire_fences_[i]), "vkCreateFence")) return false;
     }
+    MakeStamps();
     cmd_ = cmds_[0];
     acquired_ = acquireds_[0];
     fence_ = fences_[0];
     return CreateSwapchain();
+}
+
+void VulkanDisplay::MakeStamps() {
+    if (!GpuTimed()) return;
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(gpu_, &p);
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qci.queryCount = 3 * std::uint32_t(kInFlight + kPaced);
+    static_assert(kInFlight + kPaced <= 16);
+    stamp_ns_ = p.limits.timestampPeriod;
+    if (vkCreateQueryPool(device_, &qci, nullptr, &stamps_) != VK_SUCCESS) stamps_ = VK_NULL_HANDLE;
+    for (bool& s : stamped_) s = false;
 }
 
 bool VulkanDisplay::CreateSwapchain() {
@@ -765,6 +802,7 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd_, &begin);
+    StampsBegin(cmd_, slot_);
     if (missed >= 30) std::fprintf(stderr, "[display] pictures shown again (%d not)\n", missed);
     missed = 0;
     return true;
@@ -1500,16 +1538,6 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     const VkImage target = images_[index];
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    const VkClearColorValue black{};
-    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    // The clear done before the picture is blitted over it: two writes to the
-    // same image, unordered without this (AMD's RDNA 3 finished the clear
-    // late, over the picture in a staircase of black tiles - issue #28;
-    // anti-aliasing's passes between happened to order them).
-    Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
     // 4:3 as a television shows it, 16:9, or the window's own shape (SetAspect),
     // centred in the window.
     std::int32_t w = std::int32_t(extent_.width), h = std::int32_t(extent_.height);
@@ -1524,6 +1552,19 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_y0_.store(y0);
     shown_w_.store(std::max(dw, 1));
     shown_h_.store(std::max(dh, 1));
+    // Black beside the picture - only where there is a beside: a picture over the whole window is blitted over all of it.
+    if (dw < w || dh < h) {
+        const VkClearColorValue black{};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        // The clear done before the picture is blitted over it: two writes to the
+        // same image, unordered without this (AMD's RDNA 3 finished the clear
+        // late, over the picture in a staircase of black tiles - issue #28;
+        // anti-aliasing's passes between happened to order them).
+        Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
     // Anti-aliasing: FXAA at the picture's size; supersampling's picture,
     // larger than shown, averaged down to the shown size (then copied 1:1).
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
@@ -1546,6 +1587,7 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         width = std::uint32_t(dw);
         height = std::uint32_t(dh);
     }
+    Stamp(cmd_, slot_, 1);
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
@@ -1713,6 +1755,7 @@ int VulkanDisplay::CopyPaced(std::uint64_t image, int layout, std::uint32_t widt
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(p.copy, &begin);
+    StampsBegin(p.copy, kInFlight + slot);
     const VkImage source = reinterpret_cast<VkImage>(image);
     const VkImageLayout kept = VkImageLayout(layout);
     Barrier(p.copy, source, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
@@ -1734,6 +1777,7 @@ int VulkanDisplay::CopyPaced(std::uint64_t image, int layout, std::uint32_t widt
     Barrier(p.copy, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT,
             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    Stamp(p.copy, kInFlight + slot, 1);
     vkEndCommandBuffer(p.copy);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
@@ -1933,6 +1977,7 @@ void VulkanDisplay::PresentLoop() {
 }
 
 bool VulkanDisplay::Submit(std::uint32_t index) {
+    Stamp(cmd_, slot_, 2);
     vkEndCommandBuffer(cmd_);
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -2189,6 +2234,8 @@ bool VulkanDisplay::ResetDevice() {
             acquireds_[i] = VK_NULL_HANDLE;
             cmds_[i] = VK_NULL_HANDLE;
         }
+        if (stamps_) vkDestroyQueryPool(device_, stamps_, nullptr);
+        stamps_ = VK_NULL_HANDLE;
         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
         pool_ = VK_NULL_HANDLE;
         vkDestroyDevice(device_, nullptr);
@@ -2248,6 +2295,8 @@ VulkanDisplay::~VulkanDisplay() {
             if (acquire_fences_[i]) vkDestroyFence(device_, acquire_fences_[i], nullptr);
             if (acquireds_[i]) vkDestroySemaphore(device_, acquireds_[i], nullptr);
         }
+        if (stamps_) vkDestroyQueryPool(device_, stamps_, nullptr);
+        stamps_ = VK_NULL_HANDLE;
         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
         vkDestroyDevice(device_, nullptr);
     }

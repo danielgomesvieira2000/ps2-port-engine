@@ -258,6 +258,7 @@ private:
     friend class VulkanCommands;
     gfx::Commands* Open() override;
     void WriteMark(gfx::Commands* c, int kind, std::uint32_t tag) override;
+    void WriteCount(gfx::Commands* c, bool begin, std::uint32_t tag) override;
     bool MakeRing(std::string* error);
     void FillCaps(const VkPhysicalDeviceFeatures& features, bool dual_source);
 
@@ -282,6 +283,9 @@ private:
     VkQueryPool profile_ = VK_NULL_HANDLE;
     std::vector<int> marks_[kSlots];
     std::vector<std::uint32_t> tags_[kSlots];
+    VkQueryPool counts_ = VK_NULL_HANDLE;           // PS2HOST_GPU_PIXELS
+    std::vector<std::uint32_t> count_tags_[kSlots];
+    bool count_open_ = false;
     bool in_flight_[kSlots] = {};
     std::vector<std::function<void()>> slot_done_[kSlots];
     /* Waits for a slot's work, if handed over, and runs what waited on it;

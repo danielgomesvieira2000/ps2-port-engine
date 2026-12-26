@@ -85,6 +85,9 @@ How it maps:
   - fences are Direct3D 11.4 fences, waited for asleep, so the rings are safe;
   - a stage's resources are bound again only when its sets or pipeline change.
 - **gs.frag specialisation:** each pipeline's feature set (Vulkan's specialisation constant) is compiled from the embedded HLSL with D3DCompile and cached on disk (`d3d11_shaders/` beside the pipeline cache, else `%TEMP%/ps2gpu_d3d11`). fxc unrolls the whole shader into 490 KB of DXBC, which halved an integrated GPU's speed; a variant is 10-170 KB and compiles in 0.1-6 s. `PS2HOST_D3D11_WHOLE_SHADER` uses the whole shader, to compare. Keeping its tap and level loops as loops (`[[dont_unroll]]`, which SPIRV-Cross passes on as `[loop]`) left fxc's output byte for byte the same, so the size isn't the loops.
+- **A second variant without a game's tags** (gs.frag's `kTags`, Direct3D 11 alone): the paint's reflection, soft particles and a surface's detail kept their loops, arrays and registers in every pixel shader, used or not. Each draw is looked at (blend_ops bits 19, 21, 27 in its push constants): none of the three, the variant without them; any, the one with them, compiled as the first such draw comes (the whole shader draws until then; a scripted run waits for it). Nothing is assumed about a game. `PS2HOST_D3D11_TAGGED=1` draws all with the tags, to compare.
+- **The native meshes' vertex shaders fuse where the GPU does.** They need a product's exact error: `fma` on Vulkan, Dekker's splitting (about twice the instructions) on Direct3D 11, whose `mad` may or may not be fused. `ProbeFused` tries it once on the device (1,024 products against the processor's `fma`) and all native meshes' shaders are then of the one kind or the other, so that every pass lands on the same depth. SPIRV-Cross gives `mad`'s results without `precise`: `spirv_to_hlsl` puts it back, or fxc rearranges the error. `PS2HOST_D3D11_FUSED=0` or `1` chooses, to compare.
+- **Tried, without a gain (Intel UHD):** the native meshes' header as a constant buffer at the draw's place; a twin of each texture as 32-bit words for the gather; colour targets without the unordered-access flag. Colour targets of a typed format look faster only because the effects, which write them as words, are then lost.
 - **Measured** on a GS capture's replay (3 pictures, 150 passes):
 
   | GPU | Direct3D 11 | Vulkan |
@@ -92,6 +95,9 @@ How it maps:
   | Intel UHD | 10.2 ms a pass (26.2 before this work) | 10.2 |
   | RTX 4070 | 6.7 | 6.1 |
 
+  In a game's native draws (Intel UHD, two views at 1920x1080, a quiet PC, three rounds): 25.5 ms a picture before the fused and the tagless shaders, 14.3 with them, Vulkan 12.1. Rooms 19.1, 10.2, 7.1; characters 3.0, 1.8, 1.6.
+- **Not the same as Vulkan to the bit in filtered sprites:** gs.frag filters in sixteenths of a texel, and where a sprite's edge puts the coordinate on the border of two sixteenths the APIs interpolate it to different sides: a column of pixels at a letter's edge, a few levels apart. The same on NVIDIA and Intel.
+- **A first start with empty caches stands still for seconds as the first scene comes** (Intel UHD; Vulkan too): the whole gs.frag draws until the variants are made, and compiling it seems to be the wait. Not looked into further. A second start has none.
 - **What is left:** the Intel D3D11 driver's own CPU per draw. The renderer's thread uses ~8.5 ms a pass against Vulkan's ~3.1.
 - **GPU time:** timestamp queries, read with a disjoint query around each submission, give the overlay's GPU % and `PS2HOST_GPU_PROFILE` on Direct3D 11 too (car_select: GPU busy 8.3 s against Vulkan's 9.8; a profile window 260 ms against 264).
 - **In play:** a real-time race on the Intel UHD holds 59.9 pictures a second on both. The display paces its presents like Vulkan's (`PresentImageAt` on a thread of its own); jitter 0.27-0.41 ms.

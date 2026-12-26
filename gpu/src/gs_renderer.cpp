@@ -289,6 +289,8 @@ struct Texture {
     std::uint32_t replaced = 0;
     std::uint64_t last_used = 0;
     std::uint64_t bytes = 0;
+    /* Every texel's alpha is 0x80 or more (UploadTexture): never so by default. */
+    bool solid = false;
 };
 
 // What the frames' command buffers hold (RendererCounters, PS2HOST_GPU_LOG).
@@ -305,6 +307,8 @@ std::uint64_t g_area_used = 0, g_area_whole = 0, g_depth_unstored = 0, g_depth_u
 std::uint64_t g_area_cuts = 0;                  // passes cut to their attachments (Within): none, drawn rightly
 std::uint64_t g_beside = 0;     // work recorded beside an open deferred pass (RecordBeside)
 std::uint64_t g_renamed = 0;    // textures decoded into another image for it (TextureFromMemory)
+
+std::atomic<bool> g_say_targets{false};         // GpuReport: the renderer lists its targets at the next Kick
 
 /* An image ready for `to` (read by `readers`' shaders, where that is what it is for), what was written to it seen. */
 void Transition(gfx::Commands* cmd, Image& t, gfx::State to, gfx::Stage readers = gfx::kFragmentStage) {
@@ -666,12 +670,15 @@ public:
         Flush();
         const render_census::Timed timed(render_census::kRenderer, render_census::kSubmit);
         render_census::PictureEnds();
+        stretched_ = nullptr;
         if (GpuMsaa() != msaa_asked_) ApplyMsaa();
+        if (g_say_targets.exchange(false)) SayTargets();
         g_.Flush();
         ++frame_;
         EvictReplacements();
         SavePipelineCache();
     }
+    void SayTargets() const;
     void TargetRowsFromMemory(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t width,
                               std::uint32_t height, std::uint32_t first_row, std::uint32_t rows, std::uint32_t first_col,
                               std::uint32_t end_col) override;
@@ -698,6 +705,9 @@ public:
     void SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width, std::uint32_t gs_height, std::uint32_t width,
                          std::uint32_t height) override;
     void CopyTarget(const TargetCopy& copy) override;
+    void BeginWorld(const World& world) override;
+    void EndWorld() override;
+    double MeasurePixel() override;
     void MemoryWrite(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes) override;
     void MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) override;
     void MemoryPatch(const std::uint32_t* words, std::size_t count) override;
@@ -874,12 +884,33 @@ private:
        by the number (from 1) of its place here. */
     struct OwnSize { std::uint32_t fbp = 0, gs_width = 0, gs_height = 0, width = 0, height = 0; };
     std::vector<OwnSize> own_sizes_;
+    /* The world's images (BeginWorld): a few sizes kept, the one in use in the target's place in targets_ (`whole` then holds
+       the target's own). Their depth buffers are their own too: numbers past the targets' (kWorldOwn on). */
+    struct WorldImage {
+        Image image;                        // the world's; while it is drawn, the target's own
+        World is;                           // ...as asked for
+        std::uint64_t used = 0;
+    };
+    static constexpr std::uint32_t kWorldOwn = 8, kWorldImages = 3;
+    WorldImage worlds_[kWorldImages];
+    std::uint64_t world_count_ = 0;
+    int world_ = -1;                        // the one being drawn into
+    const Image* stretched_ = nullptr;      // a target a world was put over since the last frame's end: its 2D needs no MSAA
+    void DropWorld(std::uint32_t at, bool idle);
+    void EmptyDepth(gfx::Commands* cmd, const World& of, const Image& target);
     std::uint32_t OwnOf(std::uint32_t fbp) const {
+        if (world_ >= 0 && worlds_[world_].is.fbp == fbp) return kWorldOwn + std::uint32_t(world_);
         for (std::size_t i = 0; i < own_sizes_.size(); ++i)
             if (own_sizes_[i].width && own_sizes_[i].fbp == fbp) return std::uint32_t(i + 1);
         return 0;
     }
     Fine FineOf(std::uint32_t own) const {
+        if (own >= kWorldOwn) {
+            const World& w = worlds_[own - kWorldOwn].is;
+            Fine f(2);
+            f.x = float(w.width) / float(w.gs_width), f.y = float(w.height) / float(w.gs_height);
+            return f;
+        }
         const OwnSize& s = own_sizes_[own - 1];
         Fine f(2);
         f.x = float(s.width) / float(s.gs_width), f.y = float(s.height) / float(s.gs_height);
@@ -889,7 +920,7 @@ private:
     bool Larger() const {
         for (const OwnSize& s : own_sizes_)
             if (s.width) return true;
-        return scale_ > 1;
+        return scale_ > 1 || world_ >= 0;
     }
     void LetGo(Image& image);
     void DropImages();
@@ -929,6 +960,7 @@ private:
         } else {
             cmd->EndPass();
         }
+        g_.Mark(cmd, kProfPassEnd);
         open_target_ = open_depth_ = nullptr;
         open_msaa_ = false;
     }
@@ -1055,6 +1087,7 @@ private:
         struct MeshBlock* block = nullptr;
         std::uint64_t vertex_offset = 0, vertex_bytes = 0, index_offset = 0;
         std::uint32_t index_count = 0;
+        float room_alpha = 0;           // the least of its vertices' alphas, read as a room's (gs_mesh.vert); 0: one is none
         // Set 3 by the vertex ring's chunk its header is in (a dynamic offset within it), and the header's size.
         struct Set { gfx::Buffer chunk; gfx::Set set; gfx::SetPool pool; };
         std::vector<Set> sets;
@@ -1074,6 +1107,7 @@ private:
         std::uint32_t judged = 0;               // so many vertices, no indices (MeshCall::judged)
         bool enhanced = false;                  // (gs_mesh_enhanced.glsl's)
         std::uint32_t alpha_low = 1, alpha_high = 0;    // (its vertices' alpha, for render_census.h; not known)
+        std::uint32_t alpha_least = 0;          // no vertex has less (0: not known)
     };
     MeshDraw mesh_draw_;
     gfx::SetLayout set_layout_ = nullptr;
@@ -1385,7 +1419,7 @@ bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t he
 /* MSAA: the pair's twins (made the first time: a frame buffer's - 256 x 192 GS pixels or more - with a depth
    buffer the expansion can read). */
 bool VulkanGsRenderer::Twins(Image& t, Image& depth) {
-    if (t.width < 256 || t.height < 192 || !depth.depth_view || t.msaa_failed || depth.msaa_failed) return false;
+    if (t.width < 256 || t.height < 192 || !depth.depth_view || t.msaa_failed || depth.msaa_failed || &t == stretched_) return false;
     auto make = [&](Image& image, gfx::Format format, std::uint32_t use) {
         if (image.msaa) return true;
         Image* twin = new Image;
@@ -1445,6 +1479,7 @@ void VulkanGsRenderer::ExpandTwins(gfx::Commands* cmd, Image& t, Image& depth) {
     SetScissor(cmd, pass.area);
     cmd->Draw(3, 0);
     cmd->EndPass();
+    g_.Mark(cmd, kProfExpand);
     ++g_msaa_expands;
     drawn_ = DrawState{};
 }
@@ -1491,12 +1526,17 @@ void VulkanGsRenderer::ApplyMsaa() {
     const std::uint32_t can = g_.caps().samples;
     while (want > 1 && !(can & want)) want >>= 1;
     if (want == msaa_samples_) return;
+    EndWorld();
     g_.Record([&](gfx::Commands* cmd) { EndPass(cmd); });
     g_.Submit();
     g_.WaitIdle();
     for (auto& [key, t] : targets_) {
         if (t.msaa) DestroyImage(*t.msaa), delete t.msaa, t.msaa = nullptr;
         t.msaa_failed = false;
+    }
+    for (WorldImage& w : worlds_) {
+        if (w.image.msaa) DestroyImage(*w.image.msaa), delete w.image.msaa, w.image.msaa = nullptr;
+        w.image.msaa_failed = false;
     }
     for (auto& [key, d] : depths_) {
         if (d.msaa) DestroyImage(*d.msaa), delete d.msaa, d.msaa = nullptr;
@@ -2266,7 +2306,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
     t.msaa_stale = true;
     Image* d = nullptr;
     if (e.depth) {
-        auto depth = depths_.find(Key{e.zbp, e.zwidth, e.zheight});
+        auto depth = depths_.find(Key{e.zbp, e.zwidth | OwnOf(e.fbp) << 16, e.zheight});
         if (depth != depths_.end() && depth->second.depth_view) d = &depth->second;
     }
     GsEffects::Target view;
@@ -2274,6 +2314,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
     view.pw = t.pw();
     view.ph = t.ph();
     view.scale = t.scale;
+    if (t.own_x > 0) view.scale = std::max(1u, std::uint32_t(std::lround(t.own_y))), view.area = t.Pixels(e.x0, e.y0, e.x1, e.y1);
     g_.Record([&](gfx::Commands* cmd) {
         drawn_ = DrawState{};
         if (d) {
@@ -2367,6 +2408,7 @@ void VulkanGsRenderer::LetGo(Image& image) {
 void VulkanGsRenderer::SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width, std::uint32_t gs_height, std::uint32_t width,
                                        std::uint32_t height) {
     if (!gs_width || !gs_height || !height) width = 0;
+    EndWorld();
     std::uint32_t own = OwnOf(fbp);
     if (!own && !width) return;
     if (own) {
@@ -2394,6 +2436,153 @@ void VulkanGsRenderer::SetTargetPixels(std::uint32_t fbp, std::uint32_t gs_width
         if (own > own_sizes_.size()) own_sizes_.push_back({});
     }
     own_sizes_[own - 1] = {fbp, gs_width, gs_height, width, height};
+}
+
+/* A world's image let go, and what was made for it: at once with the device idle, else when what was recorded has run. */
+void VulkanGsRenderer::DropWorld(std::uint32_t at, bool idle) {
+    WorldImage& w = worlds_[at];
+    if (!w.image.image) return;
+    std::vector<Image> gone{w.image};
+    for (auto it = depths_.begin(); it != depths_.end();)
+        if (std::get<1>(it->first) >> 16 == kWorldOwn + at) gone.push_back(it->second), it = depths_.erase(it);
+        else ++it;
+    const std::uint32_t width = w.is.width, height = w.is.height;
+    w = WorldImage{};
+    auto go = [this, gone, width, height]() mutable {
+        for (Image& image : gone) LetGo(image);
+        effects_.ForgetSize(width, height);
+    };
+    if (idle) go();
+    else g_.AfterSubmit(go);
+}
+
+void VulkanGsRenderer::EmptyDepth(gfx::Commands* cmd, const World& of, const Image& target) {
+    const auto depth = depths_.find(Key{of.zbp, target.width | OwnOf(of.fbp) << 16, std::min(target.height, kDepthRows)});
+    if (depth == depths_.end() || !depth->second.image) return;             // (made empty)
+    Transition(cmd, depth->second, gfx::State::kCopyTo);
+    cmd->ClearDepthStencil(depth->second.image, 0.0f, 0);
+}
+
+void VulkanGsRenderer::BeginWorld(const World& asked) {
+    EndWorld();
+    stretched_ = nullptr;
+    if (!effects_.ready() || !asked.width || !asked.height || !asked.gs_width || !asked.gs_height) return;
+    Flush();
+    GsDrawState state;
+    state.fbp = asked.fbp, state.fbw = asked.fbw, state.psm = asked.psm;
+    state.width = asked.target_width, state.height = asked.target_height;
+    Image* t = TargetFor(state);
+    if (!t || std::int32_t(asked.width) >= t->Across(std::int32_t(asked.gs_width)) ||
+        std::int32_t(asked.height) >= t->Down(std::int32_t(asked.gs_height))) return;
+    // Its image: the one of its size, or a new one in the place of the one not used for longest.
+    std::uint32_t at = 0;
+    const auto fits = [&](const WorldImage& w) {
+        return w.image.image && w.image.width == t->width && w.image.height == t->height && w.is.gs_width == asked.gs_width &&
+               w.is.gs_height == asked.gs_height && w.is.width == asked.width && w.is.height == asked.height;
+    };
+    while (at < kWorldImages && !fits(worlds_[at])) ++at;
+    if (at == kWorldImages) {
+        at = 0;
+        for (std::uint32_t i = 1; i < kWorldImages; ++i)
+            if (worlds_[i].used < worlds_[at].used) at = i;
+        DropWorld(at, false);
+        if (effects_.Full()) {
+            g_.Submit();
+            g_.WaitIdle();
+            effects_.Renew();
+        }
+        WorldImage& w = worlds_[at];
+        w.is = asked;
+        if (!MakeImage(w.image, t->width, t->height,
+                       gfx::kUseColour | gfx::kUseCopyFrom | gfx::kUseCopyTo | gfx::kUseSampled | gfx::kUseStorage,
+                       gfx::Format::kRgba8, FineOf(kWorldOwn + at))) {
+            w = WorldImage{};               // (no memory for it: the world at the target's own pixels)
+            return;
+        }
+        g_.Record([&](gfx::Commands* cmd) {
+            Transition(cmd, w.image, gfx::State::kCopyTo);
+            const float zero[4] = {};
+            cmd->ClearColour(w.image.image, zero);
+            g_.Mark(cmd, kProfClear);
+        });
+    }
+    g_.Record([&](gfx::Commands* cmd) { EndPass(cmd, kEndTarget); });
+    WorldImage& w = worlds_[at];
+    w.is = asked;
+    w.used = ++world_count_;
+    std::swap(*t, w.image);
+    world_ = int(at);
+    // (a game may empty its depth buffer as a picture ends, for the next: that went to the target's own)
+    g_.Record([&](gfx::Commands* cmd) { EmptyDepth(cmd, w.is, *t); });
+    drawn_ = DrawState{};
+    feedback_ = nullptr;
+}
+
+double VulkanGsRenderer::MeasurePixel() {
+    if (!effects_.ready()) return 0;
+    EndWorld();
+    Flush();
+    constexpr std::uint32_t kWidth = 1920, kHeight = 1080, kTimes = 8;
+    const std::uint32_t use = gfx::kUseCopyTo | gfx::kUseSampled | gfx::kUseStorage;
+    Image from, to;
+    double ns = 0;
+    if (MakeImage(from, kWidth / 2, kHeight / 2, use, gfx::Format::kRgba8, Fine()) &&
+        MakeImage(to, kWidth, kHeight, use, gfx::Format::kRgba8, Fine())) {
+        g_.Submit();
+        g_.WaitIdle();
+        const std::uint64_t before = g_gpu_ns.load();
+        g_.Record([&](gfx::Commands* cmd) {
+            const float grey[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+            Transition(cmd, from, gfx::State::kCopyTo);
+            cmd->ClearColour(from.image, grey);
+            Transition(cmd, from, gfx::State::kStorage);
+            Transition(cmd, to, gfx::State::kStorage);
+            for (std::uint32_t i = 0; i < kTimes; ++i) {
+                effects_.Stretch(cmd, from.view, kWidth / 2, kHeight / 2, to.view, kWidth, kHeight, 0.5f);
+                MemoryBarrier(cmd);
+            }
+        });
+        g_.Submit();
+        g_.WaitIdle();
+        ns = double(g_gpu_ns.load() - before) / double(kWidth * kHeight * kTimes);
+    }
+    LetGo(from);
+    LetGo(to);
+    drawn_ = DrawState{};
+    return ns;
+}
+
+void VulkanGsRenderer::EndWorld() {
+    if (world_ < 0) return;
+    Flush();                                // (its last draws: into its image)
+    WorldImage& w = worlds_[world_];
+    world_ = -1;
+    drawn_ = DrawState{};
+    feedback_ = nullptr;
+    const auto found = targets_.find(Key{w.is.fbp, w.is.fbw, w.is.psm});
+    if (found == targets_.end()) return;
+    g_.Record([&](gfx::Commands* cmd) { EndPass(cmd, kEndTarget); });
+    std::swap(found->second, w.image);
+    Image &to = found->second, &from = w.image;
+    if (!to.image || !from.image) return;
+    stretched_ = &to;
+    g_.Record([&](gfx::Commands* cmd) {
+        g_msaa_quiet = true;                // (read, not written: its twin is as good as before)
+        Transition(cmd, from, gfx::State::kStorage);
+        g_msaa_quiet = false;
+        if (to.state == gfx::State::kStorage) {
+            ++g_barriers;
+            cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kCompute);
+        }
+        Transition(cmd, to, gfx::State::kStorage);
+        effects_.Stretch(cmd, from.view, w.is.width, w.is.height, to.view, std::uint32_t(to.Across(std::int32_t(w.is.gs_width))),
+                         std::uint32_t(to.Down(std::int32_t(w.is.gs_height))), w.is.sharpness);
+        MemoryBarrier(cmd);
+        ++g_dispatches;
+        // (the target's own depth buffer: an earlier picture's. Empty: what is drawn over the world is before it)
+        EmptyDepth(cmd, w.is, to);
+        g_.Mark(cmd, kProfEffects);
+    });
 }
 
 void VulkanGsRenderer::CopyTarget(const TargetCopy& c) {
@@ -2427,6 +2616,7 @@ void VulkanGsRenderer::DropImages() {
     // what the GPU drew written to its local memory first); they come back
     // at the new size, from memory, as they are next asked for. The linear
     // buffer holds an image's own pixels: it grows with the scale.
+    EndWorld();
     Flush();
     g_.Submit();
     g_.WaitIdle();
@@ -2438,6 +2628,8 @@ void VulkanGsRenderer::DropImages() {
     for (auto& [size, copy] : feedbacks_) LetGo(copy);
     targets_.clear();
     depths_.clear();
+    for (std::uint32_t i = 0; i < kWorldImages; ++i) DropWorld(i, true);
+    stretched_ = nullptr;
     feedbacks_.clear();
     effects_.Forget();
 }
@@ -2906,6 +3098,9 @@ void VulkanGsRenderer::UploadTexture(std::uint64_t key, const std::uint32_t* pix
     if (!texture) return;
     texture->replacement = 0;
     const render_census::Timed timed(render_census::kRenderer, render_census::kUploads);
+    std::uint32_t all = ~0u;
+    for (std::uint64_t i = 0, n = std::uint64_t(width) * height; i < n; ++i) all &= pixels[i];
+    texture->solid = all >> 31;
     Fill(*texture, pixels);
     render_census::Texture(key, pixels, std::uint64_t(width) * height);
 }
@@ -3004,6 +3199,7 @@ void VulkanGsRenderer::DestroyTexture(Texture texture) {
 
 Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, std::uint32_t height) {
     Texture& texture = textures_[key];
+    texture.solid = false;
     // (Or none made of it yet: its memory was not to be had - asked for again.)
     if (texture.image.width != width || texture.image.height != height || !texture.image.view) {
         if (texture.image.image) g_.Submit("a texture resized");   // recorded draws may still sample it
@@ -3020,6 +3216,7 @@ Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, 
             texture = pooled->second.back();
             pooled->second.pop_back();
             --pooled_textures_;
+            texture.solid = false;
             pooled_bytes_ -= std::min(pooled_bytes_, SpareBytes(texture));
             return &texture;
         }
@@ -3250,6 +3447,13 @@ void VulkanGsRenderer::UploadMesh(std::uint64_t key, const void* quads, std::siz
     render_census::Mesh(key, quads, quad_count);
     render_census::Add(render_census::kMeshes);
     render_census::Add(render_census::kMeshBytes, vertex_bytes + index_count * 4);
+    {
+        // (its first two vertices are the kept ones' places: empty)
+        const float* q = static_cast<const float*>(quads);
+        float least = 128.0f;
+        for (std::size_t v = 8; v + 4 <= quad_count; v += 4) least = q[v * 4 + 11] >= 0.0f ? std::min(least, q[v * 4 + 11]) : 0.0f;
+        mesh.room_alpha = quad_count > 8 ? least : 0.0f;
+    }
     mesh.vertex_offset = offset;
     mesh.vertex_bytes = vertex_bytes;
     mesh.index_offset = offset + index_at;
@@ -3371,6 +3575,13 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     }
     MeshDraw draw{&mesh, set, std::uint32_t(offset), call.program};
     draw.enhanced = enhancements != 0;
+    if (call.program == kMeshRoom && floats > 7) {              // (gs_mesh.vert's: min(alpha, 128) by row 1's w, whole)
+        const float least = mesh.room_alpha * call.header[7], most = 128.0f * call.header[7];
+        if (least >= 1.0f && most < 256.0f) draw.alpha_least = std::uint32_t(least);
+    } else if (call.program == kMeshCharacters && floats > 103) {
+        std::memcpy(&draw.alpha_least, call.header + 103, 4);
+        draw.alpha_least &= 0xFF;
+    }
     if (render_census::On()) {
         if (call.program == kMeshRoom && floats > 7) render_census::MeshAlpha(key, call.header[7], &draw.alpha_low, &draw.alpha_high);
         if (call.program == kMeshCharacters && floats > 103) {      // (gs_mesh_chars.vert's misc.w)
@@ -4016,7 +4227,7 @@ void VulkanGsRenderer::Flush() {
     }
     // The profile's tag (Mark): the target, and its texture's kind -
     // none, a target (its FBP), memory - with the shader's own blending.
-    const std::uint32_t tag = render_census::Any() ? state_.part << 20 | (state_.fbp >= 512 ? 1u << 14 : 0u) :
+    const std::uint32_t tag = render_census::Any() ? state_.part << 20 | (state_.fbp >= 512 ? 1u << 14 : 0u) | (state_.textured ? 0x800u : 0u) :
                               (state_.fbp & 0x1FFu) << 20 | (state_.psm & 0x3Fu) << 14 |
                               (shader_blend ? 1u << 13 : 0u) |
                               (!state_.textured ? 0u : state_.texture_target ? (1u << 12) | (state_.tex_fbp & 0x1FFu) : 0x800u);
@@ -4026,6 +4237,21 @@ void VulkanGsRenderer::Flush() {
     params.tcc = state_.tcc;
     params.atst = state_.alpha_test ? state_.atst : 1;
     params.aref = state_.aref;
+    // The test "alpha not 0" where no pixel's can be 0: none is made, and the GPU leaves out what is hidden before shading it.
+    // The texture's texels are all 0x80 or more and the vertices' alphas 2 or more, so gs.frag's product - the texel, a
+    // shade less by its filter's rounding, times the vertex's, over 128, less its fraction - is 1 or more; the other
+    // functions' no less. PS2HOST_SOLID=0: every test as asked.
+    static const bool solid_known = [] { const char* e = std::getenv("PS2HOST_SOLID"); return !e || *e != '0'; }();
+    bool tested = state_.alpha_test && state_.atst != 1;
+    if (tested && solid_known && state_.aref == 0 && (state_.atst == 7 || state_.atst == 6) && !source &&
+        (!params.textured || (texture->solid && !replaced_id))) {
+        std::uint32_t least = mesh_draw_.alpha_least;
+        if (!mesh) {
+            least = 255;
+            for (std::size_t i = 0; i < pending_.size() && least > 1; ++i) least = std::min<std::uint32_t>(least, pending_[i].a);
+        }
+        if (least >= 2) tested = false, params.atst = 1;
+    }
     // AFAIL: what a pixel failing the alpha test still writes. Drawn as up to
     // two passes - the passing pixels with everything, then the failing ones
     // with what AFAIL keeps (the shader's mode 0 drops failing pixels, 1
@@ -4043,7 +4269,7 @@ void VulkanGsRenderer::Flush() {
                               state_.c == BlendAlpha::Fix && state_.fix == 0x80 && state_.d == BlendColour::Zero);
     const bool logic = !g_masks_in_shader && PartlyMasked(kept) && source_only;
     std::vector<Pass> passes;
-    if (!state_.alpha_test || state_.atst == 1) {
+    if (!tested) {
         passes = {{2, depth_write, mask}};
     } else {
         switch (state_.afail) {
@@ -4238,6 +4464,7 @@ void VulkanGsRenderer::Flush() {
                 drawn_ = DrawState{};           // (a secondary inherits no state)
             } else {
                 BeginPass(cmd, pass);
+                g_.Mark(cmd, kProfPassBegin);
             }
             open_target_ = t;
             open_depth_ = depth;
@@ -4245,7 +4472,7 @@ void VulkanGsRenderer::Flush() {
             }
             if (cleared) {
                 ++g_draws;
-                g_.Mark(cmd, kProfDraw, tag);
+                g_.Mark(cmd, kProfDraw, tag, true);
                 return;
             }
             // The pass's draws into its own command buffer, when deferred.
@@ -4409,11 +4636,14 @@ void VulkanGsRenderer::Flush() {
                         // primitives' drawing recorded (a software device, as
                         // SwiftShader, then times the CPU's side, not its own).
                         static const bool no_draw = std::getenv("PS2HOST_GPU_NO_DRAW") != nullptr;
+                        g_.MarkBefore(cmd, tag);
+                        g_.CountPixels(cmd, true, tag);
                         if (!no_draw) {
                             if (mesh && !mesh_draw_.judged) cmd->DrawIndexed(count);
                             else cmd->Draw(count, first);
                         }
-                        g_.Mark(cmd, kProfDraw, tag);
+                        g_.CountPixels(cmd, false, tag);
+                        g_.Mark(cmd, kProfDraw, tag, true);
                     }
                 }
             }
@@ -4561,6 +4791,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     g_.Submit();
     g_.WaitIdle();
     for (auto& [key, t] : targets_) DestroyImage(t);
+    for (WorldImage& w : worlds_) DestroyImage(w.image);
     for (auto& [key, d] : depths_) DestroyImage(d);
     for (auto& [key, texture] : textures_) DestroyImage(texture.image);
     for (auto& [size, list] : texture_pool_)
@@ -4640,7 +4871,7 @@ std::uint64_t GpuBusyNanoseconds() { return g_gpu_ns.load(); }
 std::string GpuProfileReport() {
     static const char* const kNames[kProfKinds] = {"other", "draws", "swizzle", "image<->linear", "memory copies",
                                                    "feedback copies", "decodes", "uploads", "clears", "DATE",
-                                                   "read-backs", "effects"};
+                                                   "read-backs", "effects", "passes begun", "passes ended", "MSAA filled"};
     std::uint64_t total = 0, ns[kProfKinds];
     for (int i = 0; i < kProfKinds; ++i) total += ns[i] = g_profile_ns[i].exchange(0);
     if (!total) return "";
@@ -4674,6 +4905,66 @@ std::string GpuProfileReport() {
         out += text;
     }
     return out;
+}
+
+namespace {
+void VulkanGsRenderer::SayTargets() const {
+    double bytes = 0;
+    const auto say = [&](const char* what, std::uint32_t at, const Image& t, double texel) {
+        const double own = double(t.pw()) * t.ph() * texel, twin = t.msaa ? own * msaa_samples_ : 0;
+        bytes += own + twin;
+        std::fprintf(stderr, "[gpu report] target %s %X: %ux%u, %.0f bytes a pixel, %.1f MB%s\n", what, unsigned(at), t.pw(), t.ph(), texel,
+                     (own + twin) / 1048576.0, t.msaa ? " with its samples" : "");
+    };
+    for (const auto& [key, t] : targets_) if (t.image) say("colour", std::get<0>(key), t, 4);
+    for (const auto& [key, t] : depths_) if (t.image) say("depth", std::get<0>(key), t, 8);
+    for (const auto& [size, t] : feedbacks_) if (t.image) say("copy", 0, t, 4);
+    std::fprintf(stderr, "[gpu report] targets in all %.0f MB\n", bytes / 1048576.0);
+}
+}  // namespace
+
+std::string GpuReport(double pictures, bool begin) {
+    static std::uint64_t busy = 0;
+    const std::uint64_t now = g_gpu_ns.load();
+    std::uint64_t kinds[kProfKinds], works[kDisplayWorks];
+    for (int i = 0; i < kProfKinds; ++i) kinds[i] = g_profile_ns[i].exchange(0);
+    for (int i = 0; i < kDisplayWorks; ++i) works[i] = g_display_ns[i].exchange(0);
+    const std::uint64_t shown = g_display_pictures.exchange(0);
+    std::unordered_map<std::uint32_t, std::uint64_t> ns;
+    std::unordered_map<std::uint32_t, DrawnPixels> pixels;
+    {
+        std::lock_guard<std::mutex> hold(g_draw_ns_lock);
+        ns.swap(g_draw_ns), pixels.swap(g_draw_pixels);
+    }
+    const std::string counters = RendererCounters();
+    const double ms = double(now - busy) / 1e6 / pictures;
+    busy = now;
+    if (begin) return "";
+    g_say_targets = true;
+    static const char* const kNames[kProfKinds] = {"other", "", "swizzle", "linear", "memory", "copies", "decodes", "uploads", "clears", "date",
+                                                   "read-backs", "effects", "pass-begin", "pass-end", "msaa-fill"};
+    char text[200];
+    std::snprintf(text, sizeof text, "[gpu report] over %.0f: busy %.3f ms each\n", pictures, ms);
+    std::string out = text;
+    for (int i = 0; i < kProfKinds; ++i) {
+        if (i == kProfDraw || !kinds[i]) continue;
+        std::snprintf(text, sizeof text, "[gpu report] work %s: %.4f ms\n", kNames[i], double(kinds[i]) / 1e6 / pictures);
+        out += text;
+    }
+    for (const auto& [tag, d] : pixels) ns.try_emplace(tag, 0);
+    for (const auto& [tag, t] : ns) {
+        const auto drawn = pixels.find(tag);
+        const DrawnPixels d = drawn == pixels.end() ? DrawnPixels{} : drawn->second;
+        std::snprintf(text, sizeof text, "[gpu report] draws %u/%u/%u: %.4f ms, %.1f draws, %.0f pixels\n", unsigned(tag >> 20),
+                      unsigned((tag >> 14) & 1), unsigned((tag >> 11) & 1), double(t) / 1e6 / pictures, double(d.draws) / pictures, double(d.pixels) / pictures);
+        out += text;
+    }
+    if (shown) {
+        std::snprintf(text, sizeof text, "[gpu report] display, each of %llu shown: copy %.3f ms, smoothing %.3f ms, window %.3f ms\n", (unsigned long long)shown,
+                      double(works[0]) / 1e6 / double(shown), double(works[1]) / 1e6 / double(shown), double(works[2]) / 1e6 / double(shown));
+        out += text;
+    }
+    return out + "[gpu report] counts in all: " + counters;
 }
 
 std::string RendererCounters() {

@@ -74,6 +74,7 @@ bool D3D11Gpu::Init(std::string* error) {
                                &device, &level, &context);
     }
     if (FAILED(hr)) return fail("D3D11CreateDevice (feature level 11_0)", hr);
+    context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&context1));
     D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
     if (SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof options)))
         logic_op = options.OutputMergerLogicOp != FALSE;
@@ -95,6 +96,7 @@ bool D3D11Gpu::Init(std::string* error) {
 D3D11Gpu::~D3D11Gpu() {
     renderers.reset();                      // (its objects are this device's)
     if (scissored) scissored->Release();
+    if (context1) context1->Release();
     if (context) context->Release();
     if (device) device->Release();
     if (adapter) adapter->Release();
