@@ -327,7 +327,7 @@ bool VulkanDisplay::Check(VkResult result, const char* what) {
     NoteResult(result);
     char text[160];
     std::snprintf(text, sizeof text, "%s failed (VkResult %d)", what, int(result));
-    error_ = text;
+    SetError(text);
     std::fprintf(stderr, "[display] %s\n", text);
     return false;
 }
@@ -352,7 +352,7 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     volkLoadInstance(instance_);
     VkDebugStart(instance_);
     if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
-        error_ = std::string("SDL_Vulkan_CreateSurface: ") + SDL_GetError();
+        SetError(std::string("SDL_Vulkan_CreateSurface: ") + SDL_GetError());
         return false;
     }
 
@@ -398,8 +398,8 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
         }
     }
     if (!gpu_) {
-        error_ = too_old.empty() ? "no Vulkan device can draw and present to the window"
-                                 : "no Vulkan 1.1 GPU; passed over: " + too_old;
+        SetError(too_old.empty() ? "no Vulkan device can draw and present to the window"
+                                 : "no Vulkan 1.1 GPU; passed over: " + too_old);
         return false;
     }
     VkPhysicalDeviceProperties p;
@@ -514,7 +514,7 @@ bool VulkanDisplay::CreateSwapchain() {
 #endif
     if (extent_.width == 0 || extent_.height == 0) return true;      // minimised: nothing to show
     if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        error_ = "the swapchain cannot be a transfer destination";
+        SetError("the swapchain cannot be a transfer destination");
         return false;
     }
 
@@ -784,9 +784,18 @@ void VulkanDisplay::DrawOverlay(VkImage target) {
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (vkAllocateMemory(device_, &mai, nullptr, &overlay_memory_) != VK_SUCCESS) return;
-        vkBindBufferMemory(device_, overlay_buffer_, overlay_memory_, 0);
-        vkMapMemory(device_, overlay_memory_, 0, kOverlayBytes * kInFlight, 0, &overlay_mapped_);
+        // (Without memory no buffer either: one half made was written to with the next picture. Asked for again then.)
+        const bool have = vkAllocateMemory(device_, &mai, nullptr, &overlay_memory_) == VK_SUCCESS;
+        if (!have) overlay_memory_ = VK_NULL_HANDLE;
+        if (!have || vkBindBufferMemory(device_, overlay_buffer_, overlay_memory_, 0) != VK_SUCCESS ||
+            vkMapMemory(device_, overlay_memory_, 0, kOverlayBytes * kInFlight, 0, &overlay_mapped_) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, overlay_buffer_, nullptr);
+            if (overlay_memory_) vkFreeMemory(device_, overlay_memory_, nullptr);
+            overlay_buffer_ = VK_NULL_HANDLE;
+            overlay_memory_ = VK_NULL_HANDLE;
+            overlay_mapped_ = nullptr;
+            return;
+        }
     }
     // At the top left - a phone's at the picture's own corner, clear of the
     // touch controls' shoulder buttons beside it.
@@ -2197,7 +2206,7 @@ bool VulkanDisplay::ResetDevice() {
     if (!MakeDevice()) {
         // (None to draw with: lost still, for whoever asks - nothing recorded for or waited on what is not there.)
         g_device_lost = true;
-        std::fprintf(stderr, "[display] the device could not be made again: %s\n", error_.c_str());
+        std::fprintf(stderr, "[display] the device could not be made again: %s\n", error().c_str());
         return false;
     }
     if (done) SetGpuDoneObserver(std::move(done));

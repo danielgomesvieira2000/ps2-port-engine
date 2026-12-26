@@ -250,7 +250,7 @@ bool SdlWindowDisplay::OpenWindow(const char* title, int width, int height, SDL_
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
-        error_ = std::string("SDL_Init: ") + SDL_GetError();
+        SetError(std::string("SDL_Init: ") + SDL_GetError());
         return false;
     }
     // Controllers: optional (the keyboard still plays), and read whichever
@@ -287,7 +287,7 @@ bool SdlWindowDisplay::OpenWindow(const char* title, int width, int height, SDL_
     window_ = SDL_CreateWindow(title, width, height, graphics | SDL_WINDOW_RESIZABLE | (g_open_hidden ? SDL_WINDOW_HIDDEN : 0));
 #endif
     if (!window_) {
-        error_ = std::string("SDL_CreateWindow: ") + SDL_GetError();
+        SetError(std::string("SDL_CreateWindow: ") + SDL_GetError());
         return false;
     }
 #ifdef _WIN32

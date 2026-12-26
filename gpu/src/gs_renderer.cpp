@@ -38,6 +38,7 @@
 #include "gfx.h"
 #include "gpu_shared.h"
 #include "effects.h"
+#include "whole_file.h"
 #include "gs_frag.h"
 #include "gs_frag_single.h"
 #include "gs_frag_blend.h"
@@ -1181,6 +1182,8 @@ private:
        allocation and each released one a free. At most kPooledTextures kept. */
     std::unordered_map<std::uint64_t, std::vector<Texture>> texture_pool_;
     std::size_t pooled_textures_ = 0;
+    std::uint64_t pooled_bytes_ = 0;        // no more than a quarter of what the textures in use may take (TextureBudget)
+    static std::uint64_t SpareBytes(const Texture& t) { return std::uint64_t(t.image.width) * t.image.height * 16 / 3; }
     static constexpr std::size_t kPooledTextures = 1024;
     void* Staging(std::uint64_t bytes, gfx::Buffer* buffer, std::uint64_t* offset);
     void* RingAlloc(VertexRing* rings, std::uint32_t use, std::uint64_t bytes, gfx::Buffer* buffer,
@@ -1592,18 +1595,21 @@ bool VulkanGsRenderer::NewImage(const gfx::ImageDesc& desc, gfx::Image* image) {
 
 void VulkanGsRenderer::FreeSpareImages() {
     std::size_t freed = 0;
+    std::uint64_t freed_bytes = 0;
     for (auto& [size, list] : texture_pool_) {
         for (Texture& texture : list) {
             for (gfx::Set& set : texture.sets)
                 if (set) g_.FreeSet(pool_, set);
             if (texture.image.storage) g_.FreeSet(texture_storage_pool_, texture.image.storage);
             texture.image.storage = nullptr;
+            freed_bytes += SpareBytes(texture);
             DestroyImage(texture.image);
             ++freed;
         }
         list.clear();
     }
     pooled_textures_ -= std::min(pooled_textures_, freed);
+    pooled_bytes_ -= std::min(pooled_bytes_, freed_bytes);
     const std::size_t left = g_.LetGoSpareMemory();
     std::fprintf(stderr, "[ps2gpu] the GPU's memory short: %zu spare textures let go (%zu blocks left)\n", freed, left);
 }
@@ -2618,14 +2624,7 @@ void VulkanGsRenderer::SavePipelineCache() {
         // Each written beside, then put in place: a run ended halfway leaves
         // the last whole one.
         auto write = [](const std::string& path, const char* bytes, std::size_t count) {
-            {
-                std::ofstream out(path + ".new", std::ios::binary | std::ios::trunc);
-                if (!out) return;
-                out.write(bytes, std::streamsize(count));
-                if (!out) return;
-            }
-            std::remove(path.c_str());
-            std::rename((path + ".new").c_str(), path.c_str());
+            PutWhole(path, bytes, count);
         };
         if (!data.empty()) write(CacheFile("gpu_pipeline_cache.bin"), data.data(), data.size());
         if (!keys.empty()) write(CacheFile("gpu_pipelines.txt"), keys.data(), keys.size());
@@ -3021,6 +3020,7 @@ Texture* VulkanGsRenderer::TextureImage(std::uint64_t key, std::uint32_t width, 
             texture = pooled->second.back();
             pooled->second.pop_back();
             --pooled_textures_;
+            pooled_bytes_ -= std::min(pooled_bytes_, SpareBytes(texture));
             return &texture;
         }
         if (!MakeImage(texture.image, width, height,
@@ -3405,8 +3405,9 @@ void VulkanGsRenderer::RetireTexture(Texture texture) {
     texture.replacement = 0;
     // Recorded draws may still sample it: it goes after they have run - into
     // the pool, or away.
-    if (texture.image.image && pooled_textures_ < kPooledTextures) {
+    if (texture.image.image && pooled_textures_ < kPooledTextures && pooled_bytes_ + SpareBytes(texture) <= TextureBudget() / 4) {
         ++pooled_textures_;
+        pooled_bytes_ += SpareBytes(texture);
         g_.AfterSubmit([this, texture] {
             texture_pool_[std::uint64_t(texture.image.width) << 32 | texture.image.height].push_back(texture);
         });

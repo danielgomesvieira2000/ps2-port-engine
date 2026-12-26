@@ -520,6 +520,7 @@ private:
     // What a chunk holds before it goes to the renderer's thread: a few
     // hundred primitives, so that each hand-over (a lock, a wake) is shared.
     static constexpr std::size_t kChunk = 64 * 1024;
+    static constexpr std::size_t kKeptChunk = 1024 * 1024;
     static constexpr std::size_t kAhead = 32;           // chunks queued at most
 
     // A record: its operation and its payload's size, then the payload.
@@ -577,6 +578,8 @@ private:
             hold.unlock();
             Play(chunk);
             chunk.clear();
+            // (one grown for a large picture or mesh given back: kept, each of them held the largest there ever was)
+            if (chunk.capacity() > kKeptChunk) chunk = Chunk();
             hold.lock();
             spare_.push_back(std::move(chunk));
             if (full_.empty()) busy_ = false;

@@ -32,6 +32,7 @@
 #include "gfx.h"
 #include "gpu_shared.h"
 #include "d3d11_gpu.h"
+#include "whole_file.h"
 #include "ps2gpu/render_census.h"
 
 #include <d3d11_4.h>
@@ -285,6 +286,15 @@ std::filesystem::path VariantDir() {
     return dir;
 }
 
+/* Whether a kept shader is all there: Direct3D's container - its name, and its own size at byte 24 (its checksum
+   Direct3D looks at itself). */
+bool WholeDxbc(const std::vector<std::uint8_t>& code) {
+    std::uint32_t size = 0;
+    if (code.size() < 32 || std::memcmp(code.data(), "DXBC", 4) != 0) return false;
+    std::memcpy(&size, code.data() + 24, 4);
+    return size == code.size();
+}
+
 std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value) {
     {
         std::lock_guard<std::mutex> hold(g_variants_lock);
@@ -297,6 +307,10 @@ std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value) {
     std::snprintf(name, sizeof name, "%016llx_%08x.dxbc", static_cast<unsigned long long>(Fnv(hlsl, length)), value);
     const std::filesystem::path file = VariantDir() / name;
     if (std::ifstream in{file, std::ios::binary}) v->dxbc.assign(std::istreambuf_iterator<char>(in), {});
+    if (!v->dxbc.empty() && !WholeDxbc(v->dxbc)) {
+        std::fprintf(stderr, "[d3d11] a damaged shader in the cache (%s): made again\n", name);
+        v->dxbc.clear();
+    }
     if (v->dxbc.empty()) {
         char define[32];
         std::snprintf(define, sizeof define, "%uu", value);
@@ -307,8 +321,7 @@ std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value) {
                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors))) {
             const auto* bytes = static_cast<const std::uint8_t*>(code->GetBufferPointer());
             v->dxbc.assign(bytes, bytes + code->GetBufferSize());
-            std::ofstream out(file, std::ios::binary);
-            out.write(reinterpret_cast<const char*>(v->dxbc.data()), std::streamsize(v->dxbc.size()));
+            PutWhole(file, v->dxbc.data(), v->dxbc.size());
         } else {
             Unsupported("a specialisation of gs.frag that fxc did not compile (the whole shader draws)");
         }
@@ -696,11 +709,15 @@ ID3D11DepthStencilView* DsvOf(View* v) {
    draws where both are): its colour the pass's own over the part they share, copied in as the pass begins and back
    as it ends - what draws outside it the Vulkan pass's area leaves out too. Kept by format and size. A multisampled
    target has none (Direct3D 11 copies such an image only whole). */
+void LetGo(Image* image, View* view);       // (their Direct3D objects, below)
 View* StandIn(View* colour, std::uint32_t width, std::uint32_t height) {
     struct Kept {
         Image image;
         View view;
+        std::uint64_t used = 0;
     };
+    constexpr std::size_t kMost = 8;            // (each a screen's size: a changed resolution's went on lying there)
+    static std::uint64_t uses = 0;
     static std::map<std::tuple<gfx::Format, std::uint32_t, std::uint32_t>, std::unique_ptr<Kept>> kept;
     D3D11_TEXTURE2D_DESC d{};
     colour->image->texture->GetDesc(&d);
@@ -722,7 +739,17 @@ View* StandIn(View* colour, std::uint32_t width, std::uint32_t height) {
         made->view.format = colour->format;
         made->view.aspect = colour->aspect;
         k = std::move(made);
+        if (kept.size() > kMost) {
+            auto oldest = kept.end();
+            for (auto it = kept.begin(); it != kept.end(); ++it)
+                if (it->second && it->second != k && (oldest == kept.end() || it->second->used < oldest->second->used)) oldest = it;
+            if (oldest != kept.end()) {
+                LetGo(&oldest->second->image, &oldest->second->view);
+                kept.erase(oldest);         // (k stays: a map's other places do)
+            }
+        }
     }
+    k->used = ++uses;
     return &k->view;
 }
 
@@ -757,6 +784,19 @@ void DestroyViewObjects(View* v) {
     Release(v->rtv);
     Release(v->rtv_uint);
     Release(v->dsv);
+}
+
+void LetGo(Image* image, View* view) {
+    {
+        std::lock_guard<std::mutex> hold(g_whole_lock);
+        auto whole = g_whole_views.find(image);
+        if (whole != g_whole_views.end()) {
+            DestroyViewObjects(whole->second.get());
+            g_whole_views.erase(whole);
+        }
+    }
+    DestroyViewObjects(view);
+    Release(image->texture);
 }
 
 /* A buffer's GPU twin (made at bind), and its raw views. */
@@ -1219,8 +1259,15 @@ void ApplyGraphics(Exec& x) {
    the effects' target, read filtered beside its storage view): Direct3D 11
    unbinds a resource's SRV while it is a UAV, so the SRV reads a copy made
    just before - what the dispatch read anyway, as no invocation waits for
-   another's writes. Copies kept by size and format. */
-std::map<std::tuple<UINT, UINT, UINT, DXGI_FORMAT>, std::pair<ID3D11Texture2D*, ID3D11ShaderResourceView*>> g_copies;
+   another's writes. Copies kept by size and format, the last used of them. */
+struct ReadingCopy {
+    ID3D11Texture2D* first = nullptr;
+    ID3D11ShaderResourceView* second = nullptr;
+    std::uint64_t used = 0;
+};
+std::map<std::tuple<UINT, UINT, UINT, DXGI_FORMAT>, ReadingCopy> g_copies;
+constexpr std::size_t kMostCopies = 16;             // (a dispatch reads eight at most)
+std::uint64_t g_copy_uses = 0;
 
 ID3D11ShaderResourceView* CopyForReading(ID3D11ShaderResourceView* srv) {
     ID3D11Resource* resource = nullptr;
@@ -1248,7 +1295,16 @@ ID3D11ShaderResourceView* CopyForReading(ID3D11ShaderResourceView* srv) {
             source->Release();
             return nullptr;
         }
+        if (g_copies.size() > kMostCopies) {
+            auto oldest = g_copies.end();
+            for (auto it = g_copies.begin(); it != g_copies.end(); ++it)
+                if (&it->second != &copy && (oldest == g_copies.end() || it->second.used < oldest->second.used)) oldest = it;
+            Release(oldest->second.second);
+            Release(oldest->second.first);
+            g_copies.erase(oldest);
+        }
     }
+    copy.used = ++g_copy_uses;
     g_gpu->context->CopyResource(copy.first, source);
     source->Release();
     return copy.second;
@@ -2090,7 +2146,13 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
                 bytes = variant->dxbc.size();
             }
         }
-        if (FAILED(dev->CreatePixelShader(code, bytes, nullptr, &p->ps))) return false;
+        HRESULT made = dev->CreatePixelShader(code, bytes, nullptr, &p->ps);
+        if (FAILED(made) && variant && code == variant->dxbc.data()) {      // (the kept one damaged: the whole shader draws)
+            code = p->logic ? ps->uint_dxbc : ps->dxbc;
+            bytes = p->logic ? ps->uint_dxbc_bytes : ps->dxbc_bytes;
+            made = dev->CreatePixelShader(code, bytes, nullptr, &p->ps);
+        }
+        if (FAILED(made)) return false;
         p->ps_slots = Reflect(code, bytes);
     }
     // The vertex input: location n is TEXCOORDn (SPIRV-Cross's naming).

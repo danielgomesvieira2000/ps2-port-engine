@@ -189,7 +189,10 @@ public:
     }
     void ShowGameCursor(bool on) override { cursor_wanted_.store(on); }
     void HidePointer(bool hidden) override { pointer_hidden_.store(hidden); }
-    const std::string& error() const { return error_; }
+    std::string error() const {
+        std::lock_guard<std::mutex> hold(error_lock_);
+        return error_;
+    }
 
 protected:
     /* SDL, its controllers and the window (`graphics`: SDL_WINDOW_VULKAN, or
@@ -220,6 +223,12 @@ protected:
     bool mouse_captured_ = false;           // as SDL has it (Pump's)
     void ApplyPlacement();
     std::string describe_, error_;
+    mutable std::mutex error_lock_;
+    /* What failed last: said by the renderer's thread and the present's. */
+    void SetError(std::string what) {
+        std::lock_guard<std::mutex> hold(error_lock_);
+        error_ = std::move(what);
+    }
     // Set by Pump (the main thread), read where pictures are presented (the
     // GS thread, when it presents): the window closed, or its swapchain to be
     // made again (its size, fullscreen, its present mode).

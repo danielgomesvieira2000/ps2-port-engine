@@ -153,6 +153,7 @@ private:
     HWND hwnd_ = nullptr;
     IDXGISwapChain1* swapchain_ = nullptr;
     ID3D11RenderTargetView* back_ = nullptr;
+    int not_sized_ = 0;                     // pictures since the back buffer could not be made
     HANDLE waitable_ = nullptr;
     bool waited_ = false;                   // for the next present already (WaitForScreen)
     std::uint32_t back_width_ = 0, back_height_ = 0;
@@ -212,7 +213,7 @@ private:
 bool D3D11Display::Fail(HRESULT hr, const char* what) {
     char text[160];
     std::snprintf(text, sizeof text, "%s failed (HRESULT 0x%08lX)", what, static_cast<unsigned long>(hr));
-    error_ = text;
+    SetError(text);
     std::fprintf(stderr, "[display] %s\n", text);
     return false;
 }
@@ -220,14 +221,14 @@ bool D3D11Display::Fail(HRESULT hr, const char* what) {
 bool D3D11Display::Init(const char* title, int width, int height) {
     std::string why;
     if (!gpu_.Init(&why)) {
-        error_ = why;
+        SetError(why);
         return false;
     }
     if (!OpenWindow(title, width, height, 0)) return false;
     hwnd_ = static_cast<HWND>(
         SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
     if (!hwnd_) {
-        error_ = "no window handle";
+        SetError("no window handle");
         return false;
     }
     describe_ = gpu_.Describe();
@@ -274,7 +275,7 @@ bool D3D11Display::EnsureSwapchain() {
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     w = std::max(w, 1);
     h = std::max(h, 1);
-    if (swapchain_ && !stale_ && std::uint32_t(w) == back_width_ && std::uint32_t(h) == back_height_) return true;
+    if (swapchain_ && back_ && !stale_ && std::uint32_t(w) == back_width_ && std::uint32_t(h) == back_height_) return true;
     stale_ = false;
     Release(back_);
     const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
@@ -375,7 +376,13 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
                         std::uint32_t texture_width, std::uint32_t texture_height) {
     if (closed_) return false;
     if (Minimized()) return true;
-    if (!EnsureSwapchain()) return false;
+    if (!EnsureSwapchain()) {
+        // A size not taken at this moment (the driver short of memory, the window between two sizes): asked for again
+        // with the next picture, a few seconds long. Without the device, or for longer, there is nothing to show on.
+        constexpr int kTries = 300;
+        return swapchain_ && gpu_.device->GetDeviceRemovedReason() == S_OK && ++not_sized_ < kTries && !closed_;
+    }
+    not_sized_ = 0;
     WaitForScreen();
     waited_ = false;
     ID3D11DeviceContext* c = gpu_.context;
