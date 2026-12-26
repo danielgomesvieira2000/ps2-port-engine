@@ -2,12 +2,15 @@
 
 #include "ps2host/updater.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -16,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "ps2host/save_file.h"
 #include "ps2host/settings.h"
 
 #ifdef _WIN32
@@ -494,12 +498,33 @@ int RunHidden(const std::wstring& command, DWORD timeout_ms) {
     return int(code);
 }
 
+/* What the updater leaves in the game's folder until the next start: the
+   executables it moved aside, their names in this list, and the folder of its
+   download, which has a file saying whose it is. Only these are deleted
+   (TidyAfterUpdate): every *.old file and any folder "update" was, a player's
+   own too. */
+constexpr const wchar_t* kAside = L"update_aside.txt";
+constexpr const wchar_t* kWork = L"update_download";
+constexpr const wchar_t* kOurs = L"made_by_the_updater.txt";
+
+/* A name for the file moved aside that nothing has: "<name>.old", or with a number. */
+fs::path AsideName(const fs::path& file) {
+    std::error_code error;
+    for (int n = 0;; ++n) {
+        fs::path aside = file;
+        aside += n ? L".old" + std::to_wstring(n) : std::wstring(L".old");
+        if (!fs::exists(aside, error)) return aside;
+    }
+}
+
+}  // namespace
+
 /* The release's files over the game's: an executable or library renamed
    .old first (one running can be renamed, not written). Undone on failure. */
-bool Install(const fs::path& from, const fs::path& folder, std::string* why) {
+bool InstallUpdate(const fs::path& from, const fs::path& folder, std::string* why) {
     std::error_code error;
     std::vector<std::pair<fs::path, fs::path>> moved;      // (in place, .old)
-    std::vector<fs::path> written;
+    std::string aside;                                     // (kAside's text: a name a line)
     bool ok = true;
     for (const auto& e : fs::recursive_directory_iterator(from, error)) {
         if (!e.is_regular_file(error)) continue;
@@ -508,9 +533,13 @@ bool Install(const fs::path& from, const fs::path& folder, std::string* why) {
         std::wstring ext = dest.extension().wstring();
         for (wchar_t& c : ext) c = wchar_t(towlower(c));
         if ((ext == L".exe" || ext == L".dll") && fs::exists(dest, error)) {
-            fs::path old = dest;
-            old += L".old";
-            DeleteFileW(old.wstring().c_str());
+            const fs::path old = AsideName(dest);
+            aside += Narrow(fs::relative(old, folder, error).wstring()) + "\n";
+            if (!save::PutWhole(folder / kAside, aside)) {
+                *why = "the game's folder cannot be written";
+                ok = false;
+                break;
+            }
             if (!MoveFileExW(dest.wstring().c_str(), old.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
                 *why = "could not move " + Narrow(dest.filename().wstring()) + " aside (" + std::to_string(GetLastError()) + ")";
                 ok = false;
@@ -523,7 +552,6 @@ bool Install(const fs::path& from, const fs::path& folder, std::string* why) {
             ok = false;
             break;
         }
-        written.push_back(dest);
     }
     if (error && ok) *why = "could not read the update (" + error.message() + ")", ok = false;
     if (!ok)
@@ -532,12 +560,22 @@ bool Install(const fs::path& from, const fs::path& folder, std::string* why) {
     return ok;
 }
 
+namespace {
+
+/* The updater's folder and what is in it, if it is the updater's. */
+void RemoveWork(const fs::path& folder) {
+    std::error_code error;
+    const fs::path work = folder / kWork;
+    if (fs::is_regular_file(work / kOurs, error)) fs::remove_all(work, error);
+}
+
 /* Download, check, unpack, put in place, start. False with `why`. */
 bool Update(const fs::path& folder, const UpdateGame& game, const Release& r, std::string* why) {
     std::error_code error;
-    const fs::path work = folder / "update";
-    fs::remove_all(work, error);
+    const fs::path work = folder / kWork;
+    RemoveWork(folder);
     if (!fs::create_directories(work, error)) return *why = "the game's folder cannot be written (" + error.message() + ")", false;
+    if (!save::PutWhole(work / kOurs, "The game's updater made this folder, and deletes it.\n")) return *why = "the game's folder cannot be written", false;
     const fs::path zip = work / Widen(game.release_name + "-" + r.version + "-windows-x64.zip");
     {
         ProgressWindow window(game.title + " - update");
@@ -588,9 +626,9 @@ bool Update(const fs::path& folder, const UpdateGame& game, const Release& r, st
         if (!(dirs == 1 && files == 0)) top = unpacked;
         if (!fs::exists(top / Widen(game.target + ".exe"), error)) return *why = "the download has no " + game.target + ".exe", false;
         window.Say("Installing " + r.version + "...");
-        if (!Install(top, folder, why)) return false;
+        if (!InstallUpdate(top, folder, why)) return false;
     }
-    fs::remove_all(work, error);
+    RemoveWork(folder);
     // The new version started (its own processor check picks its build).
     std::wstring line = L"\"" + (folder / Widen(game.target + ".exe")).wstring() + L"\"";
     STARTUPINFOW startup{};
@@ -604,25 +642,35 @@ bool Update(const fs::path& folder, const UpdateGame& game, const Release& r, st
     return true;
 }
 
-/* A last update's leftovers: the executables it moved aside (beside the
-   game: the release's are there), its folder. */
-void Tidy(const fs::path& folder) {
-    std::error_code error;
-    for (const auto& e : fs::directory_iterator(folder, error)) {
-        if (!e.is_regular_file(error) || e.path().extension() != L".old") continue;
-        std::error_code gone;
-        if (fs::remove(e.path(), gone)) std::fprintf(stderr, "[update] removed %s\n", Narrow(e.path().filename().wstring()).c_str());
-    }
-    fs::remove_all(folder / "update", error);
-}
-
 }  // namespace
+
+/* A last update's leftovers: the executables it moved aside, by its own list, and its folder. */
+void TidyAfterUpdate(const fs::path& folder) {
+    std::error_code error;
+    std::ifstream list(folder / kAside);
+    std::string line, left;
+    while (std::getline(list, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const fs::path name = Widen(line);
+        // (a file of this folder or one in it, moved aside: nothing else, whatever the list says)
+        if (name.empty() || name.is_absolute() || name.has_root_path() || name.extension().wstring().rfind(L".old", 0) != 0) continue;
+        if (std::any_of(name.begin(), name.end(), [](const fs::path& part) { return part == L".."; })) continue;
+        std::error_code gone;
+        if (!fs::is_regular_file(folder / name, gone)) continue;
+        if (fs::remove(folder / name, gone)) std::fprintf(stderr, "[update] removed %s\n", line.c_str());
+        else left += line + "\n";                          // (in use still: the next start's)
+    }
+    list.close();
+    if (left.empty()) fs::remove(folder / kAside, error);
+    else save::PutWhole(folder / kAside, left);
+    RemoveWork(folder);
+}
 
 constexpr std::chrono::seconds kCheckS{4};       // the start held for the check at most
 
 bool CheckForUpdate(const fs::path& folder, const UpdateGame& game) {
     if (game.github.empty() || game.release_name.empty()) return false;
-    Tidy(folder);
+    TidyAfterUpdate(folder);
     if (!SettingOn("update_check", true)) {
         std::fprintf(stderr, "[update] the check is off (update_check=0)\n");
         return false;
@@ -679,8 +727,7 @@ bool CheckForUpdate(const fs::path& folder, const UpdateGame& game) {
         return true;
     }
     std::fprintf(stderr, "[update] the update failed: %s\n", why.c_str());
-    std::error_code error;
-    fs::remove_all(folder / "update", error);
+    RemoveWork(folder);
     if (std::getenv("PS2HOST_TEST_UPDATE")) return false;
     const std::string title = game.title + " - update";
     const std::string text = "The update could not be installed:\n" + why +
