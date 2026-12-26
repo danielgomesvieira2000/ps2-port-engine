@@ -271,10 +271,18 @@ filter is most, then the alpha test's discards.
 
 In a player's run (a folder for the settings) pipelines come from a cache
 kept there (gpu_pipeline_cache.bin) and the keys drawn with are listed
-beside it (gpu_pipelines.txt). A worker thread makes them: the listed keys
+beside it (gpu_pipelines.txt). Worker threads make them: the listed keys
 and the game's own (`SetGpuPipelineHints`) from the start, a new kind of
-draw when it first comes - drawn meanwhile with the whole shader's pipeline
-for its blend (made at once if there is none). A cold driver takes 0.3-0.7 s
+draw when it first comes - drawn meanwhile with the narrowest pipeline made
+that does all it needs and more (`StandIn`), or, with none, its own made at
+once. The start waits (`PipelineWarmProgress`, PREPARING GRAPHICS) for the
+keys this start draws with - its internal scale's, its texture pack's
+(`SetPipelineHintsFor`); the others follow while the game begins. A native
+mesh's key is in the list like any other: without them a first start stood
+still for 2-6 s at each new kind as the first room came (Intel UHD), the
+whole shader made for a stand-in on the renderer's own thread. The whole
+shader is now made for `PS2HOST_GPU_UBERSHADER` alone. The list again after
+new kinds of draws: tools/make_pipeline_hints.py. A cold driver takes 0.3-2 s
 for one; none is made in the middle of a race. Scripted runs keep no cache
 and make every pipeline at once, so their pictures test the specialised
 shaders. `PS2HOST_PIPELINE_LOG=1` logs each pipeline made and how long it

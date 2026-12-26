@@ -35,6 +35,7 @@
 #include "whole_file.h"
 #include "ps2gpu/render_census.h"
 
+#include <condition_variable>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #pragma comment(lib, "d3dcompiler.lib")
@@ -281,7 +282,8 @@ struct Variant {
     std::vector<std::uint8_t> dxbc;
 };
 std::mutex g_variants_lock;
-std::map<std::tuple<const char*, std::uint32_t, bool>, std::shared_ptr<Variant>> g_variants;
+std::condition_variable g_variants_made;
+std::map<std::tuple<const char*, std::uint32_t, bool>, std::shared_ptr<Variant>> g_variants;    // (null: another thread's at it)
 
 std::filesystem::path VariantDir() {
     std::filesystem::path dir = PipelineCacheDir();
@@ -307,9 +309,13 @@ bool WholeDxbc(const std::vector<std::uint8_t>& code) {
 
 std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value, bool tags) {
     {
-        std::lock_guard<std::mutex> hold(g_variants_lock);
-        auto found = g_variants.find({hlsl, value, tags});
-        if (found != g_variants.end()) return found->second;
+        std::unique_lock<std::mutex> hold(g_variants_lock);
+        std::shared_ptr<Variant>& at = g_variants[{hlsl, value, tags}];
+        static std::set<const void*> asked;
+        if (!asked.insert(&at).second) {
+            g_variants_made.wait(hold, [&] { return at != nullptr; });
+            return at;
+        }
     }
     auto v = std::make_shared<Variant>();
     const std::size_t length = std::strlen(hlsl);
@@ -330,11 +336,17 @@ std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value, bool
                                            {nullptr, nullptr}};
         ID3DBlob* code = nullptr;
         ID3DBlob* errors = nullptr;
+        const auto began = std::chrono::steady_clock::now();
         if (SUCCEEDED(D3DCompile(hlsl, length, "gs.frag", macros, nullptr, "main", "ps_5_0",
                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors))) {
             const auto* bytes = static_cast<const std::uint8_t*>(code->GetBufferPointer());
             v->dxbc.assign(bytes, bytes + code->GetBufferSize());
             PutWhole(file, v->dxbc.data(), v->dxbc.size());
+            static const bool log = std::getenv("PS2HOST_PIPELINE_LOG") != nullptr;
+            if (log)
+                std::fprintf(stderr, "[d3d11] gs.frag for features %03X%s: %zu KB, compiled in %.0f ms\n", unsigned(value & 0xFFF),
+                             tags ? " with the tags" : "", v->dxbc.size() / 1024,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
         } else {
             if (errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
             Unsupported("a specialisation of gs.frag that fxc did not compile (the whole shader draws)");
@@ -342,8 +354,12 @@ std::shared_ptr<Variant> Specialised(const char* hlsl, std::uint32_t value, bool
         Release(code);
         Release(errors);
     }
-    std::lock_guard<std::mutex> hold(g_variants_lock);
-    return g_variants.emplace(std::make_tuple(hlsl, value, tags), v).first->second;
+    {
+        std::lock_guard<std::mutex> hold(g_variants_lock);
+        g_variants[{hlsl, value, tags}] = v;
+    }
+    g_variants_made.notify_all();
+    return v;
 }
 
 /* Whether a vertex shader's mad is a fused multiply-add here. Direct3D 11 leaves it to the GPU (either rounding is
@@ -469,9 +485,10 @@ MadeShader MakePixelShader(const void* code, std::size_t bytes) {
 /* The whole gs.frag, one for all pipelines (490 KB for the driver to compile): what draws until a variant is there. */
 std::mutex g_whole_shaders_lock;
 std::map<const void*, MadeShader> g_whole_shaders;
-MadeShader WholeShader(const void* code, std::size_t bytes) {
+MadeShader WholeShader(const void* code, std::size_t bytes, bool made_only = false) {
     std::lock_guard<std::mutex> hold(g_whole_shaders_lock);
     auto found = g_whole_shaders.find(code);
+    if (found == g_whole_shaders.end() && made_only) return {};
     if (found == g_whole_shaders.end()) found = g_whole_shaders.emplace(code, MakePixelShader(code, bytes)).first;
     if (found->second.shader) found->second.shader->AddRef();
     return found->second;
@@ -486,7 +503,7 @@ struct Pipeline {
     ID3D11BlendState* blend = nullptr;
     std::vector<Slot> vs_slots, ps_slots, cs_slots;
     /* gs.frag without a game's tags (its kTags 0), for the draws whose blend_ops carry none; `ps` is then the whole
-       shader until a draw with a tag asked for the variant with them (Tagged). Null: `ps` draws everything. */
+       shader, or none, until a draw with a tag asked for the variant with them (Tagged). Null: `ps` draws everything. */
     ID3D11PixelShader* plain = nullptr;
     std::vector<Slot> plain_slots;
     const char* hlsl = nullptr;
@@ -503,6 +520,16 @@ struct Pipeline {
     bool logic = false;                     // a logic op: drawn into the target's UINT view
     bool dyn_stride = false;                // GraphicsDesc::set_strides: the strides bound stay
 };
+
+/* Its variant with the tags made aside. */
+void MakeTagged(Pipeline* p, std::launch how) {
+    p->tagged_asked = true;
+    p->tagged = std::async(how, [hlsl = p->hlsl, features = p->features] {
+        const std::shared_ptr<Variant> v = Specialised(hlsl, features, true);
+        return v->dxbc.empty() ? MadeShader{} : MakePixelShader(v->dxbc.data(), v->dxbc.size());
+    });
+    if (how == std::launch::deferred) p->tagged.wait();
+}
 
 /* A read-back: what the GPU copied into a staging resource, to go into host
    memory once waited for. */
@@ -1344,21 +1371,18 @@ ID3D11DepthStencilState* DepthState(const Exec& x, const Pipeline& p) {
 constexpr std::size_t kBlendOpsAt = 120;    // gs.frag's Params: blend_ops
 constexpr std::uint32_t kTagBits = 1u << 19 | 1u << 21 | 1u << 27;      // (what gs.frag asks Told for)
 
-/* The variant with the tags, for a pipeline a tagged draw came to: compiled aside (the whole shader draws meanwhile),
-   or at once in a scripted run, whose pictures must not hang on when. */
+/* The variant with the tags, for a pipeline a tagged draw came to: compiled aside (the whole shader draws meanwhile,
+   where it is made already - else the draw waits: the variant is a fraction of it), or at once in a scripted run,
+   whose pictures must not hang on when. */
 void Tagged(Pipeline* p) {
-    if (!p->tagged_asked) {
-        p->tagged_asked = true;
-        const auto how = PipelineCacheDir().empty() ? std::launch::deferred : std::launch::async;
-        p->tagged = std::async(how, [hlsl = p->hlsl, features = p->features] {
-            const std::shared_ptr<Variant> v = Specialised(hlsl, features, true);
-            return v->dxbc.empty() ? MadeShader{} : MakePixelShader(v->dxbc.data(), v->dxbc.size());
-        });
-        if (how == std::launch::deferred) p->tagged.wait();
-    }
+    if (!p->tagged_asked) MakeTagged(p, PipelineCacheDir().empty() ? std::launch::deferred : std::launch::async);
+    if (p->tagged.valid() && !p->ps) p->tagged.wait();
     if (!p->tagged.valid() || p->tagged.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
     MadeShader made = p->tagged.get();
-    if (!made.shader) return;               // (none: the whole one goes on)
+    if (!made.shader) {                     // (none: the whole one goes on, or the one without the tags)
+        if (!p->ps && p->plain) (p->ps = p->plain)->AddRef(), p->ps_slots = p->plain_slots;
+        return;
+    }
     Release(p->ps);
     p->ps = made.shader;
     p->ps_slots = std::move(made.slots);
@@ -2332,6 +2356,12 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
                 p->plain_slots = std::move(made.slots);
                 p->hlsl = hlsl;
                 p->features = features;
+                // The one with the tags asked for with it where a player's draws may carry them - a soft particle
+                // (blended, no mesh), a texture pack's surface detail (a mesh's replaced texture) - not waited for
+                // as the first comes.
+                const bool mesh = !desc.vertex_field_count;
+                if (p->plain && !PipelineCacheDir().empty() && (mesh ? (features & 2u) != 0 : desc.blend.on && (features & 1u)))
+                    MakeTagged(p, std::launch::async);
             } else if (!variant->dxbc.empty()) {
                 code = variant->dxbc.data();
                 bytes = variant->dxbc.size();
@@ -2341,8 +2371,9 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
         const std::size_t all_bytes = p->logic ? ps->uint_dxbc_bytes : ps->dxbc_bytes;
         MadeShader made;
         if (code != all) made = MakePixelShader(code, bytes);
-        if (!made.shader) made = hlsl ? WholeShader(all, all_bytes) : MakePixelShader(all, all_bytes);     // (a kept one damaged: too)
-        if (!made.shader) return false;
+        // (Beside a variant without the tags only if there is one: a native mesh's took an integrated GPU 6 s.)
+        if (!made.shader) made = hlsl ? WholeShader(all, all_bytes, p->plain != nullptr) : MakePixelShader(all, all_bytes);     // (a kept one damaged: too)
+        if (!made.shader && !p->plain) return false;
         p->ps = made.shader;
         p->ps_slots = std::move(made.slots);
     }
