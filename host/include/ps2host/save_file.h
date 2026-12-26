@@ -22,6 +22,7 @@
 #define PS2HOST_SAVE_FILE_H
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <utility>
@@ -135,6 +136,11 @@ private:
     Options options_;
     std::vector<std::string> set_aside_;
 };
+
+/* A file of any kind written whole: to "<file>.new" beside it, the disk made to take it, then put in its place in one
+   step - whoever looks, and a power cut, finds the old one or the new one. With `backup` the one before is kept there.
+   False: not written, the old one is as it was. */
+bool PutWhole(const std::filesystem::path& file, const std::string& text, const std::filesystem::path& backup = {});
 
 /* Bytes as text and back (a block of a game's state no one has named yet). */
 std::string ToBase64(const std::uint8_t* bytes, std::size_t size);
