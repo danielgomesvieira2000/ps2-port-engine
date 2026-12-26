@@ -3631,7 +3631,13 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
             const float reach = a1 > a0 ? std::fabs(c1 - c0) / (a1 - a0) : 0.0f;
             if (own || (narrowed && across && reach > 1.01f * texel_s)) {
                 if (!last_end || out > 0.0f) return last_end ? c1 : c0;
-                const float back = std::max(reach / (own ? across ? fine.x : fine.y : float(scale_)), std::min(reach, across ? texel_s : texel_t));
+                // (The last texel's middle before the far edge: half a texel in from an edge between two texels, a whole one
+                // from an edge half a texel on, as games write them for bilinear.)
+                const float texel = across ? texel_s : texel_t, u = c1 / texel;
+                const float inside = c1 >= c0 ? u - (std::ceil(u - 0.5f - 1e-3f) - 0.5f) : std::floor(u + 0.5f + 1e-3f) + 0.5f - u;
+                // ...and never less than the GS's own last pixel reads.
+                const float last = (a1 - std::max(std::ceil(a0), std::ceil(a1) - 1.0f)) * reach;
+                const float back = std::max(reach / (own ? across ? fine.x : fine.y : float(scale_)), std::min(last, std::clamp(inside, 0.0f, 1.0f) * texel));
                 return c1 - std::copysign(std::min(back, std::fabs(c1 - c0)), c1 - c0);
             }
             const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
