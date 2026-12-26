@@ -263,7 +263,7 @@ struct VideoDecoder::Impl {
 
     /* Decodes what is complete in `es` (everything at the stream's end). */
     void Run() {
-        while (!Failed()) {
+        while (!Failed() && !Enough()) {
             const std::size_t start = FindStart(es.data(), es.size(), scan);
             if (start >= es.size()) {
                 scan = es.size() > 2 ? es.size() - 2 : 0;
@@ -284,7 +284,11 @@ struct VideoDecoder::Impl {
                     if (next == 0x00 || next == 0xB3 || next == 0xB7 || next == 0xB8) break;
                     end += 3;
                 }
-                if (end >= es.size() && !finished) { scan = start; break; }
+                if (end >= es.size() && !finished) {
+                    if (end - start > kLongestPicture) Fail("a picture without an end");
+                    scan = start;
+                    break;
+                }
                 DecodePicture(start, end);
             } else {
                 end = FindStart(es.data(), es.size(), start + 4);
@@ -305,6 +309,13 @@ struct VideoDecoder::Impl {
             scan = 0;
         }
     }
+
+    /* Pictures waiting to be taken (Next): past so many bytes of them decoding pauses, and goes on as they are taken.
+       A few bytes of a file can say a picture of 4096 x 4096: decoded as fast as they are fed, they filled the memory. */
+    static constexpr std::size_t kMostWaiting = std::size_t(256) << 20;
+    static constexpr std::size_t kLongestPicture = std::size_t(16) << 20;     // coded, in bytes
+    std::size_t waiting = 0;
+    bool Enough() const { return waiting >= kMostWaiting; }
 
     void DecodePicture(std::size_t start, std::size_t end) {
         if (!have_sequence) return;                  // pictures before any header: passed over
@@ -367,6 +378,14 @@ struct VideoDecoder::Impl {
         }
     }
 
+    /* Decodes what there is, and gives out the last pictures at the stream's end - as far as they are taken. */
+    bool flushed = false;
+    void Go() {
+        const bool failed = Failed();
+        Run();
+        if (finished && !failed && !flushed && !Enough()) flushed = true, Flush();
+    }
+
     void Flush() {
         if (refs[1]) Output(*refs[1]);
         refs[0].reset();
@@ -384,6 +403,7 @@ struct VideoDecoder::Impl {
         p.cr = f.plane[2];
         p.type = f.type;
         p.number = shown++;
+        waiting += p.y.size() + p.cb.size() + p.cr.size();
         ready.push_back(std::move(p));
     }
 
@@ -419,16 +439,24 @@ struct VideoDecoder::Impl {
                 increment += v;
                 break;
             }
+            // Its place before the skipped ones are written: a damaged slice may skip past the picture's end.
+            if (increment >= mb_width * mb_height - address) {
+                Damage("a macroblock past the picture");
+                damaged_now = false;
+                Conceal(address + 1, (row + 1) * mb_width);
+                return;
+            }
             if (!first && increment > 1) {
+                if (type == 1) {                     // (an I picture has every macroblock, and may have no reference)
+                    Damage("a skipped macroblock in an I picture");
+                    damaged_now = false;
+                    Conceal(address + 1, (row + 1) * mb_width);
+                    return;
+                }
                 for (int k = 1; k < increment; ++k) Skipped(address + k);
             }
             address += increment;
             first = false;
-            if (address >= mb_width * mb_height) {
-                Damage("a macroblock past the picture");
-                damaged_now = false;
-                return;
-            }
             at_macroblock = address;
             Macroblock(b, address);
             if (damaged_now) {
@@ -472,6 +500,7 @@ struct VideoDecoder::Impl {
 
     int MotionVector(Bits& b, int direction, int axis) {
         const int r_size = f_code[direction][axis] - 1;
+        if (r_size < 0) { Damage("a motion vector of no size"); return 0; }
         u32 length = 0;
         int code = b.Vlc(MotionCode(), &length);
         if (!length) { Damage("a bad motion code"); return 0; }
@@ -701,22 +730,22 @@ VideoDecoder::~VideoDecoder() = default;
 void VideoDecoder::Feed(const u8* data, std::size_t n) {
     if (impl_->Failed() || impl_->finished) return;
     impl_->es.insert(impl_->es.end(), data, data + n);
-    impl_->Run();
+    impl_->Go();
 }
 
 void VideoDecoder::Finish() {
     if (impl_->finished) return;
     impl_->finished = true;
-    if (!impl_->Failed()) {
-        impl_->Run();
-        impl_->Flush();
-    }
+    impl_->Go();
 }
 
 bool VideoDecoder::Next(Picture* out) {
     if (impl_->ready.empty()) return false;
     *out = std::move(impl_->ready.front());
     impl_->ready.pop_front();
+    const bool paused = impl_->Enough();
+    impl_->waiting -= out->y.size() + out->cb.size() + out->cr.size();
+    if (paused) impl_->Go();
     return true;
 }
 
@@ -771,8 +800,8 @@ void ProgramStream::Feed(const u8* data, std::size_t n, std::vector<u8>* video, 
             if (audio_stream) audio_id_ = id;
             std::vector<u8>* to = id == 0xE0 ? video : audio;
             std::size_t h = 6;
-            if ((p[6] >> 6) == 2) {                   // MPEG-2's PES header
-                h = 9 + p[8];
+            if (length > 6 && (p[6] >> 6) == 2) {     // MPEG-2's PES header
+                h = length > 8 ? 9 + p[8] : length;
             } else {                                  // MPEG-1's
                 while (h < length && p[h] == 0xFF) ++h;
                 if (h < length && (p[h] >> 6) == 1) h += 2;
