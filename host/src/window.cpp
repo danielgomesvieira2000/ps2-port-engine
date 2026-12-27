@@ -10,6 +10,7 @@
  * (FrameDone).
  */
 
+#include "ps2host/phone_log.h"
 #include "ps2host/latency.h"
 #include "ps2host/platform.h"
 #include "stb_easy_font.h"      // the overlay's text where there is no GDI; the loading screen's
@@ -456,6 +457,14 @@ bool WindowFocused() {
 #endif
 #ifdef _WIN32
     return g_window && GetForegroundWindow() == g_window;
+#else
+    return false;
+#endif
+}
+
+bool TakeCameBack() {
+#ifdef PS2HOST_VULKAN
+    return ps2gpu::TakeCameBack();
 #else
     return false;
 #endif
@@ -1023,7 +1032,12 @@ void RefreshOverlay(bool force) {
         lines.push_back(text);
         // "fps_detail" (a phone's PERFORMANCE OVERLAY at FPS + CPU): which
         // part is busy - the one near 100% the limit.
-        if (SettingOn("fps_detail", false)) {
+#ifdef __ANDROID__
+        constexpr bool kDetail = true;
+#else
+        constexpr bool kDetail = false;
+#endif
+        if (SettingOn("fps_detail", kDetail)) {
             const std::string load = HeavyThreadLoad();
             if (!load.empty()) lines.push_back(load);
             // The GPU's own time on the game's drawing (its timestamps): near
@@ -1041,6 +1055,9 @@ void RefreshOverlay(bool force) {
             last_ns = busy;
             last_at = now;
         }
+#ifdef __ANDROID__
+        if (const std::string phone = PhoneLine(); !phone.empty()) lines.push_back(phone);
+#endif
     }
 #endif
     // A badge (a game's few words, at the top right) when no panel is up;

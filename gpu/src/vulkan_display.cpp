@@ -554,7 +554,25 @@ void VulkanDisplay::MakeStamps() {
 
 bool VulkanDisplay::CreateSwapchain() {
     VkSurfaceCapabilitiesKHR caps;
+#ifdef __ANDROID__
+    // The app was in the background: its surface is gone with the window it had; one for the window there now. None yet:
+    // nothing shown, and asked again at the next picture.
+    if (surface_gone_.exchange(false) || !surface_) {
+        DestroySwapchain();
+        if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+        if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
+            surface_ = VK_NULL_HANDLE;
+            return true;
+        }
+    }
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps) != VK_SUCCESS) {
+        surface_gone_ = true;
+        return true;
+    }
+#else
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps);
+#endif
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     extent_ = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent
@@ -643,7 +661,18 @@ bool VulkanDisplay::CreateSwapchain() {
     latency.latencyModeEnable = VK_TRUE;
     if (low_latency_) sci.pNext = &latency;
     VkSwapchainKHR created = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+    if (const VkResult made = vkCreateSwapchainKHR(device_, &sci, nullptr, &created);
+        made == VK_ERROR_SURFACE_LOST_KHR || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || made == VK_ERROR_INITIALIZATION_FAILED) {
+        DestroySwapchain();
+        surface_gone_ = true;
+        return true;
+    } else if (!Check(made, "vkCreateSwapchainKHR")) {
+        return false;
+    }
+#else
     if (!Check(vkCreateSwapchainKHR(device_, &sci, nullptr, &created), "vkCreateSwapchainKHR")) return false;
+#endif
     DestroySwapchain();
     swapchain_ = created;
     ApplyBoost();
@@ -821,6 +850,12 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
         stale_ = true;
         return miss("the swapchain out of date", r);
     }
+#ifdef __ANDROID__
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_gone_ = stale_ = true;
+        return miss("the surface gone", r);
+    }
+#endif
     if (r != VK_SUBOPTIMAL_KHR && !Check(r, "vkAcquireNextImageKHR")) {
         *ok = false;
         return false;
@@ -2337,7 +2372,8 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
     // Android says SUBOPTIMAL for every picture of a turned screen not
     // pre-rotated (the compositor turns it): shown, and not a reason to make
     // the swapchain again.
-    const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR;
+    const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR;
+    if (r == VK_ERROR_SURFACE_LOST_KHR) surface_gone_ = true;
     if (r == VK_SUBOPTIMAL_KHR) return true;
 #else
     const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR;

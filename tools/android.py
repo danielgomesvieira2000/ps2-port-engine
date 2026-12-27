@@ -189,6 +189,7 @@ def manifest(game, settings: dict) -> str:
     <application android:label="{label}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:hasFragileUserData="true"
         android:appCategory="game"
         android:isGame="true"
         android:extractNativeLibs="false"
@@ -212,6 +213,16 @@ def manifest(game, settings: dict) -> str:
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
         </activity>
+        <!-- the game's folder in the system's Files app (PortFiles.java) -->
+        <provider android:name="org.ps2port.PortFiles"
+            android:authorities="{package}.files"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>
 """.format(package=package, label=escape(label), library=target_name(game))
@@ -291,7 +302,8 @@ def apk(game, libraries: dict, t) -> str:
         for abi, library in libraries.items():
             z.write(library, "lib/%s/lib%s.so" % (abi, target_name(game)), compress_type=zipfile.ZIP_STORED)
     name = re.sub(r"[^A-Za-z0-9]+", "", settings.get("title", target_name(game)).split(":")[0]) or target_name(game)
-    out = os.path.join(work, "%s-%s-android.apk" % (name, version))
+    only = "" if "arm64-v8a" in libraries else "-" + "-".join(libraries)      # (the emulator's beside the phones')
+    out = os.path.join(work, "%s-%s-android%s.apk" % (name, version, only))
     aligned = os.path.join(stage, "aligned.apk")
     run([t["zipalign"], "-f", "-P", "16", "4", unaligned, aligned])
     path, password = keystore(t)

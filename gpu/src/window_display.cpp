@@ -429,6 +429,10 @@ std::uint16_t TriggerInput(SDL_GamepadAxis axis, int value) {
 }
 }  // namespace
 
+namespace {
+std::atomic<std::uint64_t> g_came_back{0};      // TakeCameBack's: when (SDL's ticks)
+}
+
 void SdlWindowDisplay::TestTap(int button, int with) {
     if (!test_pad_) {
         if (!g_use_controllers) {               // (a scripted run reads no other: SDL_EVENT_GAMEPAD_ADDED)
@@ -531,6 +535,15 @@ bool SdlWindowDisplay::Pump() {
             closed_ = true;
         }
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) stale_ = true;
+#ifdef __ANDROID__
+        // (Pump stood still in between, SDL's: the sound too. The window there now is another.)
+        if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            std::fprintf(stderr, "[window] back in front: a new surface\n");
+            surface_gone_ = stale_ = true;
+            g_came_back = std::max<std::uint64_t>(SDL_GetTicks(), 1);
+        }
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND) std::fprintf(stderr, "[window] to the background\n");
+#endif
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_RETURN &&
             (e.key.mod & SDL_KMOD_ALT))
             SetFullscreen(!Fullscreen());
@@ -753,6 +766,11 @@ Display::PadState ReadPad(SDL_Gamepad* pad, std::uint16_t tapped) {
 }
 }  // namespace
 
+bool TakeCameBack() {
+    if (!g_came_back.load(std::memory_order_relaxed)) return false;
+    return SDL_GetTicks() - g_came_back.exchange(0) < 3000;
+}
+
 namespace {
 std::mutex g_touch_lock;
 Display::PadState g_touch;          // SetTouchPad's
@@ -901,7 +919,8 @@ bool SdlWindowDisplay::KeyDown(int scancode) const {
     int n = 0;
     const bool* keys = SDL_GetKeyboardState(&n);
 #ifdef __ANDROID__
-    if (scancode == SDL_SCANCODE_ESCAPE && keys && SDL_SCANCODE_AC_BACK < n && keys[SDL_SCANCODE_AC_BACK]) return true;
+    if (scancode == SDL_SCANCODE_ESCAPE && ((keys && SDL_SCANCODE_AC_BACK < n && keys[SDL_SCANCODE_AC_BACK]) ||
+                                            tapped_keys_[SDL_SCANCODE_AC_BACK].load(std::memory_order_relaxed))) return true;
 #endif
     if (scancode < 0) return false;
     if (std::size_t(scancode) < std::size(tapped_keys_) && tapped_keys_[scancode].load(std::memory_order_relaxed)) return true;
