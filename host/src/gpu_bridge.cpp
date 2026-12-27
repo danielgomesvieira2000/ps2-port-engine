@@ -3882,6 +3882,13 @@ u32 WantedScale(const ps2gpu::Display* display) {
    cannot hold a device, the game ended with that said rather than resetting it for good.
    PS2HOST_GPU_LOSE_AT_FRAME=n (a test): the device taken as lost at frame n. */
 bool RecoverLostGpu(Bridge& b, u64 frame) {
+    // PS2HOST_TEST_MSAA=4@7500,1@8800 (a test): the player's MSAA changed at those frames, as in SETTINGS.
+    static const char* const msaa_at = std::getenv("PS2HOST_TEST_MSAA");
+    for (const char* at = msaa_at; at && *at; at = std::strchr(at, ',') ? std::strchr(at, ',') + 1 : nullptr) {
+        unsigned samples = 0;
+        unsigned long long when = 0;
+        if (std::sscanf(at, "%u@%llu", &samples, &when) == 2 && when == frame) ps2gpu::SetGpuMsaa(samples);
+    }
     static const u64 lose_at = std::getenv("PS2HOST_GPU_LOSE_AT_FRAME")
                                    ? std::strtoull(std::getenv("PS2HOST_GPU_LOSE_AT_FRAME"), nullptr, 10) : 0;
     static bool lost_once = false;

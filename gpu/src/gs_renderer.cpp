@@ -1660,7 +1660,6 @@ void VulkanGsRenderer::ApplyMsaa(bool starting) {
     last_pipeline_key_ = ~0u;
     last_baked_key_ = ~0ull;
     stand_ins_.clear();
-    if (scene_) scene_->SetSamples(msaa_samples_);
     drawn_ = DrawState{};
     open_target_ = open_depth_ = nullptr;
     open_msaa_ = false;
@@ -1669,6 +1668,7 @@ void VulkanGsRenderer::ApplyMsaa(bool starting) {
         std::fprintf(stderr, "[ps2gpu] MSAA: its expansion did not load - off\n");
         msaa_samples_ = 1;
     }
+    if (scene_) scene_->SetSamples(msaa_samples_);       // (the new number: its passes are of these samples from now)
     std::fprintf(stderr, "[ps2gpu] MSAA: %ux\n", msaa_samples_);
     // The multisampled pipelines the last runs drew with (WarmPipelines left
     // them for their samples), asked of the workers now: not each made the
