@@ -117,6 +117,7 @@ VkBlendFactor FactorOf(gfx::Factor f) {
         case gfx::Factor::kOneMinusDestAlpha: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
         case gfx::Factor::kSecondAlpha: return VK_BLEND_FACTOR_SRC1_ALPHA;
         case gfx::Factor::kOneMinusSecondAlpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        case gfx::Factor::kConstant: return VK_BLEND_FACTOR_CONSTANT_COLOR;
     }
     return VK_BLEND_FACTOR_ZERO;
 }
@@ -463,7 +464,8 @@ gfx::Pipeline VulkanGpu::MakeGraphicsPipeline(const gfx::GraphicsDesc& d, gfx::P
     VkVertexInputBindingDescription bindings[4];
     VkVertexInputAttributeDescription attributes[8];
     for (std::uint32_t i = 0; i < std::min(d.vertex_buffer_count, 4u); ++i)
-        bindings[i] = {d.vertex_buffers[i].slot, d.vertex_buffers[i].stride, VK_VERTEX_INPUT_RATE_VERTEX};
+        bindings[i] = {d.vertex_buffers[i].slot, d.vertex_buffers[i].stride,
+                       d.vertex_buffers[i].per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
     for (std::uint32_t i = 0; i < std::min(d.vertex_field_count, 8u); ++i)
         attributes[i] = {d.vertex_fields[i].location, d.vertex_fields[i].slot, FormatOf(d.vertex_fields[i].format),
                          d.vertex_fields[i].offset};
@@ -501,6 +503,7 @@ gfx::Pipeline VulkanGpu::MakeGraphicsPipeline(const gfx::GraphicsDesc& d, gfx::P
     }
     blending.attachmentCount = d.colour ? 1 : 0;
     blending.pAttachments = d.colour ? &blend : nullptr;
+    for (float& c : blending.blendConstants) c = d.blend.constant;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = d.depth_test ? VK_TRUE : VK_FALSE;
     depth.depthWriteEnable = d.depth_write ? VK_TRUE : VK_FALSE;
@@ -949,9 +952,10 @@ void VulkanCommands::Draw(std::uint32_t vertices, std::uint32_t first) {
     vkCmdDraw(cmd, vertices, 1, first, 0);
 }
 
-void VulkanCommands::DrawIndexed(std::uint32_t indices) {
+void VulkanCommands::DrawIndexed(std::uint32_t indices, std::uint32_t first, std::int32_t base, std::uint32_t instances,
+                                 std::uint32_t first_instance) {
     Add(render_census::kVkDraws);
-    vkCmdDrawIndexed(cmd, indices, 1, 0, 0, 0);
+    vkCmdDrawIndexed(cmd, indices, instances, first, base, first_instance);
 }
 
 }  // namespace ps2gpu

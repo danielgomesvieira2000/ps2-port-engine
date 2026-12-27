@@ -1,0 +1,176 @@
+#pragma once
+/*
+ * The own renderer (Outbreak's docs/native/RENDERER.md, section 22): a game's
+ * scene drawn from ps2gpu/scene.h's things and materials, on gfx.h alone -
+ * nothing of the console's graphics chip in it.
+ *
+ * Meshes stand in vertex and index buffers of many. A picture's things and
+ * draws are two arrays the shaders read; a draw's number comes with it as an
+ * instance's, so what changes between two draws is at most the image and the
+ * pipeline - and pipelines are few: a blend, holes or none, a pack's detail or
+ * none, all known and made at the start.
+ *
+ * It draws into a pass that is open (Record): whose, it does not ask. While
+ * another renderer shares the picture that one opens it, and draws are handed
+ * over in the game's order.
+ */
+
+#include "gfx.h"
+#include "ps2gpu/scene.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace ps2gpu {
+
+/* Pipelines asked for at a start and those of them made (PipelineWarmProgress). */
+extern std::atomic<std::size_t> g_scene_pipelines_made, g_scene_pipelines_asked;
+
+class SceneRenderer {
+public:
+    /* `images`: the layout of an image's set - binding 0, sampled in the fragment stage. */
+    SceneRenderer(gfx::Device& device, gfx::SetLayout images) : g_(device), images_(images) {}
+    ~SceneRenderer();                       // (the GPU done with all)
+    /* False: this device cannot draw so. `cache` may be null; it outlives this. */
+    bool Init(gfx::PipelineCache cache, gfx::Set blank);
+    /* The pipelines for a pass of so many samples, made from now on; those of another number go (the GPU idle). */
+    void SetSamples(std::uint32_t samples);
+
+    /* A mesh of these triangles, under its key for good; the same key again: nothing. */
+    void UploadMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
+                    std::size_t index_count);
+    void UploadMesh(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
+                    std::size_t index_count);
+    void ReleaseMesh(std::uint64_t key);
+    bool HasMesh(std::uint64_t key) const { return meshes_.count(key) != 0; }
+
+    /* What a draw is sampled from: the image's set (its sampler with it), its size in the game's texels, the alpha of
+       it that is opaque, a pack's detail or null. */
+    struct Images {
+        gfx::Set image = nullptr, detail = nullptr;
+        std::uint32_t width = 1, height = 1;
+        float opaque = 1.0f;
+        std::uint32_t least_alpha = 0;      // no texel's is less, in 128ths
+    };
+    /* A draw after those before it, in a picture of this size. */
+    void Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height);
+    bool Empty() const { return draws_.empty(); }
+    std::size_t Waiting() const { return draws_.size(); }
+    /* What was added and not recorded, forgotten. */
+    void Drop() { things_.clear(), records_.clear(), draws_.clear(), rows_.clear(), lists_.clear(), rows_begin_ = 0; }
+    /* All that was added, into the open pass: viewport and scissor are set already, everything else is set here. How many
+       draws. `wrote_depth`, `read_depth`: whether any did. */
+    std::size_t Record(gfx::Commands* cmd, std::uint32_t samples, bool* read_depth, bool* wrote_depth);
+
+private:
+    /* The records, as shaders/world.glsl has them. */
+    struct ThingRecord {
+        float to_space[4][4], uv_x[4], uv_y[4], ambient[4], light[4], colour[4], tint[4], light_place[4], eye[4], picture[4],
+            bounds[4];
+    };
+    struct DrawRecord {
+        std::uint32_t thing, flags;
+        float amount, alpha, fog_colour[4], image[4], unit[2];
+        std::uint32_t light, bones;
+    };
+    static_assert(sizeof(ThingRecord) == 224 && sizeof(DrawRecord) == 64);
+
+    // ------------------------------------------------------------- meshes
+    struct Block {
+        gfx::Buffer buffer = nullptr;
+        std::uint8_t* mapped = nullptr;
+        std::uint64_t size = 0, used = 0;
+        std::uint32_t live = 0;
+    };
+    struct Mesh {
+        Block* block = nullptr;
+        std::int32_t base = 0;              // its first vertex
+        std::uint32_t first = 0, count = 0; // its indices
+        std::uint32_t least_alpha = 0;
+        bool figure = false;
+    };
+    void Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
+              std::size_t index_count, std::uint32_t least_alpha, bool figure);
+    std::unordered_map<std::uint64_t, Mesh> meshes_;
+    std::vector<Block*> blocks_;
+
+    // ---------------------------------------------------------- pipelines
+    /* A pipeline's number: the blend, kHoles, kDetail, kSamples; with Caps::states_in_pipelines the depth's test and write. */
+    static constexpr std::uint32_t kHoles = 8, kDetail = 16, kSamples = 32, kDepthShift = 6, kDepthWrites = 1u << 8,
+                                   kFigure = 1u << 9;
+    gfx::Pipeline Make(std::uint32_t key, std::uint32_t samples);
+    gfx::Pipeline PipelineFor(std::uint32_t key);
+    void Ask(std::uint32_t key, bool waited);
+    void AskAll();
+    void Work();
+    struct Made {
+        gfx::Pipeline pipeline = nullptr;
+        bool done = false, waited = false;
+    };
+    std::map<std::uint32_t, Made> pipelines_;       // (lock_'s, with all below)
+    std::deque<std::uint32_t> queue_;
+    std::uint32_t samples_ = 1;
+    int working_ = 0;
+    bool stop_ = false;
+    std::mutex lock_;
+    std::condition_variable wake_;
+    std::vector<std::thread> workers_;
+    std::array<gfx::Pipeline, 1024> known_{};        // (the renderer's thread's: PipelineFor's answers)
+
+    // ------------------------------------------------------------ records
+    /* A slot's buffers of records, free again once its commands have run. */
+    struct Chunk {
+        gfx::Buffer things = nullptr, draws = nullptr, rows = nullptr, lists = nullptr;
+        std::uint8_t *things_at = nullptr, *draws_at = nullptr, *rows_at = nullptr, *lists_at = nullptr;
+        gfx::Set set = nullptr;
+    };
+    static constexpr std::uint32_t kThings = 2048, kDraws = 4096, kRows = 1u << 15, kIndices = 1u << 19;
+    static constexpr std::uint32_t kLightRows = 9;      // (a figure's rows: its light's, then its bones')
+    struct Ring {
+        std::vector<Chunk> chunks;
+        std::size_t chunk = 0;
+        std::uint32_t things = 0, draws = 0, rows = 0, indices = 0;
+        bool reset_pending = false;
+    };
+    Ring rings_[gfx::Device::kSlots];
+    struct Lot { std::uint32_t things = 0, draws = 0, rows = 0, indices = 0; };
+    Chunk* Room(const Lot& lot, Lot* first);
+
+    struct Waiting_ {
+        const Mesh* mesh;
+        gfx::Set image, detail;
+        std::uint32_t pipeline;
+        scene::DepthTest depth;
+        bool depth_write;
+        std::uint32_t rows, rows_end;               // in rows_ (a room's: where the last figure's began)
+        std::uint32_t list, list_end;               // in lists_ (none: the mesh's own triangles)
+    };
+    std::vector<ThingRecord> things_;
+    std::vector<DrawRecord> records_;
+    std::vector<Waiting_> draws_;
+    std::vector<float> rows_;
+    std::uint32_t rows_begin_ = 0;      // the last figure's, in rows
+    std::vector<std::uint32_t> lists_;
+    scene::Thing last_thing_;
+    float last_picture_[2] = {};
+
+    gfx::Device& g_;
+    gfx::SetLayout images_ = nullptr, records_layout_ = nullptr;
+    gfx::SetPool pool_ = nullptr;
+    gfx::PipelineLayout layout_ = nullptr;
+    gfx::PipelineCache cache_ = nullptr;
+    gfx::Set blank_ = nullptr;
+    gfx::Shader vertex_ = nullptr, pixel_[4] = {};  // (HOLES 1, DETAIL 2)
+    gfx::Shader figure_vertex_ = nullptr, figure_pixel_[4] = {};
+    gfx::Buffer numbers_ = nullptr;                 // 0, 1, 2...: an instance's number, whatever it is the first of
+};
+
+}  // namespace ps2gpu

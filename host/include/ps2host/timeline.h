@@ -35,6 +35,9 @@ void NameThread(const char* name);
 /* --frame-times: each named thread's share of a core since the last call
    ("EE 21%, VIF1 worker 46%, ..."), user and system time together. */
 std::string ThreadCpu();
+/* PS2HOST_CPU_REPORT=1, over PS2HOST_GPU_REPORT's frames: each named thread's milliseconds a picture since the last call,
+   and the process's memory. Windows; elsewhere nothing. */
+std::string CpuReport(double pictures);
 /* A span of work on the calling thread, [from, to); one of the same name
    ending within 20 us before it is extended instead (the file stays small). */
 void Span(const char* name, std::uint64_t from_ns, std::uint64_t to_ns);

@@ -17,12 +17,16 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <intrin.h>
 #endif
 
 namespace ps2host::timeline {
@@ -177,6 +181,96 @@ std::string ThreadCpu() {
                           int(100.0 * double(used) / 1e7 / seconds + 0.5));
         out += one;
     }
+#endif
+    return out;
+}
+
+#ifdef _WIN32
+/* Every thread that is not one of ours by name: its cycles, and the module its first function is in (a driver's threads are
+   told apart so). */
+struct OtherThread { DWORD id; std::string from; u64 cycles; };
+std::vector<OtherThread> OtherThreads() {
+    std::vector<OtherThread> out;
+    std::vector<DWORD> ours;
+    {
+        std::lock_guard<std::mutex> hold(g_named_mutex);
+        for (const Named& n : g_named) ours.push_back(GetThreadId(n.handle));
+    }
+    using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+    static const Query query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
+    const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (all == INVALID_HANDLE_VALUE) return out;
+    THREADENTRY32 t{};
+    t.dwSize = sizeof t;
+    for (BOOL more = Thread32First(all, &t); more; more = Thread32Next(all, &t)) {
+        if (t.th32OwnerProcessID != GetCurrentProcessId() || std::find(ours.begin(), ours.end(), t.th32ThreadID) != ours.end()) continue;
+        const HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, t.th32ThreadID);
+        if (!h) continue;
+        ULONG64 cycles = 0;
+        void* start = nullptr;
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = "?";
+        QueryThreadCycleTime(h, &cycles);
+        if (query && query(h, 9 /* its first function */, &start, sizeof start, nullptr) >= 0 &&
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<const char*>(start), &module))
+            GetModuleFileNameA(module, path, sizeof path);
+        CloseHandle(h);
+        const char* name = std::strrchr(path, '\\');
+        char at[32];
+        std::snprintf(at, sizeof at, "+%llX", (unsigned long long)(module ? static_cast<char*>(start) - reinterpret_cast<char*>(module) : 0));
+        out.push_back({t.th32ThreadID, std::string(name ? name + 1 : path) + at, cycles});
+    }
+    CloseHandle(all);
+    return out;
+}
+#endif
+
+std::string CpuReport(double pictures) {
+    std::string out;
+#ifdef _WIN32
+    static std::unordered_map<std::string, u64> before;
+    static u64 process_before = 0, counter_before = 0;
+    static std::int64_t clock_before = 0;
+    char one[128];
+    // (Cycles, not the thread's times: Windows counts those in ticks of 15.6 ms. They run at the counter's own rate,
+    // which is measured over the same pictures.)
+    LARGE_INTEGER clock, rate;
+    QueryPerformanceFrequency(&rate), QueryPerformanceCounter(&clock);
+    const u64 counter = __rdtsc();
+    const double a_ms = clock_before ? double(counter - counter_before) / (double(clock.QuadPart - clock_before) * 1000.0 / double(rate.QuadPart)) : 1.0;
+    counter_before = counter, clock_before = clock.QuadPart;
+    {
+        std::lock_guard<std::mutex> hold(g_named_mutex);
+        std::unordered_map<std::string, u64> now;
+        for (const Named& n : g_named) {
+            ULONG64 cycles = 0;
+            if (QueryThreadCycleTime(n.handle, &cycles)) now[n.name] += cycles;
+        }
+        for (const auto& [name, cpu] : now) {
+            std::snprintf(one, sizeof one, "[cpu report] %s: %.4f ms\n", name.c_str(), double(cpu - before[name]) / a_ms / pictures);
+            out += one;
+        }
+        before = now;
+    }
+    static std::unordered_map<DWORD, u64> others_before;
+    for (const OtherThread& t : OtherThreads()) {
+        const double ms = double(t.cycles - others_before[t.id]) / a_ms / pictures;
+        others_before[t.id] = t.cycles;
+        if (ms < 0.01) continue;
+        std::snprintf(one, sizeof one, "[cpu report] (%s): %.4f ms\n", t.from.c_str(), ms);
+        out += one;
+    }
+    ULONG64 process = 0;
+    QueryProcessCycleTime(GetCurrentProcess(), &process);
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof memory;
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof memory);
+    std::snprintf(one, sizeof one, "[cpu report] process: %.4f ms\n[cpu report] memory: %.0f MB\n", double(process - process_before) / a_ms / pictures,
+                  double(memory.PrivateUsage) / 1048576.0);
+    out += one;
+    process_before = process;
+#else
+    (void)pictures;
 #endif
     return out;
 }

@@ -1023,6 +1023,8 @@ int Run(const Options& options) {
         else if (options.sample_vif1) SetSampleVif1Thread(true);
         else if (options.sample_renderer) SetSampleRendererThread(true);
         else StartSampler();
+    } else if (std::getenv("PS2HOST_CPU_REPORT")) {
+        SetSampleRendererThread(false);      // (the renderer's thread by its name: timeline::CpuReport)
     }
     if (!options.vu_record.empty()) Vu::RecordPrograms(options.vu_record);
     if (!options.memcard.empty()) mc2::SetCardDirectory(options.memcard);

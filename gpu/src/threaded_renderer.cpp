@@ -129,6 +129,45 @@ public:
         Put(&key, 8);
         End();
     }
+    bool StartScene() override {
+        Drain(2);
+        return inner_->StartScene();
+    }
+    void UploadSceneMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
+                         std::size_t index_count) override {
+        const std::uint64_t head[3] = {key, count, index_count};
+        Op(kUploadSceneMesh, sizeof head + count * sizeof *vertices + index_count * 4);
+        Put(head, sizeof head);
+        Put(vertices, count * sizeof *vertices);
+        Put(indices, index_count * 4);
+        End();
+    }
+    void UploadSceneFigure(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
+                           std::size_t index_count) override {
+        const std::uint64_t head[3] = {key, count, index_count};
+        Op(kUploadSceneFigure, sizeof head + count * sizeof *vertices + index_count * 4);
+        Put(head, sizeof head);
+        Put(vertices, count * sizeof *vertices);
+        Put(indices, index_count * 4);
+        End();
+    }
+    void ReleaseSceneMesh(std::uint64_t key) override {
+        Op(kReleaseSceneMesh, 8);
+        Put(&key, 8);
+        End();
+    }
+    void DrawScene(const GsDrawState& state, const scene::Draw& draw, const scene::Extra& extra) override {
+        Track(state);
+        has_last_ = false;                  // (the state the next DrawTriangles is compared with: sent whole)
+        const std::uint32_t head[3] = {extra.light ? extra.bone_rows : 0u, extra.indices ? extra.index_count : 0u, extra.light != nullptr};
+        Op(kDrawScene, sizeof state + sizeof draw + sizeof head + (extra.light ? sizeof *extra.light : 0) + head[0] * 16 + head[1] * 4);
+        Put(&state, sizeof state);
+        Put(&draw, sizeof draw);
+        Put(head, sizeof head);
+        if (extra.light) Put(extra.light, sizeof *extra.light), Put(extra.bones, head[0] * 16);
+        if (head[1]) Put(extra.indices, head[1] * 4);
+        End();
+    }
     void DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) override {
         Track(state);
         std::memcpy(&last_, &state, sizeof state);
@@ -197,6 +236,14 @@ public:
         Put(&width, 4);
         Put(&height, 4);
         Put(pixels, bytes);
+        End();
+    }
+    void UploadTextureLevels(std::uint64_t key, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                             const std::uint8_t* data, std::size_t bytes) override {
+        const std::uint64_t head[3] = {key, std::uint64_t(width) << 32 | height, std::uint64_t(levels) << 32 | bytes};
+        Op(kUploadTextureLevels, sizeof head + bytes);
+        Put(head, sizeof head);
+        Put(data, bytes);
         End();
     }
     void UseReplacement(std::uint64_t key, std::uint64_t id) override {
@@ -496,7 +543,8 @@ private:
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kCopyTarget, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kBeginWorld, kEndWorld, kUploadReplacement,
-        kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial,
+        kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial, kUploadSceneMesh,
+        kReleaseSceneMesh, kDrawScene, kUploadTextureLevels, kUploadSceneFigure,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
     // depth buffer as large as the target was made.
@@ -648,6 +696,14 @@ private:
                     r.UploadTexture(key, words_.data(), w, h);
                     break;
                 }
+                case kUploadTextureLevels: {
+                    const auto key = Take<std::uint64_t>(at), size = Take<std::uint64_t>(at), of = Take<std::uint64_t>(at);
+                    words_.resize(std::size_t(std::uint32_t(of)) / 4);
+                    std::memcpy(words_.data(), at, words_.size() * 4);
+                    r.UploadTextureLevels(key, std::uint32_t(size >> 32), std::uint32_t(size), std::uint32_t(of >> 32),
+                                          reinterpret_cast<const std::uint8_t*>(words_.data()), words_.size() * 4);
+                    break;
+                }
                 case kUseReplacement: {
                     const auto key = Take<std::uint64_t>(at);
                     r.UseReplacement(key, Take<std::uint64_t>(at));
@@ -685,6 +741,45 @@ private:
                     break;
                 }
                 case kReleaseMesh: r.ReleaseMesh(Take<std::uint64_t>(at)); break;
+                case kReleaseSceneMesh: r.ReleaseSceneMesh(Take<std::uint64_t>(at)); break;
+                case kUploadSceneMesh: {
+                    const auto key = Take<std::uint64_t>(at), n = Take<std::uint64_t>(at), i = Take<std::uint64_t>(at);
+                    scene_vertices_.resize(std::size_t(n)), indices_.resize(std::size_t(i));
+                    std::memcpy(scene_vertices_.data(), at, scene_vertices_.size() * sizeof(scene::Vertex));
+                    std::memcpy(indices_.data(), at + scene_vertices_.size() * sizeof(scene::Vertex), indices_.size() * 4);
+                    r.UploadSceneMesh(key, scene_vertices_.data(), scene_vertices_.size(), indices_.data(), indices_.size());
+                    break;
+                }
+                case kUploadSceneFigure: {
+                    const auto key = Take<std::uint64_t>(at), n = Take<std::uint64_t>(at), i = Take<std::uint64_t>(at);
+                    scene_figures_.resize(std::size_t(n)), indices_.resize(std::size_t(i));
+                    std::memcpy(scene_figures_.data(), at, scene_figures_.size() * sizeof(scene::FigureVertex));
+                    std::memcpy(indices_.data(), at + scene_figures_.size() * sizeof(scene::FigureVertex), indices_.size() * 4);
+                    r.UploadSceneFigure(key, scene_figures_.data(), scene_figures_.size(), indices_.data(), indices_.size());
+                    break;
+                }
+                case kDrawScene: {
+                    std::memcpy(&played_, at, sizeof played_), at += sizeof played_;
+                    scene::Draw draw;
+                    std::memcpy(&draw, at, sizeof draw), at += sizeof draw;
+                    std::uint32_t head[3];
+                    std::memcpy(head, at, sizeof head), at += sizeof head;
+                    scene::FigureLight light;
+                    scene::Extra extra;
+                    if (head[2]) {
+                        std::memcpy(&light, at, sizeof light), at += sizeof light;
+                        scene_bones_.resize(std::size_t(head[0]) * 4);
+                        std::memcpy(scene_bones_.data(), at, scene_bones_.size() * 4), at += scene_bones_.size() * 4;
+                        extra.light = &light, extra.bones = scene_bones_.data(), extra.bone_rows = head[0];
+                    }
+                    if (head[1]) {
+                        indices_.resize(head[1]);
+                        std::memcpy(indices_.data(), at, indices_.size() * 4);
+                        extra.indices = indices_.data(), extra.index_count = head[1];
+                    }
+                    r.DrawScene(played_, draw, extra);
+                    break;
+                }
                 case kDrawMeshWith: {
                     std::memcpy(&played_, at, sizeof played_), at += sizeof played_;
                     const auto key = Take<std::uint64_t>(at);
@@ -833,6 +928,9 @@ private:
     std::vector<GsVertex> vertices_;
     std::vector<std::uint32_t> indices_;     // (kUploadMesh's, kDrawMeshWith's, aligned)
     std::vector<float> mesh_header_;         // (kDrawMeshWith's)
+    std::vector<scene::Vertex> scene_vertices_;
+    std::vector<scene::FigureVertex> scene_figures_;
+    std::vector<float> scene_bones_;
     std::vector<std::uint32_t> words_;
     std::uint32_t clut_[256] = {};
     std::thread thread_;
