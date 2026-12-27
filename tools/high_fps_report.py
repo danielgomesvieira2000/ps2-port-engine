@@ -189,7 +189,8 @@ def main(argv=None) -> int:
         shutil.rmtree(work, ignore_errors=True)
         pictures = os.path.join(work, "pictures")
         os.makedirs(pictures)
-        card = tempfile.mkdtemp(prefix="hfr_card_")
+        card = os.path.join(tempfile.mkdtemp(prefix="hfr_card_"), "card")     # (the settings are read beside it)
+        os.mkdir(card)
         run_args = [x.replace("{memcard}", card) for x in run_args]
         if last is not None:
             limit = last - first + 1
@@ -205,7 +206,7 @@ def main(argv=None) -> int:
             cmd.append("--gpu")
         print("%s: frames %s to %s ..." % (run, first, last), flush=True)
         subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
-        shutil.rmtree(card, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(card), ignore_errors=True)
         r = analyse(pictures, step_log, trace, a.threshold)
         # thumbnails of the worst
         shots = os.path.join(work, "shots")

@@ -73,7 +73,8 @@ def scripted(executable, elf, disc, game, name):
     with open(game.path(os.path.join("port", "runs", name + ".args")), encoding="utf-8") as handle:
         args = handle.read().split()
     if any("{memcard}" in a for a in args):
-        card = tempfile.mkdtemp(prefix="bench_card_")
+        card = os.path.join(tempfile.mkdtemp(prefix="bench_card_"), "card")     # (the settings are read beside it)
+        os.mkdir(card)
         args = [a.replace("{memcard}", card) for a in args]
     command = [executable, elf] + (["--disc", disc] if disc and os.path.exists(disc) else []) + args + [
         "--timeout", "3600", "--gpu"]

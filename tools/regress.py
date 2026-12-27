@@ -83,7 +83,9 @@ def main(argv=None) -> int:
     os.makedirs(pictures, exist_ok=True)
     card = None
     if any("{memcard}" in arg for arg in run_args):
-        card = tempfile.mkdtemp(prefix="regress_card_")
+        # (in a folder of its own: the settings are read beside the card, and another run's must not be found there)
+        card = os.path.join(tempfile.mkdtemp(prefix="regress_card_"), "card")
+        os.mkdir(card)
         run_args = [arg.replace("{memcard}", card) for arg in run_args]
     command = [executable, elf] + (["--disc", disc] if disc and os.path.exists(disc) else []) + run_args + [
         "--timeout", "14400", "--frames", pictures]
@@ -122,7 +124,7 @@ def main(argv=None) -> int:
                 with open(path, "rb") as handle:
                     key = "memcard/" + os.path.relpath(path, card).replace(os.sep, "/")
                     found[key] = "%08X" % (zlib.crc32(handle.read()) & 0xFFFFFFFF)
-        shutil.rmtree(card, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(card), ignore_errors=True)
     if args.args is not None or args.also:
         print("%d pictures, not compared" % len(found))
         if not args.keep:
