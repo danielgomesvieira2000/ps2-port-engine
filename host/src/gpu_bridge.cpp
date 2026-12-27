@@ -1422,6 +1422,18 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     t.renderer_key = b.next_texture++;
     t.bytes = bytes;
     b.renderer->UploadTexture(t.renderer_key, pixels->data(), image->width, u32(pixels->size() / image->width));
+    if (g_own_rooms && pixels == &made) {
+        // (the own renderer's: each level by itself, not one under another in one image)
+        std::vector<u32> apart;
+        std::size_t row = 0;
+        for (u32 n = 0; n < auto_levels; ++n) {
+            const u32 w = std::max(1u, image->width >> n), h = std::max(1u, u32(image->rgba.size() / image->width) >> n);
+            for (u32 y = 0; y < h; ++y, ++row)
+                apart.insert(apart.end(), made.begin() + std::ptrdiff_t(row * image->width), made.begin() + std::ptrdiff_t(row * image->width + w));
+        }
+        b.renderer->UploadTextureLevels(t.renderer_key, image->width, u32(image->rgba.size() / image->width), auto_levels,
+                                        reinterpret_cast<const std::uint8_t*>(apart.data()), apart.size() * 4);
+    }
     b.scene_bytes += bytes;
     ++b.scene_uploads;
     b.scene_lru.push_front(key);
