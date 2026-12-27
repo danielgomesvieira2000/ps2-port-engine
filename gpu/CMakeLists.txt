@@ -114,6 +114,25 @@ foreach(variant "gs_mesh_enh_vert gs_mesh.vert -DENHANCED"
         COMMENT "glslang ${shader} (${defines})")
     list(APPEND PS2GPU_SHADER_HEADERS ${out})
 endforeach()
+# The own renderer's (src/scene_renderer.cpp).
+foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DNO_CLIP"
+                "world_frag world.frag -DCLIP" "world_noclip_frag world.frag -DNO_CLIP"
+                "world_holes_frag world.frag -DHOLES" "world_noclip_holes_frag world.frag -DHOLES -DNO_CLIP"
+                "world_detail_frag world.frag -DDETAIL" "world_noclip_detail_frag world.frag -DDETAIL -DNO_CLIP"
+                "world_holes_detail_frag world.frag -DHOLES -DDETAIL"
+                "world_noclip_holes_detail_frag world.frag -DHOLES -DDETAIL -DNO_CLIP")
+    separate_arguments(parts UNIX_COMMAND "${variant}")
+    list(GET parts 0 name)
+    list(GET parts 1 shader)
+    list(SUBLIST parts 2 -1 defines)
+    set(out ${PS2GPU_SHADER_DIR}/${name}.h)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${defines} --vn spirv_${name}
+                -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader}
+        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader} ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${GLSLANG}
+        COMMENT "glslang ${shader} (${defines})")
+    list(APPEND PS2GPU_SHADER_HEADERS ${out})
+endforeach()
 # The fragment shader without its second output, for devices without
 # dual-source blending.
 set(out ${PS2GPU_SHADER_DIR}/gs_frag_single.h)
@@ -220,12 +239,17 @@ if(PS2GPU_D3D11)
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${source} ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl
                     ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_depth.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_common.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_judge.glsl
                     ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_enhanced.glsl ${PS2GPU_GENERATED_GLSL}
-                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_rw.glsl
+                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_rw.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl
                     ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_common.glsl ${CMAKE_CURRENT_LIST_DIR}/third_party/smaa/SMAA.glsl
                     ${CMAKE_CURRENT_LIST_DIR}/tools/spirv_to_hlsl.cpp ${GLSLANG} ps2gpu_spirv_to_hlsl
             COMMENT "HLSL ${name} (${source})")
         set(PS2GPU_SHADER_HEADERS ${PS2GPU_SHADER_HEADERS} ${out} PARENT_SCOPE)
     endfunction()
+    ps2gpu_hlsl(d3d_world_vert world.vert vs_5_0)
+    ps2gpu_hlsl(d3d_world_frag world.frag ps_5_0)
+    ps2gpu_hlsl(d3d_world_holes_frag world.frag ps_5_0 -DHOLES)
+    ps2gpu_hlsl(d3d_world_detail_frag world.frag ps_5_0 -DDETAIL)
+    ps2gpu_hlsl(d3d_world_holes_detail_frag world.frag ps_5_0 -DHOLES -DDETAIL)
     ps2gpu_hlsl(d3d_gs_vert gs.vert vs_5_0)
     ps2gpu_hlsl(d3d_gs_frag gs.frag ps_5_0)
     ps2gpu_hlsl(d3d_gs_frag_single gs.frag ps_5_0 -DSINGLE_OUTPUT)
@@ -285,6 +309,7 @@ add_library(ps2gpu STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/gfx_vulkan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vk_device.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_renderer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/scene_renderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/render_census.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/effects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/threaded_renderer.cpp)

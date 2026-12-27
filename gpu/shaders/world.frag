@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The own renderer: a room's or a prop's pixel. Built with HOLES (some alphas
+// are not drawn), DETAIL (a texture pack's normals and shine) and NO_CLIP
+// (a device without clip distances: cut at the near plane here).
+#include "world.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D image;
+#ifdef DETAIL
+layout(set = 1, binding = 0) uniform sampler2D detail_image;
+#endif
+
+layout(location = 0) in vec4 shade;
+layout(location = 1) in vec2 uv;
+layout(location = 2) noperspective in float fog;
+layout(location = 3) in vec3 place;
+layout(location = 4) in vec4 normal;
+layout(location = 5) in vec3 colour;
+layout(location = 6) flat in uint draw;
+
+layout(location = 0) out vec4 result;
+
+// The texture's colour, 0 to 255.
+vec4 Texel(Draw d) {
+    const uint filtered = (d.flags >> kFilterShift) & 3u;
+    if (filtered == kFilterGame) {
+        // (its place held to sixteenths of a texel, and a 1024th on: the sampler's 8 bits of weight are then these)
+        const vec2 at = (floor((uv * d.image.xy - 0.5) * 16.0 + 1.0 / 1024.0) / 16.0 + 0.5 + 1.0 / 1024.0) * d.image.zw;
+        return floor(textureLod(image, at, 0.0) * 255.0 + 1.0 / 64.0);
+    }
+    const vec2 size = vec2(textureSize(image, 0)), dx = dFdx(uv), dy = dFdy(uv);
+    if (filtered == kFilterNearest || filtered == kFilterBilinear) {
+        const float level = max(floor(log2(max(max(length(dx * size), length(dy * size)), 1e-6)) + 0.5), 0.0);
+        if (filtered == kFilterNearest) {
+            const int n = int(min(level, float(textureQueryLevels(image) - 1)));
+            const ivec2 of = textureSize(image, n);
+            ivec2 texel = ivec2(floor(uv * vec2(of) + 1.0 / 16384.0));
+            texel = ivec2((d.flags & 32u) != 0u ? clamp(texel.x, 0, of.x - 1) : ((texel.x % of.x) + of.x) % of.x,
+                          (d.flags & 64u) != 0u ? clamp(texel.y, 0, of.y - 1) : ((texel.y % of.y) + of.y) % of.y);
+            return floor(texelFetch(image, texel, n) * 255.0 + 0.5);
+        }
+        return floor(textureLod(image, uv, level) * 255.0 + 0.5);
+    }
+    return floor(textureGrad(image, uv, dx, dy) * 255.0 + 0.5);
+}
+
+vec3 Lit(Thing t) {
+    vec3 n = normal.xyz;
+    const float size = length(n);
+    if (size > 0.0) n *= normal.w / size;       // (as long as its vertices' are, between them too)
+#ifdef DETAIL
+    if (size > 0.0) {
+        // (the texture's axes from the screen's change in the place and the coordinates: Schueler's cotangent frame)
+        const vec3 dp1 = dFdx(place), dp2 = dFdy(place);
+        const vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
+        const vec4 detail = texture(detail_image, uv);
+        const vec3 un = n / max(normal.w, 1e-6);
+        const vec3 q1 = cross(dp2, un), q2 = cross(un, dp1);
+        const vec3 tx = q1 * duv1.x + q2 * duv2.x, ty = q1 * duv1.y + q2 * duv2.y;
+        const float k = inversesqrt(max(max(dot(tx, tx), dot(ty, ty)), 1e-30));
+        const vec3 bent = normalize(mat3(tx * k, ty * k, un) * (detail.rgb * 2.0 - 1.0));
+        n = bent * normal.w;
+        const float shine = detail.a;
+        const vec3 l = t.light_place.xyz - place;
+        const float nearness = inversesqrt(max(dot(l, l), 1e-30)), fall = min(t.ambient.w * nearness, 1.0);
+        vec3 c = (t.light.rgb * max(dot(l * nearness, n), 0.0) + t.colour.rgb * colour) * fall + t.ambient.rgb * colour;
+        if (shine > 0.0) {
+            const vec3 half_way = normalize(l * nearness + normalize(t.eye.xyz - place));
+            c += t.light.rgb * (shine * pow(max(dot(bent, half_way), 0.0), 8.0 + 56.0 * shine)) * fall;
+        }
+        return clamp(Whole(min(c, vec3(128.0)) * t.tint.rgb), 0.0, 255.0);
+    }
+#endif
+    return LightOn(t, place, n, colour);
+}
+
+void main() {
+    const Draw d = draws[draw];
+    const Thing t = things[d.thing];
+#ifdef NO_CLIP
+    const float far_away = 1.0 / gl_FragCoord.w;
+    if (far_away < t.uv_x.w || far_away > t.uv_y.w) discard;
+#endif
+    const vec4 at_vertices = round(t.light_place.w < 0.0 ? shade * gl_FragCoord.w : shade);
+    vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t) : at_vertices.rgb, at_vertices.a);
+    if ((d.flags & kTextured) != 0u) {
+        const vec4 texel = Texel(d);
+        c.rgb = min(Whole(texel.rgb * c.rgb / 128.0), vec3(255.0));
+        c.a = min(Whole(texel.a * c.a / (255.0 * d.fog_colour.w)), 255.0);
+    }
+    if ((d.flags & kFogged) != 0u) {
+        const float own = round(fog);
+        c.rgb = Whole((own * c.rgb + (255.0 - own) * d.fog_colour.rgb) / 256.0);
+    }
+#ifdef HOLES
+    if (c.a < float((d.flags >> 16) & 255u) || c.a > float(d.flags >> 24)) discard;
+#endif
+    result = vec4(c.rgb * d.amount / 255.0, c.a * d.alpha);
+}

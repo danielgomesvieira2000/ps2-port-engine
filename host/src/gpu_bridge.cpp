@@ -67,6 +67,7 @@
 #include <vector>
 
 #define XXH_INLINE_ALL
+#include "scene_own.h"
 #include "xxhash.h"
 
 #include "ps2host/latency.h"
@@ -1609,6 +1610,34 @@ const scene::Material* g_2d_material = nullptr;     // a 2D packet's own (Draw2D
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
 bool g_enhanced_drawn = false;          // ...and their enhanced draws (DrawsEnhancedMeshes)
 std::unordered_set<u64> g_meshes;       // the meshes the renderer holds (UploadMesh), by key
+/* The own renderer's (scene_own.h): whether it draws the rooms, and the meshes known to it or known not to be its own. */
+bool g_own_rooms = false;
+std::unordered_map<u64, scene_own::MeshFacts> g_own_meshes;
+void OwnMesh(Bridge& s, u64 key, const u32* quads, u32 quad_count, const u32* indices, u32 index_count) {
+    if (!g_own_rooms) return;
+    static std::vector<ps2gpu::scene::Vertex> vertices;
+    scene_own::MeshFacts& facts = g_own_meshes[key];
+    if (scene_own::MeshOf(quads, quad_count, indices, index_count, &vertices, &facts))
+        s.renderer->UploadSceneMesh(key, vertices.data(), vertices.size(), indices, index_count);
+}
+void OwnMeshGone(Bridge& s, u64 key) {
+    const auto found = g_own_meshes.find(key);
+    if (found == g_own_meshes.end()) return;
+    if (found->second.most_alpha >= 0.0f) s.renderer->ReleaseSceneMesh(key);
+    g_own_meshes.erase(found);
+}
+/* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
+bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, bool chosen) {
+    ps2gpu::scene::Draw draw;
+    const auto mesh = g_own_meshes.find(key);
+    auto why = ps2gpu::scene::Declined::kMesh;
+    if (mesh != g_own_meshes.end() && !chosen) why = scene_own::DrawOf(state, header, mesh->second, &draw);
+    scene_own::Count(why, state);
+    if (why != ps2gpu::scene::Declined::kNo) return false;
+    draw.mesh = key;
+    s.renderer->DrawScene(state, draw);
+    return true;
+}
 
 /* Its payload: [0] flags (1 a mesh to upload, 2 every mesh released first), [1-2] the key, [3-4] the tag's
    PRIM, [5-128] the header (VU1 rows 0-23, vf11-vf17); with 1: [129] quadwords, [130] indices, the quadwords,
@@ -1715,6 +1744,8 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
     std::memcpy(header + 128, n.words + 5 + 124, 24 * 4);
     std::memcpy(header + ps2gpu::GsRenderer::kMeshRoomExt, n.words + 5 + 148, 48 * 4);
     ++g_draws;
+    // (triangles across the guard band among them: all of the mesh, which the own renderer has the GPU cut)
+    if (g_own_rooms && OwnRoom(s, state, key, header, (n.words[0] & 8) && !(n.words[0] & scene::kPayloadClipped))) return true;
     u32 draw_count = 0;
     if (const u32* draw = RoomDrawIndices(n.words, n.count, &draw_count)) {
         ps2gpu::GsRenderer::MeshCall mc;
@@ -3455,6 +3486,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         for (auto it = g_meshes.begin(); it != g_meshes.end();) {
             if (((*it >> 63) != 0) == chars) {
                 s.renderer->ReleaseMesh(*it);
+                OwnMeshGone(s, *it);
                 it = g_meshes.erase(it);
             } else {
                 ++it;
@@ -3488,6 +3520,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         if (call.count >= kNativeHead + 2 + quads * 4 + indices && !g_meshes.count(key)) {
             const u32* at = call.words + kNativeHead + 2;
             s.renderer->UploadMesh(key, at, quads, at + quads * 4, indices);
+            OwnMesh(s, key, at, quads, at + quads * 4, indices);
             g_meshes.insert(key);
         }
     }
@@ -3877,6 +3910,8 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     g_held = -1;
     // and the native meshes again, from the CPU's copies (TheVerify's, kept for a declined draw).
     g_meshes.clear();
+    g_own_meshes.clear();
+    if (g_own_rooms) g_own_rooms = b.renderer->StartScene();
     std::size_t meshes = 0;
     for (const auto& [key, m] : TheVerify().meshes) {
         if (key >> 63) {                // the characters': their vertices, four words a quadword, and the triangles of their own
@@ -3886,6 +3921,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
         } else {                        // the room's: quadwords, indices, then them
             if (m.size() < 2 || m.size() < 2 + std::size_t(m[0]) * 4 + m[1]) continue;
             b.renderer->UploadMesh(key, m.data() + 2, m[0], m.data() + 2 + std::size_t(m[0]) * 4, m[1]);
+            OwnMesh(b, key, m.data() + 2, m[0], m.data() + 2 + std::size_t(m[0]) * 4, m[1]);
         }
         g_meshes.insert(key);
         ++meshes;
@@ -4322,6 +4358,8 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         // Files' pictures as recorded with them; PC SETTINGS' NATIVE RENDERER, PS2HOST_NATIVE_DRAW=0 off.
         g_meshes_drawn = bridge.renderer->DrawsMeshes();
         g_enhanced_drawn = bridge.renderer->DrawsEnhancedMeshes();
+        g_own_rooms = scene_own::Asked(scene_own::kRooms) && bridge.renderer->StartScene();
+        if (g_own_rooms) std::fprintf(stderr, "[own renderer] rooms and props (PS2HOST_OWN_RENDERER)\n");
         ApplyNativeRendererSetting();
         ApplyGraphicsEnhancements();
     }
@@ -4524,6 +4562,7 @@ void GpuReplayMesh(u64 key, const u32* words, u32 count) {
     } else {
         if (count < 2 || count < 2 + words[0] * 4 + words[1]) return;
         g_bridge->renderer->UploadMesh(key, words + 2, words[0], words + 2 + words[0] * 4, words[1]);
+        OwnMesh(*g_bridge, key, words + 2, words[0], words + 2 + words[0] * 4, words[1]);
     }
     g_meshes.insert(key);
     TheVerify().meshes[key].assign(words, words + count);

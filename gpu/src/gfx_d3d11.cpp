@@ -77,6 +77,16 @@
 #include "decode_image_comp.h"
 #include "patch_comp.h"
 #include "d3d_gs_vert_dxbc.h"
+#include "world_vert.h"
+#include "world_frag.h"
+#include "world_holes_frag.h"
+#include "world_detail_frag.h"
+#include "world_holes_detail_frag.h"
+#include "d3d_world_vert_dxbc.h"
+#include "d3d_world_frag_dxbc.h"
+#include "d3d_world_holes_frag_dxbc.h"
+#include "d3d_world_detail_frag_dxbc.h"
+#include "d3d_world_holes_detail_frag_dxbc.h"
 #include "d3d_gs_frag_dxbc.h"
 #include "d3d_gs_frag_single_dxbc.h"
 #include "d3d_gs_frag_blend_dxbc.h"
@@ -503,6 +513,7 @@ struct Pipeline {
     ID3D11PixelShader* ps = nullptr;
     ID3D11InputLayout* layout = nullptr;
     ID3D11BlendState* blend = nullptr;
+    float blend_constant = 0.0f;
     std::vector<Slot> vs_slots, ps_slots, cs_slots;
     /* gs.frag without a game's tags (its kTags 0), for the draws whose blend_ops carry none; `ps` is then the whole
        shader, or none, until a draw with a tag asked for the variant with them (Tagged). Null: `ps` draws everything. */
@@ -616,7 +627,8 @@ struct CommandBuffer final : gfx::Commands {
                            const std::uint64_t* strides) override;
     void BindIndices(gfx::Buffer buffer, std::uint64_t offset) override;
     void Draw(std::uint32_t vertices, std::uint32_t first) override;
-    void DrawIndexed(std::uint32_t indices) override;
+    void DrawIndexed(std::uint32_t indices, std::uint32_t first, std::int32_t base, std::uint32_t instances,
+                     std::uint32_t first_instance) override;
     void End() override {}
 };
 
@@ -728,6 +740,7 @@ D3D11_BLEND BlendFactor(gfx::Factor f) {
         case gfx::Factor::kOneMinusDestAlpha: return D3D11_BLEND_INV_DEST_ALPHA;
         case gfx::Factor::kSecondAlpha: return D3D11_BLEND_SRC1_ALPHA;
         case gfx::Factor::kOneMinusSecondAlpha: return D3D11_BLEND_INV_SRC1_ALPHA;
+        case gfx::Factor::kConstant: return D3D11_BLEND_BLEND_FACTOR;
     }
     return D3D11_BLEND_ONE;
 }
@@ -764,6 +777,11 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_gs_frag_lit, dxbc_d3d_gs_frag_lit),
     PS2GPU_SHADER(spirv_gs_frag_single_lit, dxbc_d3d_gs_frag_single_lit),
     PS2GPU_SHADER(spirv_gs_frag_blend_lit, dxbc_d3d_gs_frag_blend_lit),
+    PS2GPU_SHADER(spirv_world_vert, dxbc_d3d_world_vert),       // (the own renderer's: scene_renderer.cpp)
+    PS2GPU_SHADER(spirv_world_frag, dxbc_d3d_world_frag),
+    PS2GPU_SHADER(spirv_world_holes_frag, dxbc_d3d_world_holes_frag),
+    PS2GPU_SHADER(spirv_world_detail_frag, dxbc_d3d_world_detail_frag),
+    PS2GPU_SHADER(spirv_world_holes_detail_frag, dxbc_d3d_world_holes_detail_frag),
     PS2GPU_SHADER(spirv_gs_vert, dxbc_d3d_gs_vert),
     PS2GPU_SHADER(spirv_gs_frag, dxbc_d3d_gs_frag),
     PS2GPU_SHADER(spirv_gs_frag_single, dxbc_d3d_gs_frag_single),
@@ -1414,7 +1432,7 @@ void ApplyGraphics(Exec& x) {
         c->IASetInputLayout(p->layout);
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c->VSSetShader(p->vs, nullptr, 0);
-        const float factor[4] = {0, 0, 0, 0};
+        const float k = p->blend_constant, factor[4] = {k, k, k, k};
         c->OMSetBlendState(p->blend, factor, 0xFFFFFFFFu);
         c->RSSetState(g_gpu->scissored);
         x.applied = p;
@@ -1882,9 +1900,11 @@ void CommandBuffer::BindIndices(gfx::Buffer buffer, std::uint64_t offset) {
     });
 }
 
-void CommandBuffer::DrawIndexed(std::uint32_t indices) {
+void CommandBuffer::DrawIndexed(std::uint32_t indices, std::uint32_t first, std::int32_t base, std::uint32_t instances,
+                                std::uint32_t first_instance) {
     Add(render_census::kVkDraws);
-    Reads(index.buffer, index.offset, index.offset + std::uint64_t(indices) * 4);
+    const std::uint64_t from = index.offset + std::uint64_t(first) * 4;
+    Reads(index.buffer, from, from + std::uint64_t(indices) * 4);
     steps.push_back([=](Exec& x) {
         if (!x.graphics || !x.ib || !MakeGpuBuffer(x.ib)) return;
         ApplyGraphics(x);
@@ -1894,7 +1914,8 @@ void CommandBuffer::DrawIndexed(std::uint32_t indices) {
             x.ib_bound = x.ib;
             x.ib_bound_offset = offset;
         }
-        g_gpu->context->DrawIndexed(indices, 0, 0);
+        if (instances == 1 && !first_instance) g_gpu->context->DrawIndexed(indices, first, base);
+        else g_gpu->context->DrawIndexedInstanced(indices, instances, first, base, first_instance);
     });
 }
 
@@ -2392,6 +2413,9 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
             e.InputSlot = a.slot;
             e.AlignedByteOffset = a.offset;
             e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+            for (std::uint32_t b = 0; b < desc.vertex_buffer_count && b < 4; ++b)
+                if (desc.vertex_buffers[b].slot == a.slot && desc.vertex_buffers[b].per_instance)
+                    e.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA, e.InstanceDataStepRate = 1;
             elements.push_back(e);
         }
         for (std::uint32_t b = 0; b < desc.vertex_buffer_count && b < 4; ++b)
@@ -2432,6 +2456,7 @@ bool MakeGraphics(const gfx::GraphicsDesc& desc, Pipeline* p) {
     dev1->Release();
     if (FAILED(made)) return false;
     p->blend = blend;
+    p->blend_constant = desc.blend.constant;
     p->depth_test = desc.depth_test;
     p->depth_write = desc.depth_write;
     p->depth_compare = desc.depth_compare;

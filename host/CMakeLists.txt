@@ -81,6 +81,7 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_draw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gpu_bridge.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/scene_own.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/profile.cpp)
 # The IOP interpreter names library functions from engine/data/iop_exports.csv,
 # built in (iop_exports.inc: a line of it a string), so that the executable

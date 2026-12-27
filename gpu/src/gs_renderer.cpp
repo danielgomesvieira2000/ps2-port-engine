@@ -38,6 +38,7 @@
 #include <unordered_set>
 
 #include "gfx.h"
+#include "scene_renderer.h"
 #include "gpu_shared.h"
 #include "effects.h"
 #include "whole_file.h"
@@ -311,6 +312,16 @@ std::uint64_t g_beside = 0;     // work recorded beside an open deferred pass (R
 std::uint64_t g_renamed = 0;    // textures decoded into another image for it (TextureFromMemory)
 
 std::atomic<bool> g_say_targets{false};         // GpuReport: the renderer lists its targets at the next Kick
+
+/* PS2HOST_DRAW_LIST=FILE (a check): a line for each native room draw as it is drawn - "M" by this renderer, in its numbers,
+   "S" by the own one, in its - and "P" as each picture ends (games/re_outbreak2/tools/own_renderer_check.py). */
+std::FILE* DrawList() {
+    static std::FILE* const file = [] {
+        const char* e = std::getenv("PS2HOST_DRAW_LIST");
+        return e && *e ? std::fopen(e, "w") : nullptr;
+    }();
+    return file;
+}
 
 /* An image ready for `to` (read by `readers`' shaders, where that is what it is for), what was written to it seen. */
 void Transition(gfx::Commands* cmd, Image& t, gfx::State to, gfx::Stage readers = gfx::kFragmentStage) {
@@ -710,6 +721,13 @@ public:
         DrawMeshWith(state, key, MeshCall{kMeshRoom, header, kMeshHeaderFloats, nullptr, 0});
     }
     void DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) override;
+    bool StartScene() override;
+    void UploadSceneMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
+                         std::size_t index_count) override {
+        if (scene_) scene_->UploadMesh(key, vertices, count, indices, index_count);
+    }
+    void ReleaseSceneMesh(std::uint64_t key) override;
+    void DrawScene(const GsDrawState& state, const scene::Draw& draw) override;
     bool HasTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm) const override {
         return targets_.count(Key{fbp, fbw, psm}) != 0;
     }
@@ -722,6 +740,7 @@ public:
     void Flush() override;
     void Kick() override {
         Flush();
+        if (std::FILE* list = DrawList()) std::fputs("P\n", list), std::fflush(list);
         const render_census::Timed timed(render_census::kRenderer, render_census::kSubmit);
         render_census::PictureEnds();
         stretched_ = nullptr;
@@ -1009,6 +1028,15 @@ private:
     gfx::Sampler msaa_sampler_ = nullptr;
     std::map<std::pair<gfx::View, gfx::View>, gfx::Set> msaa_sets_;
     bool MakeMsaaExpand();
+    void OpenPass(gfx::Commands* cmd, Image* t, Image* depth, bool msaa, bool clears_colour, bool clears_depth,
+                  bool* was_cleared, bool* depth_was_cleared);
+    /* The own renderer (StartScene): its draws wait in it, all for the picture scene_state_ names, until anything else is
+       drawn or asked (Flush, DrawTriangles) - it and pending_ never both hold something. */
+    std::unique_ptr<SceneRenderer> scene_;
+    GsDrawState scene_state_;
+    Image* scene_picture_ = nullptr;
+    std::vector<gfx::Image> scene_sampled_;     // (a deferred pass's: what they sample)
+    void FlushScene();
     void EndPass(gfx::Commands* cmd, PassEnd why = kEndOther) {
         if (!open_target_) return;
         ++g_pass_ends[why];
@@ -1622,6 +1650,7 @@ void VulkanGsRenderer::ApplyMsaa(bool starting) {
     last_pipeline_key_ = ~0u;
     last_baked_key_ = ~0ull;
     stand_ins_.clear();
+    if (scene_) scene_->SetSamples(msaa_samples_);
     drawn_ = DrawState{};
     open_target_ = open_depth_ = nullptr;
     open_msaa_ = false;
@@ -3754,6 +3783,12 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     }
     // One batch of its own, through Flush (its target, pass, states as a batch of triangles'). What it
     // reads of its own target (feedback, the shader's blending): all of it - its place is the GPU's.
+    if (std::FILE* list = call.program == kMeshRoom ? DrawList() : nullptr)
+        std::fprintf(list, "M %016llX %llX %d %d %d %d %d %u %d %u %u %d %u %d %d %u %u\n", static_cast<unsigned long long>(key),
+                     static_cast<unsigned long long>(state.textured ? state.texture : 0), int(state.blend), int(state.a), int(state.b),
+                     int(state.c), int(state.d), unsigned(state.fix), int(state.alpha_test), unsigned(state.atst), unsigned(state.aref),
+                     int(state.depth), unsigned(state.ztst), int(state.depth_write), int(state.fog),
+                     unsigned(state.textured ? state.wms : 0), unsigned(state.textured ? state.wmt : 0));
     state_ = state;
     read_all_ = true;
     mesh_draw_ = draw;
@@ -3871,6 +3906,7 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
 }
 
 void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v, std::size_t count) {
+    FlushScene();
     RecordShuffle();
     if (!SameBatch(state, state_)) Flush();
     // A primitive sampling the target it draws into, where the batch has
@@ -4103,6 +4139,7 @@ void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex*
         for (std::size_t i = 0; i < prims; ++i) DrawTriangles(state, v + i * per, per);
         return;
     }
+    FlushScene();
     RecordShuffle();
     if (!SameBatch(state, state_)) Flush();
     state_ = state;
@@ -4241,7 +4278,223 @@ bool VulkanGsRenderer::ClearsAll(const Image& t, gfx::Rect* area, gfx::ClearValu
     return true;
 }
 
+/* A pass into `t` and `depth` (or their twins) begun, none being open: what they hold kept - but where the draw it is for,
+   which waits in pending_, only clears it all (`clears_colour`, `clears_depth`): then the pass's own clear does that,
+   `cleared` and `depth_cleared` saying what of it is done. */
+void VulkanGsRenderer::OpenPass(gfx::Commands* cmd, Image* t, Image* depth, bool msaa, bool clears_colour, bool clears_depth,
+                                bool* was_cleared, bool* depth_was_cleared) {
+    bool cleared = false, depth_cleared = false;
+    if (msaa && (t->msaa_stale || depth->msaa_stale)) ExpandTwins(cmd, *t, *depth);
+    if (!msaa) {
+        // (drawn into the image itself: its twin, if it has one, no longer the same)
+        if (t->msaa) t->msaa_stale = true;
+        if (depth->msaa) depth->msaa_stale = true;
+    }
+    g_msaa_quiet = msaa;
+    if (msaa) {
+        Transition(cmd, *t->msaa, gfx::State::kColourTarget);
+        Transition(cmd, *depth->msaa, gfx::State::kDepthTarget);
+    }
+    Transition(cmd, *t, gfx::State::kColourTarget);
+    gfx::Attachment colour;
+    colour.view = t->view;
+    Transition(cmd, *depth, gfx::State::kDepthTarget);
+    gfx::Attachment z;
+    z.view = depth->view;
+    g_msaa_quiet = false;
+    if (msaa) {
+        // (the twins drawn into, resolved into the images as the pass ends: the colour averaged, the depth
+        // and stencil sample 0's)
+        colour.view = t->msaa->view;
+        colour.resolve = t->view;
+        z.view = depth->msaa->view;
+        z.resolve = depth->view;
+    }
+    gfx::Pass pass;
+    pass.area = {{0, 0}, {std::min(t->pw(), depth->pw()), std::min(t->ph(), depth->ph())}};
+    pass.whole = pass.area.extent;
+    pass.colour = &colour;
+    pass.depth = pass.stencil = &z;
+    pass_limit_ = pass.area = Within(pass);   // (a deferred pass's draws too, before it is begun)
+    gfx::Rect area{};
+    gfx::ClearValue clear_colour{}, clear_z{};
+    open_cut_ = false;
+    if ((clears_colour || clears_depth) && !msaa && ClearsAll(*t, &area, &clear_colour, &clear_z)) {
+        // (where a pass clears its images whole, as on Direct3D 11: a pass's own buffer, of use only where it is cleared, or all of one)
+        area = Clip(area, pass.area);
+        const bool all = std::memcmp(&area, &pass.area, sizeof area) == 0;
+        if (area.extent.width && area.extent.height && (all || !g_.caps().clears_whole_images || (state_.fbp >= 512 && !clears_depth))) {
+            cleared = clears_colour, depth_cleared = clears_depth;
+            if (cleared) colour.load = gfx::Load::kClear, colour.clear = clear_colour;
+            // (the stencil with it, to 0: the destination alpha test sets it anew where it is used)
+            if (depth_cleared) z.load = gfx::Load::kClear, z.clear = clear_z;
+            pass_limit_ = pass.area = area;
+            open_cut_ = !all;
+            ++g_pass_clears;
+        }
+    }
+    ++g_passes;
+    if (defer_passes_)
+        pass_cmd_ = g_.BeginSecondary();
+    if (pass_cmd_) {
+        pass_colour_ = colour;
+        pass_z_ = z;
+        pass_area_ = pass.area;
+        pass_x0_ = pass_y0_ = INT32_MAX;
+        pass_x1_ = pass_y1_ = INT32_MIN;
+        pass_drew_ = pass_depth_read_ = pass_depth_written_ = false;
+        if (cleared || depth_cleared) {
+            // (its images' whole as before; the area the clear's, which no draw after it goes past - open_cut_)
+            pass_area_ = {{0, 0}, {std::min(t->pw(), depth->pw()), std::min(t->ph(), depth->ph())}};
+            pass_x0_ = area.offset.x, pass_y0_ = area.offset.y;
+            pass_x1_ = area.offset.x + std::int32_t(area.extent.width), pass_y1_ = area.offset.y + std::int32_t(area.extent.height);
+            pass_drew_ = true, pass_depth_written_ = depth_cleared;
+        }
+        pass_sampled_.clear();
+        drawn_ = DrawState{};           // (a secondary inherits no state)
+    } else {
+        BeginPass(cmd, pass);
+        g_.Mark(cmd, kProfPassBegin);
+    }
+    open_target_ = t;
+    open_depth_ = depth;
+    open_msaa_ = msaa;
+    *was_cleared = cleared, *depth_was_cleared = depth_cleared;
+}
+
+// ------------------------------------------------- the own renderer beside this one (scene_renderer.h)
+
+bool VulkanGsRenderer::StartScene() {
+    if (scene_) return true;
+    const gfx::Set blank = SetFor(blank_, 7);
+    auto scene = std::make_unique<SceneRenderer>(g_, set_layout_);
+    if (!blank || !scene->Init(cache_, blank)) return false;
+    scene_ = std::move(scene);
+    scene_->SetSamples(msaa_samples_);
+    return true;
+}
+
+void VulkanGsRenderer::ReleaseSceneMesh(std::uint64_t key) {
+    if (!scene_) return;
+    FlushScene();
+    scene_->ReleaseMesh(key);
+}
+
+void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& given) {
+    if (!scene_ || !scene_->HasMesh(given.mesh)) return;
+    if (scene_->Empty()) {
+        Flush();                            // (what was drawn before it, first)
+    } else if (state.fbp != scene_state_.fbp || state.fbw != scene_state_.fbw || state.psm != scene_state_.psm ||
+               state.width != scene_state_.width || state.height != scene_state_.height || state.depth != scene_state_.depth ||
+               state.zbp != scene_state_.zbp || state.scissor_x0 != scene_state_.scissor_x0 ||
+               state.scissor_x1 != scene_state_.scissor_x1 || state.scissor_y0 != scene_state_.scissor_y0 ||
+               state.scissor_y1 != scene_state_.scissor_y1 || scene_->Waiting() >= 1024) {
+        FlushScene();
+    }
+    const render_census::Timed timed(render_census::kRenderer, state.part);
+    if (scene_->Empty()) {
+        scene_state_ = state;
+        scene_picture_ = TargetFor(scene_state_);
+        if (!scene_picture_) return;
+    }
+    scene::Draw draw = given;
+    scene::Material& m = draw.material;
+    SceneRenderer::Images images;
+    images.opaque = 128.0f / 255.0f;        // (this renderer's images: the console's alpha)
+    if (m.textured) {
+        auto found = textures_.find(state.texture);
+        Texture* texture = found == textures_.end() ? nullptr : &found->second;
+        Texture* detail = nullptr;
+        if (texture && texture->replacement) {
+            const std::uint64_t id = texture->replacement;
+            auto replacement = replacements_.find(id);
+            if (replacement != replacements_.end()) texture = &replacement->second, texture->last_used = frame_;
+            if (draw.thing.lit == scene::Thing::kPixels) {
+                auto material = materials_.find(id);
+                auto with = material == materials_.end() ? replacements_.end() : replacements_.find(material->second);
+                if (with != replacements_.end()) detail = &with->second, detail->last_used = frame_;
+            }
+        }
+        if (!texture || !texture->image.view) return;
+        const int clamps = (m.clamp_x ? 2 : 0) | (m.clamp_y ? 1 : 0);
+        int sampler = 4 | clamps;
+        if (texture->replaced & 0x100u) {
+            // (one with levels of its own, filtered by the GPU: the player's filter, or the game's own)
+            const std::uint32_t chosen = (state.tag >> 11) & 3u;
+            m.filter = chosen == 1u || (!chosen && !state.bilinear) ? scene::Filter::kNearest
+                       : chosen == 2u ? scene::Filter::kBilinear : scene::Filter::kTrilinear;
+            sampler = 8 + clamps * 5 + (chosen == 3u ? int(std::min((state.tag >> 8) & 7u, 4u)) : 0);
+        } else {
+            m.filter = state.bilinear ? scene::Filter::kGame : scene::Filter::kNearest;
+            if (texture->solid) images.least_alpha = 128;
+        }
+        images.width = state.tw, images.height = state.th;
+        images.image = SetFor(*texture, sampler);
+        if (detail) images.detail = SetFor(*detail, 8 + clamps * 5 + (((state.tag >> 11) & 3u) == 3u ? int(std::min((state.tag >> 8) & 7u, 4u)) : 0));
+        if (defer_passes_) {
+            scene_sampled_.push_back(texture->image.image);
+            if (detail) scene_sampled_.push_back(detail->image.image);
+        }
+    }
+    scene_->Add(draw, images, float(scene_picture_->width), float(scene_picture_->height));
+    if (std::FILE* list = DrawList())
+        std::fprintf(list, "S %016llX %llX %d %u %u %d %d %d %d %d\n", static_cast<unsigned long long>(draw.mesh),
+                     static_cast<unsigned long long>(m.textured ? state.texture : 0), int(m.blend), unsigned(m.alpha_least),
+                     unsigned(m.alpha_most), int(m.depth), int(m.depth_write), int(m.fogged), int(m.textured && m.clamp_x),
+                     int(m.textured && m.clamp_y));
+}
+
+/* What the own renderer was given, drawn into this one's picture: its pass gone on with, or begun. */
+void VulkanGsRenderer::FlushScene() {
+    if (!scene_ || scene_->Empty()) return;
+    const render_census::Timed timed(render_census::kRenderer, scene_state_.part);
+    state_ = scene_state_;
+    Image* t = TargetFor(state_);
+    if (t && world_ >= 0 && OwnOf(state_.fbp) >= kWorldOwn) world_drawn_ = true;
+    Image* depth = t ? DepthFor(state_.depth ? state_.zbp : 0x10000u + state_.fbp, t->width,
+                                state_.depth ? std::min(t->height, kDepthRows) : t->height, OwnOf(state_.fbp)) : nullptr;
+    g_.RecordInPass([&](gfx::Commands* cmd) {
+        bool read_depth = false, wrote_depth = false;
+        if (!t || !depth) return;
+        const bool msaa = msaa_samples_ > 1 && !defer_passes_ && Twins(*t, *depth);
+        const bool past = open_target_ && open_cut_ && Reaches(*t);
+        if (open_target_ != t || open_depth_ != depth || open_msaa_ != msaa || past)
+            EndPass(cmd, open_target_ != t ? kEndTarget : kEndDepth);
+        if (!open_target_) {
+            bool colour = false, z = false;
+            OpenPass(cmd, t, depth, msaa, false, false, &colour, &z);
+        }
+        gfx::Commands* into = pass_cmd_ ? pass_cmd_ : cmd;
+        into->SetViewport({0, 0, t->own_x > 0 ? float(t->width) * t->own_x : float(t->pw()),
+                           t->own_y > 0 ? float(t->height) * t->own_y : float(t->ph()), 0, 1});
+        const std::int32_t x0 = std::max(0, state_.scissor_x0), y0 = std::max(0, state_.scissor_y0);
+        const std::int32_t x1 = std::min(std::int32_t(t->width) - 1, state_.scissor_x1);
+        const std::int32_t y1 = std::min(std::int32_t(std::min(t->height, depth->height)) - 1, state_.scissor_y1);
+        const gfx::Rect sc = Clip(t->Pixels(x0, y0, std::max(x0, x1 + 1), std::max(y0, y1 + 1)), pass_limit_);
+        into->SetScissor(sc);
+        const std::uint32_t tag = render_census::Any() ? state_.part << 20 | 0x800u : (state_.fbp & 0x1FFu) << 20 | 0x800u;
+        g_.MarkBefore(into, tag);
+        g_.CountPixels(into, true, tag);
+        g_draws += scene_->Record(into, msaa ? msaa_samples_ : 1, &read_depth, &wrote_depth);
+        g_.CountPixels(into, false, tag);
+        g_.Mark(into, kProfDraw, tag, true);
+        if (pass_cmd_ && sc.extent.width && sc.extent.height) {
+            pass_drew_ = true;
+            for (gfx::Image image : scene_sampled_)
+                if (std::find(pass_sampled_.begin(), pass_sampled_.end(), image) == pass_sampled_.end()) pass_sampled_.push_back(image);
+            pass_x0_ = std::min(pass_x0_, sc.offset.x), pass_y0_ = std::min(pass_y0_, sc.offset.y);
+            pass_x1_ = std::max(pass_x1_, sc.offset.x + std::int32_t(sc.extent.width));
+            pass_y1_ = std::max(pass_y1_, sc.offset.y + std::int32_t(sc.extent.height));
+            pass_depth_read_ |= read_depth, pass_depth_written_ |= wrote_depth;
+        }
+        drawn_ = DrawState{};               // (all that was set is another's now)
+    });
+    scene_->Drop();
+    scene_sampled_.clear();
+}
+
 void VulkanGsRenderer::Flush() {
+    FlushScene();
     RecordShuffle();
     drawn_any_ = false;
     sprites_.clear();
@@ -4543,83 +4796,8 @@ void VulkanGsRenderer::Flush() {
                 Transition(cmd, *source, gfx::State::kSampled);
             // (a clear with no pass open yet: the pass's own, below - and nothing left to draw)
             bool cleared = false, depth_cleared = false;
-            if (!open_target_) {
-            if (msaa && (t->msaa_stale || depth->msaa_stale)) ExpandTwins(cmd, *t, *depth);
-            if (!msaa) {
-                // (drawn into the image itself: its twin, if it has one, no longer the same)
-                if (t->msaa) t->msaa_stale = true;
-                if (depth->msaa) depth->msaa_stale = true;
-            }
-            g_msaa_quiet = msaa;
-            if (msaa) {
-                Transition(cmd, *t->msaa, gfx::State::kColourTarget);
-                Transition(cmd, *depth->msaa, gfx::State::kDepthTarget);
-            }
-            Transition(cmd, *t, gfx::State::kColourTarget);
-            gfx::Attachment colour;
-            colour.view = t->view;
-            Transition(cmd, *depth, gfx::State::kDepthTarget);
-            gfx::Attachment z;
-            z.view = depth->view;
-            g_msaa_quiet = false;
-            if (msaa) {
-                // (the twins drawn into, resolved into the images as the pass ends: the colour averaged, the depth
-                // and stencil sample 0's)
-                colour.view = t->msaa->view;
-                colour.resolve = t->view;
-                z.view = depth->msaa->view;
-                z.resolve = depth->view;
-            }
-            gfx::Pass pass;
-            pass.area = {{0, 0}, {std::min(t->pw(), depth->pw()), std::min(t->ph(), depth->ph())}};
-            pass.whole = pass.area.extent;
-            pass.colour = &colour;
-            pass.depth = pass.stencil = &z;
-            pass_limit_ = pass.area = Within(pass);   // (a deferred pass's draws too, before it is begun)
-            gfx::Rect area{};
-            gfx::ClearValue clear_colour{}, clear_z{};
-            open_cut_ = false;
-            if ((clears_colour || (clears && depth_write)) && !msaa && ClearsAll(*t, &area, &clear_colour, &clear_z)) {
-                // (where a pass clears its images whole, as on Direct3D 11: a pass's own buffer, of use only where it is cleared, or all of one)
-                area = Clip(area, pass.area);
-                const bool all = std::memcmp(&area, &pass.area, sizeof area) == 0;
-                if (area.extent.width && area.extent.height && (all || !g_.caps().clears_whole_images || (state_.fbp >= 512 && !depth_write))) {
-                    cleared = clears_colour, depth_cleared = depth_write;
-                    if (cleared) colour.load = gfx::Load::kClear, colour.clear = clear_colour;
-                    // (the stencil with it, to 0: the destination alpha test sets it anew where it is used)
-                    if (depth_cleared) z.load = gfx::Load::kClear, z.clear = clear_z;
-                    pass_limit_ = pass.area = area;
-                    open_cut_ = !all;
-                    ++g_pass_clears;
-                }
-            }
-            ++g_passes;
-            if (defer_passes_)
-                pass_cmd_ = g_.BeginSecondary();
-            if (pass_cmd_) {
-                pass_colour_ = colour;
-                pass_z_ = z;
-                pass_area_ = pass.area;
-                pass_x0_ = pass_y0_ = INT32_MAX;
-                pass_x1_ = pass_y1_ = INT32_MIN;
-                pass_drew_ = pass_depth_read_ = pass_depth_written_ = false;
-                if (cleared || depth_cleared) {
-                    // (its images' whole as before; the area the clear's, which no draw after it goes past - open_cut_)
-                    pass_area_ = {{0, 0}, {std::min(t->pw(), depth->pw()), std::min(t->ph(), depth->ph())}};
-                    pass_x0_ = area.offset.x, pass_y0_ = area.offset.y;
-                    pass_x1_ = area.offset.x + std::int32_t(area.extent.width), pass_y1_ = area.offset.y + std::int32_t(area.extent.height);
-                    pass_drew_ = true, pass_depth_written_ = depth_cleared;
-                }
-                pass_sampled_.clear();
-                drawn_ = DrawState{};           // (a secondary inherits no state)
-            } else {
-                BeginPass(cmd, pass);
-                g_.Mark(cmd, kProfPassBegin);
-            }
-            open_target_ = t;
-            open_depth_ = depth;
-            open_msaa_ = msaa;
-            }
+            if (!open_target_)
+                OpenPass(cmd, t, depth, msaa, clears_colour, clears && depth_write, &cleared, &depth_cleared);
             if (cleared) {
                 ++g_draws;
                 g_.Mark(cmd, kProfDraw, tag, true);
@@ -4983,6 +5161,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     while (cache_saving_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     g_.Submit();
     g_.WaitIdle();
+    scene_.reset();
     for (auto& [key, t] : targets_) DestroyImage(t);
     for (WorldImage& w : worlds_) DestroyImage(w.image);
     for (auto& [key, d] : depths_) DestroyImage(d);
@@ -5230,7 +5409,9 @@ void LoseDevice() {
 }
 
 bool PipelineWarmProgress(std::size_t* made, std::size_t* total) {
-    const std::size_t all = g_warm_total.load(), done = std::min(all, g_warm_made.load());
+    const std::size_t scene_all = g_scene_pipelines_asked.load();
+    const std::size_t all = g_warm_total.load() + scene_all;
+    const std::size_t done = std::min(all, std::min(g_warm_total.load(), g_warm_made.load()) + std::min(scene_all, g_scene_pipelines_made.load()));
     if (made) *made = done;
     if (total) *total = all;
     return done < all;

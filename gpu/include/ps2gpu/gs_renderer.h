@@ -22,6 +22,8 @@
 #ifndef PS2GPU_GS_RENDERER_H
 #define PS2GPU_GS_RENDERER_H
 
+#include "ps2gpu/scene.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -385,6 +387,17 @@ public:
         (void)key, (void)quads, (void)quad_count, (void)indices, (void)index_count;
     }
     virtual void ReleaseMesh(std::uint64_t key) { (void)key; }
+    /* The own renderer beside this one (scene.h; src/scene_renderer.h), drawing into the same picture in turn with
+       everything else: a draw in its terms, `state` saying only where this renderer keeps the picture, the depth and
+       the image (its filter too: scene::Filter::kGame and the state's tag make the one drawn with). Its meshes are its
+       own. StartScene: false where it cannot be; asked once, before the first. */
+    virtual bool StartScene() { return false; }
+    virtual void UploadSceneMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
+                                 std::size_t index_count) {
+        (void)key, (void)vertices, (void)count, (void)indices, (void)index_count;
+    }
+    virtual void ReleaseSceneMesh(std::uint64_t key) { (void)key; }
+    virtual void DrawScene(const GsDrawState& state, const scene::Draw& draw) { (void)state, (void)draw; }
     /* The mesh's triangles drawn in `state`, in turn with DrawTriangles';
        `header` kMeshHeaderFloats floats (gs_mesh.vert's Header: VU1 data
        rows 0-23, vf11-vf17, XYOFFSET). */
