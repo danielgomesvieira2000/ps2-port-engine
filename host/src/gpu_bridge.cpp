@@ -3149,9 +3149,14 @@ int WorldScaleFor(bool cut, bool film) {
     if (film && !cut && !(asked < g_world_drawn && g_world_rule.load() > 1.0)) return g_world_drawn;
     return asked;
 }
+void WorldEnds(Bridge& s);
 void WorldBegins(Bridge& s, const u32* words) {
     const u32 fbp = words[2], fbw = words[3], psm = words[4], gs_width = words[5], gs_height = words[6];
-    g_world_target = nullptr;
+    if (g_world_target) {                   // (the last one never ended: here, or this picture goes into it too)
+        static int told = 0;
+        if (told++ < 5) std::fprintf(stderr, "[gpu] frame %llu: a world not ended before the next: ended\n", (unsigned long long)FrameNumber());
+        WorldEnds(s);
+    }
     const auto found = s.owned.find(std::make_tuple(fbp, fbw, psm, false));
     if (found == s.owned.end() || !found->second.width || !gs_width || !gs_height) return;
     // The target's pixels, and the least: the game's own count of them - in a part of the window (split screen) 300 lines, where

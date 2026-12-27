@@ -949,6 +949,7 @@ private:
     WorldImage worlds_[kWorldImages];
     std::uint64_t world_count_ = 0;
     int world_ = -1;                        // the one being drawn into
+    bool world_drawn_ = false;              // ...and something was
     const Image* stretched_ = nullptr;      // a target a world was put over since the last frame's end: its 2D needs no MSAA
     void DropWorld(std::uint32_t at, bool idle);
     void EmptyDepth(gfx::Commands* cmd, const World& of, const Image& target);
@@ -2594,6 +2595,7 @@ void VulkanGsRenderer::BeginWorld(const World& asked) {
     w.used = ++world_count_;
     std::swap(*t, w.image);
     world_ = int(at);
+    world_drawn_ = false;
     // (a game may empty its depth buffer as a picture ends, for the next: that went to the target's own)
     g_.Record([&](gfx::Commands* cmd) { EmptyDepth(cmd, w.is, *t); });
     drawn_ = DrawState{};
@@ -2647,6 +2649,13 @@ void VulkanGsRenderer::EndWorld() {
     std::swap(found->second, w.image);
     Image &to = found->second, &from = w.image;
     if (!to.image || !from.image) return;
+    if (!world_drawn_) {
+        // (Nothing was drawn into it: what was meant for it went to another target. The target stays as it is - an empty
+        // world put over it is a black picture with the game going on behind it.)
+        static int told = 0;
+        if (told++ < 5) std::fprintf(stderr, "[ps2gpu] a world with nothing drawn into it (FBP %X): left out\n", w.is.fbp);
+        return;
+    }
     stretched_ = &to;
     g_.Record([&](gfx::Commands* cmd) {
         g_msaa_quiet = true;                // (read, not written: its twin is as good as before)
@@ -4256,6 +4265,7 @@ void VulkanGsRenderer::Flush() {
         std::memcpy(vertex_data, pending_.data(), bytes);
     }
     Image* t = TargetFor(state_);
+    if (t && world_ >= 0 && OwnOf(state_.fbp) >= kWorldOwn) world_drawn_ = true;
     if (!t) {
         pending_.clear();
         ranges_.clear();
