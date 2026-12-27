@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -189,6 +190,7 @@ def manifest(game, settings: dict) -> str:
     <application android:label="{label}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:hasFragileUserData="true"
         android:appCategory="game"
         android:isGame="true"
         android:extractNativeLibs="false"
@@ -203,7 +205,7 @@ def manifest(game, settings: dict) -> str:
             android:screenOrientation="sensorLandscape"
             android:resizeableActivity="false"
             android:preferMinimalPostProcessing="true"
-            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            android:configChanges="mcc|mnc|touchscreen|density|colorMode|layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -212,6 +214,16 @@ def manifest(game, settings: dict) -> str:
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
         </activity>
+        <!-- the game's folder in the system's Files app (PortFiles.java) -->
+        <provider android:name="org.ps2port.PortFiles"
+            android:authorities="{package}.files"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>
 """.format(package=package, label=escape(label), library=target_name(game))
@@ -243,6 +255,19 @@ def keystore(t) -> tuple:
              "-dname", "CN=ps2-port-engine"])
         print("android: made the signing key %s - keep it: updates must be signed with it" % path)
     return path, password
+
+
+CHANGES, CHANGED_RESOURCES = 0x5000FFFF, 0x80000000      # the manifest's configChanges; ActivityInfo.CONFIG_ASSETS_PATHS
+
+
+def every_change(manifest_binary: bytes) -> bytes:
+    """The finished manifest with the one change aapt2 has no word for: the system's resources replaced (another
+    wallpaper's colours; once shortly after each boot). Not taken on, the activity is made anew for it, and SDL ends the
+    program at a second onCreate: the game would be gone in the middle of play."""
+    old, new = (struct.pack("<I", v) for v in (CHANGES, CHANGES | CHANGED_RESOURCES))
+    if manifest_binary.count(old) != 1:
+        sys.exit("android.py: configChanges is not in the manifest as expected (CHANGES)")
+    return manifest_binary.replace(old, new)
 
 
 def apk(game, libraries: dict, t) -> str:
@@ -285,13 +310,16 @@ def apk(game, libraries: dict, t) -> str:
     # The dex and the libraries: the libraries stored, not compressed (loaded
     # from the APK where they are: page-aligned by zipalign -P 16).
     unaligned = os.path.join(stage, "unaligned.apk")
-    shutil.copyfile(base, unaligned)
-    with zipfile.ZipFile(unaligned, "a") as z:
+    with zipfile.ZipFile(base) as made, zipfile.ZipFile(unaligned, "w") as z:
+        for entry in made.infolist():
+            data = made.read(entry)
+            z.writestr(entry, every_change(data) if entry.filename == "AndroidManifest.xml" else data)
         z.write(os.path.join(stage, "classes.dex"), "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
         for abi, library in libraries.items():
             z.write(library, "lib/%s/lib%s.so" % (abi, target_name(game)), compress_type=zipfile.ZIP_STORED)
     name = re.sub(r"[^A-Za-z0-9]+", "", settings.get("title", target_name(game)).split(":")[0]) or target_name(game)
-    out = os.path.join(work, "%s-%s-android.apk" % (name, version))
+    only = "" if "arm64-v8a" in libraries else "-" + "-".join(libraries)      # (the emulator's beside the phones')
+    out = os.path.join(work, "%s-%s-android%s.apk" % (name, version, only))
     aligned = os.path.join(stage, "aligned.apk")
     run([t["zipalign"], "-f", "-P", "16", "4", unaligned, aligned])
     path, password = keystore(t)

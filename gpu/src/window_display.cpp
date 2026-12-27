@@ -429,6 +429,25 @@ std::uint16_t TriggerInput(SDL_GamepadAxis axis, int value) {
 }
 }  // namespace
 
+namespace {
+std::atomic<std::uint64_t> g_came_back{0};      // TakeCameBack's: when (SDL's ticks)
+#ifdef __ANDROID__
+std::atomic<bool> g_back_in_front{false};
+/* The app away and back: SDL tells its watchers alone, never by its queue. */
+bool SDLCALL AppMoves(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        std::fprintf(stderr, "[window] back in front\n");
+        g_back_in_front = true;
+        g_came_back = std::max<std::uint64_t>(SDL_GetTicks(), 1);
+    }
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) std::fprintf(stderr, "[window] in the background\n");
+    if (e->type == SDL_EVENT_LOW_MEMORY) std::fprintf(stderr, "[window] the system is short of memory\n");
+    if (e->type == SDL_EVENT_TERMINATING) std::fprintf(stderr, "[window] ended by the system\n");
+    return true;
+}
+#endif
+}
+
 void SdlWindowDisplay::TestTap(int button, int with) {
     if (!test_pad_) {
         if (!g_use_controllers) {               // (a scripted run reads no other: SDL_EVENT_GAMEPAD_ADDED)
@@ -514,6 +533,12 @@ bool SdlWindowDisplay::Pump() {
         for (Gamepad& g : pads_) g.tapped = 0;
     }
     SDL_Event e;
+#ifdef __ANDROID__
+    static const bool watched = SDL_AddEventWatch(AppMoves, nullptr);
+    (void)watched;
+    // (SDL_PollEvent stands still while the app is away, the sound too. The window there now is another.)
+    if (g_back_in_front.exchange(false)) surface_gone_ = stale_ = true;
+#endif
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && std::size_t(e.key.scancode) < std::size(tapped_keys_))
             tapped_keys_[e.key.scancode].store(true, std::memory_order_relaxed);
@@ -753,6 +778,11 @@ Display::PadState ReadPad(SDL_Gamepad* pad, std::uint16_t tapped) {
 }
 }  // namespace
 
+bool TakeCameBack() {
+    if (!g_came_back.load(std::memory_order_relaxed)) return false;
+    return SDL_GetTicks() - g_came_back.exchange(0) < 3000;
+}
+
 namespace {
 std::mutex g_touch_lock;
 Display::PadState g_touch;          // SetTouchPad's
@@ -901,7 +931,8 @@ bool SdlWindowDisplay::KeyDown(int scancode) const {
     int n = 0;
     const bool* keys = SDL_GetKeyboardState(&n);
 #ifdef __ANDROID__
-    if (scancode == SDL_SCANCODE_ESCAPE && keys && SDL_SCANCODE_AC_BACK < n && keys[SDL_SCANCODE_AC_BACK]) return true;
+    if (scancode == SDL_SCANCODE_ESCAPE && ((keys && SDL_SCANCODE_AC_BACK < n && keys[SDL_SCANCODE_AC_BACK]) ||
+                                            tapped_keys_[SDL_SCANCODE_AC_BACK].load(std::memory_order_relaxed))) return true;
 #endif
     if (scancode < 0) return false;
     if (std::size_t(scancode) < std::size(tapped_keys_) && tapped_keys_[scancode].load(std::memory_order_relaxed)) return true;

@@ -363,6 +363,9 @@ constexpr std::uint32_t kTouchPadId = 0x7F000001u;
 void SetTouchPad(const Display::PadState& state);
 void ShowTouchPad(bool shown);
 bool TouchPadShown();
+/* Whether the app came back from the background in the last three seconds, said once (Android: the run stood still
+   meanwhile). */
+bool TakeCameBack();
 
 }  // namespace ps2gpu
 

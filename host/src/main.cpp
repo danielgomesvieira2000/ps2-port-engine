@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/stat.h>
@@ -27,6 +28,9 @@
 #include <unistd.h>
 #endif
 #ifdef __ANDROID__
+#include <chrono>
+#include <initializer_list>
+#include <thread>
 #include <jni.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>      // main is SDL_main, which the activity calls
@@ -39,6 +43,7 @@
 #include "ps2host/disc.h"
 #include "ps2host/first_start.h"
 #include "ps2host/host.h"
+#include "ps2host/phone_log.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
 #include "ps2host/updater.h"
@@ -100,34 +105,39 @@ bool IsGameDisc(const std::string& path, const char* executable = PS2HOST_GAME_E
 }
 
 #ifdef __ANDROID__
-/* The player's disc image, from the activity (PortActivity.pickDisc: the
-   one chosen before, or its file picker's): a path to it, "" if they quit.
-   `rejected`: the last one was not the game's (the activity says so and
-   forgets it). */
-std::string PickDisc(const std::string& rejected) {
+/* One of the activity's methods taking texts (PortActivity's), its answer ("" for none). */
+std::string AskActivity(const char* name, std::initializer_list<std::string> texts, bool answers = true) {
     JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
     if (!env || !activity) return {};
     jclass type = env->GetObjectClass(activity);
-    jmethodID pick = env->GetMethodID(type, "pickDisc", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
-    std::string path;
-    if (pick) {
-        jstring said = env->NewStringUTF(rejected.c_str());
-        jstring name = env->NewStringUTF(PS2HOST_GAME_TITLE);
-        auto answer = static_cast<jstring>(env->CallObjectMethod(activity, pick, said, name));
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        if (answer) {
-            const char* text = env->GetStringUTFChars(answer, nullptr);
-            path = text ? text : "";
-            env->ReleaseStringUTFChars(answer, text);
-            env->DeleteLocalRef(answer);
+    std::string signature = "(", said;
+    for (std::size_t i = 0; i < texts.size(); ++i) signature += "Ljava/lang/String;";
+    signature += answers ? ")Ljava/lang/String;" : ")V";
+    if (jmethodID method = env->GetMethodID(type, name, signature.c_str())) {
+        std::vector<jvalue> values;
+        for (const std::string& text : texts) {
+            jvalue v;
+            v.l = env->NewStringUTF(text.c_str());
+            values.push_back(v);
         }
-        env->DeleteLocalRef(said);
-        env->DeleteLocalRef(name);
+        if (answers) {
+            auto answer = static_cast<jstring>(env->CallObjectMethodA(activity, method, values.data()));
+            if (!env->ExceptionCheck() && answer) {
+                const char* text = env->GetStringUTFChars(answer, nullptr);
+                said = text ? text : "";
+                env->ReleaseStringUTFChars(answer, text);
+                env->DeleteLocalRef(answer);
+            }
+        } else {
+            env->CallVoidMethodA(activity, method, values.data());
+        }
+        for (jvalue& v : values) env->DeleteLocalRef(v.l);
     }
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(type);
     env->DeleteLocalRef(activity);
-    return path;
+    return said;
 }
 #elif defined(_WIN32)
 /* The player's disc image, from a file dialog; "" if they cancel. */
@@ -221,8 +231,77 @@ void LogTo(const std::string& log) {
 }
 
 #if defined(__ANDROID__) && defined(PS2HOST_GAME_EXECUTABLE)
+struct AndroidDisc {
+    const char *key, *setting, *name, *executable;      // the activity's setting, the port's, how a player knows it
+    std::string path;
+};
+
+/* How fast an image is read, for the log: a piece in order, then small ones here and there. */
+void SayReadingSpeed(const AndroidDisc& of) {
+    using Clock = std::chrono::steady_clock;
+    ps2host::Disc disc;
+    if (!disc.Open(of.path)) return;
+    const std::uint32_t all = disc.Sectors(), piece = 512, pieces = 16;
+    if (all < 200000) return;
+    std::vector<unsigned char> to(std::size_t(piece) * ps2host::kSectorSize);
+    const std::uint32_t from = 100000 + std::uint32_t(Clock::now().time_since_epoch().count() / 1000) % (all - 150000);
+    const auto t0 = Clock::now();
+    for (std::uint32_t i = 0; i < pieces; ++i) disc.Read(from + i * piece, piece, to.data());
+    const auto t1 = Clock::now();
+    std::uint32_t at = from;
+    for (int i = 0; i < 64; ++i) disc.Read(at = std::uint32_t((std::uint64_t(at) * 1664525u + 1013904223u) % all), 1, to.data());
+    const auto t2 = Clock::now();
+    std::fprintf(stderr, "[disc] %s: %.0f MB/s in order, %.2f ms a small read\n", of.name,
+                 double(piece) * pieces * ps2host::kSectorSize / 1e6 / std::chrono::duration<double>(t1 - t0).count(),
+                 std::chrono::duration<double, std::milli>(t2 - t1).count() / 64);
+}
+
+/* The discs' images, `discs` one or two: those kept from before, those lying in the app's folder, else asked for
+   until every one is there - whichever is given first taken for what it is. False: the player gave up. */
+bool AndroidDiscs(const std::filesystem::path& here, std::vector<AndroidDisc>& discs) {
+    for (AndroidDisc& d : discs) {
+        d.path = AskActivity("keptDisc", {d.key});
+        if (IsGameDisc(d.path, d.executable)) continue;
+        d.path.clear();
+        std::error_code missing;
+        for (std::filesystem::directory_iterator at(here, missing), end; !missing && at != end && d.path.empty(); at.increment(missing)) {
+            std::string ext = at->path().extension().string();
+            for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
+            if ((ext == ".iso" || ext == ".bin") && IsGameDisc(at->path().string(), d.executable)) d.path = at->path().string();
+        }
+    }
+    std::string wrong;
+    for (;;) {
+        const AndroidDisc* wanted = nullptr;
+        std::string text = wrong;
+        for (const AndroidDisc& d : discs)
+            if (d.path.empty() && !wanted) wanted = &d;
+        if (!wanted) return true;
+        if (discs.size() > 1) {
+            text += "This game needs images of both of your own discs:\n\n";
+            for (const AndroidDisc& d : discs) text += std::string(d.path.empty() ? "\xE2\x97\x8B  " : "\xE2\x9C\x93  ") + d.name + (d.path.empty() ? "\n" : " - found\n");
+            text += "\nNow choose the image (.iso) of " + std::string(wanted->name) + ". ";
+        } else {
+            text += "Choose your own " + std::string(wanted->name) + " disc image (.iso). ";
+        }
+        text += "It stays where it is on your device; the game reads it from there.";
+        const std::string given = AskActivity("askDisc", {std::string(PS2HOST_GAME_TITLE), text});
+        if (given.empty()) return false;
+        ps2host::Disc image;
+        const std::string boot = image.Open(given) ? BootExecutable(image) : std::string();
+        wrong = boot.empty() ? "\"%FILE%\" is not the image of a PlayStation 2 disc.\n\n"
+                             : "\"%FILE%\" is the image of another disc (" + boot + ").\n\n";
+        for (AndroidDisc& d : discs) {
+            if (_stricmp(boot.c_str(), d.executable) != 0) continue;
+            wrong = d.path.empty() ? "" : "\"%FILE%\" is " + std::string(d.name) + " again.\n\n";
+            if (d.path.empty()) d.path = given, AskActivity("keepDisc", {d.key}, false);
+        }
+        if (!wrong.empty()) std::fprintf(stderr, "[port] a file chosen is not a disc wanted (%s)\n", boot.empty() ? "no disc" : boot.c_str());
+    }
+}
+
 /* Android's: as PlayArguments below, in the app's folder `home` (the
-   activity's --android-home), the disc image the activity's. */
+   activity's --android-home), the disc images the activity's. */
 std::vector<std::string> AndroidPlayArguments(const char* self, const std::string& home) {
     const std::filesystem::path here(home);
     std::error_code error;
@@ -231,14 +310,26 @@ std::vector<std::string> AndroidPlayArguments(const char* self, const std::strin
     ps2host::LoadSettings((here / "pc_settings.ini").string());
     g_log = std::string(PS2HOST_GAME_TARGET) + ".log";
     LogTo((here / g_log).string());
-    std::string disc = PickDisc("");
-    while (!disc.empty() && !IsGameDisc(disc)) {
-        std::fprintf(stderr, "[port] %s is not an image of the game's disc (%s)\n", disc.c_str(),
-                     ps2host::Disc().Open(disc) ? "another disc" : "cannot be read");
-        disc = PickDisc(disc);
+#ifdef PS2HOST_START_DISC
+    std::vector<AndroidDisc> discs = {{"disc_uri", "disc", PS2HOST_START_DISC, PS2HOST_GAME_EXECUTABLE, {}}};
+#else
+    std::vector<AndroidDisc> discs = {{"disc_uri", "disc", PS2HOST_GAME_NAME, PS2HOST_GAME_EXECUTABLE, {}}};
+#endif
+#if defined(PS2HOST_START_SECOND)
+    discs.insert(discs.begin(), {"disc2_uri", "disc2", PS2HOST_START_SECOND, PS2HOST_SECOND_EXECUTABLE, {}});
+#elif defined(PS2HOST_SECOND_EXECUTABLE)
+    discs.insert(discs.begin(), {"disc2_uri", "disc2", PS2HOST_SECOND_NAME, PS2HOST_SECOND_EXECUTABLE, {}});
+#endif
+    if (!AndroidDiscs(here, discs)) return {};
+    std::string disc;
+    for (const AndroidDisc& d : discs) {
+        std::fprintf(stderr, "[port] %s: %s\n", d.setting, d.path.c_str());
+        SayReadingSpeed(d);
+        if (d.path != ps2host::Setting(d.setting)) ps2host::SetSetting(d.setting, d.path);
+        disc = d.path;                              // (the game's own is the last)
     }
-    if (disc.empty()) return {};
-    std::fprintf(stderr, "[port] disc %s\n", disc.c_str());
+    ps2host::SelfCheck(here.string(), PS2HOST_GAME_VERSION);       // (before the game's threads: it is a copy of this process)
+    ps2host::PhoneLogStart();
     std::vector<std::string> args = {self, "--disc", disc, "--memcard", (here / "memcard").string(),
                                      "--window", "--gpu", "--audio", "--timeout", "315360000"};  // ten years
     // A test's options (a scripted run's, port/runs/<run>.args), pushed with
@@ -246,7 +337,15 @@ std::vector<std::string> AndroidPlayArguments(const char* self, const std::strin
     // (the last --memcard is the one taken).
     if (std::FILE* file = std::fopen((here / "args.txt").string().c_str(), "r")) {
         char word[1024];
-        while (std::fscanf(file, "%1023s", word) == 1) args.push_back(word);
+        while (std::fscanf(file, "%1023s", word) == 1) {
+            // (a test switch: PS2HOST_<name>=<value>, as in a PC's environment)
+            if (char* is = std::strchr(word, '='); is && !std::strncmp(word, "PS2HOST_", 8)) {
+                *is = '\0';
+                setenv(word, is + 1, 1);
+            } else {
+                args.push_back(word);
+            }
+        }
         std::fclose(file);
         std::fprintf(stderr, "[port] args.txt: %zu options added\n", args.size() - 10);
     }
@@ -505,7 +604,11 @@ int main(int argc, char** argv) {
         static const std::string counts = std::string(argv[2]) + "/pgo-%p.profraw";
         __llvm_profile_set_filename(counts.c_str());
 #endif
-        if (play.empty()) return 0;
+        if (play.empty()) {
+            AskActivity("leave", {}, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            return 0;
+        }
         ps2host::SetPlayersRun();
         for (std::string& arg : play) play_argv.push_back(arg.data());
         play_argv.push_back(nullptr);
@@ -563,6 +666,10 @@ int main(int argc, char** argv) {
     ps2host::CloseAudio();
     ps2host::ReleaseController();
     std::fflush(nullptr);
+#ifdef __ANDROID__
+    AskActivity("leave", {}, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+#endif
 #ifdef PS2HOST_PGO_GENERATE
     __llvm_profile_write_file();            // (the profile's own writer runs at exit, which this skips)
 #endif

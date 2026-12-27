@@ -38,6 +38,8 @@ public:
        sectors, or raw 2352-byte ones when it starts with a sector's sync. */
     void Use(std::vector<u8> image);
     bool IsOpen() const { return file_ != nullptr || !memory_.empty(); }
+    /* The image's sectors. */
+    u32 Sectors() const { return sectors_; }
     /* A CD rather than a DVD: a raw image, or an .iso small enough for a CD. */
     bool IsCd() const;
 

@@ -3006,7 +3006,74 @@ void PartsOfTheMixer() {
     mixer::PartBegins(0, 1);
 }
 
+#include "ps2host/native_chars.h"
+#include "mpeg_idct.h"
+
+/* What this processor and compiler make of the same arithmetic, against what a PC's build made of it (its results' hash,
+   recorded): on another kind of processor the tests above say that its two ways agree, this one that they are the PC's. */
+void ArithmeticIsAsRecorded() {
+    struct Hash {
+        std::uint64_t value = 1469598103934665603ull;
+        void Add(const void* from, std::size_t n) {
+            for (std::size_t i = 0; i < n; ++i) value = (value ^ static_cast<const unsigned char*>(from)[i]) * 1099511628211ull;
+        }
+    };
+    std::uint32_t seed = 20261227;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u, seed ^ seed >> 15; };
+    const auto number = [&](float most) { return (float(int(next() & 0xFFFF)) - 32768.0f) / 32768.0f * most; };
+    const auto say = [](const Hash& of, std::uint64_t recorded, const char* what) {
+        if (of.value != recorded) std::printf("(%s: %016llx, recorded %016llx)\n", what, (unsigned long long)of.value, (unsigned long long)recorded);
+        Check(of.value == recorded, what);
+    };
+    const unsigned saved = lifted::FpuControl();
+    lifted::SetFpuControl(lifted::VuFpuControl(saved));
+    Hash vu;
+    for (int i = 0; i < 200000; ++i) {
+        const std::uint32_t a = next() ^ next() << 16, b = next() ^ next() << 16, acc = next() ^ next() << 16;
+        const std::uint32_t r = lifted::Binary(i % 7, a, i % 3 ? b : (a & 0xFF800000u) | (b & 0x7FFFFF), acc);
+        vu.Add(&r, 4);
+    }
+    Hash chars;
+    std::vector<float> header(std::size_t(ps2host::native_chars::kRows + 64) * 4);
+    for (int i = 0; i < 20000; ++i) {
+        if (i % 100 == 0) {
+            for (float& f : header) f = number(i % 200 ? 2.0f : 900.0f);
+            const std::uint32_t first = 0;
+            std::memcpy(&header[102], &first, 4);
+        }
+        float q[20];
+        for (float& f : q) f = number(1.0f);
+        std::uint32_t rows[4] = {(next() % 15) * 4, (next() % 15) * 4, (next() % 15) * 4, (next() % 15) * 4};
+        if (i & 1) rows[0] |= ps2host::native_chars::kVertexBlended;
+        std::memcpy(q + 12, rows, sizeof rows);
+        ps2host::native_chars::Vertex out{};
+        ps2host::native_chars::MakeVertex(header.data(), q, true, &out);
+        chars.Add(&out, sizeof out);
+        float guard[4], screen[4];
+        ps2host::native_chars::MakeView(header.data(), q, guard, screen);
+        chars.Add(guard, sizeof guard), chars.Add(screen, sizeof screen);
+    }
+    lifted::SetFpuControl(saved);
+    Hash idct;
+    for (int i = 0; i < 2000; ++i) {
+        std::int32_t in[64] = {}, out[64] = {};
+        for (int k = 0; k < 1 + i % 64; ++k) in[next() % 64] = std::int32_t(next() % 4096) - 2048;
+        ps2host::mpeg_dsp::Idct(in, out);
+        idct.Add(out, sizeof out);
+    }
+    say(vu, 0x96f24388f33a0044ull, "the VU's arithmetic is as recorded");
+    say(chars, 0xda822460b91f3943ull, "the characters' vertices are as recorded");
+    say(idct, 0xdaa9d62aed5308cfull, "the films' transform is as recorded");
+}
+
+#if PS2HOST_TESTS_BUILT_IN
+int HostTests();
+int HostTests() {
+    int argc = 0;
+    char** argv = nullptr;
+#else
 int main(int argc, char** argv) {
+#endif
     if (argc == 3 && std::strcmp(argv[1], "--save-worker") == 0) return SaveWorker(argv[2]);
     if (argc == 2 && std::strcmp(argv[1], "--worker-fails") == 0) return DrawingWorkerFails();
     const std::string program = argc > 0 ? std::filesystem::absolute(argv[0]).string() : std::string();
@@ -3054,8 +3121,12 @@ int main(int argc, char** argv) {
     MemoryCardKeepsSaves();
     SaveValuesReadBack();
     SaveFilesSurviveDamage();
+#if !PS2HOST_TESTS_BUILT_IN                             // (these two start this program again)
     SaveFilesAreSharedByPrograms(program);
+#endif
     DamagedFilesAreRefused(Check);
+    ArithmeticIsAsRecorded();
+#if !PS2HOST_TESTS_BUILT_IN
     {
         std::string line = "\"" + program + "\" --worker-fails";
 #ifdef _WIN32
@@ -3063,6 +3134,7 @@ int main(int argc, char** argv) {
 #endif
         Check(std::system(line.c_str()) == 0, "an error on the drawing worker reaches the main thread");
     }
+#endif
     VuLanesAreTheModel();
     VuCompiledIsTheInterpreter();
     VuFastIsTheExactButFlags();

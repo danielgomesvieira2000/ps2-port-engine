@@ -1,5 +1,6 @@
 #include "ps2host/platform.h"
 #ifndef _WIN32
+#include <cerrno>
 #include <cstdlib>
 #include <unistd.h>
 #endif
@@ -143,6 +144,17 @@ bool Disc::ReadBytes(u64 offset, u64 length, u8* out) {
         return true;
     }
     // (a port may read ahead on another thread: the place and the read are one)
+#ifdef __ANDROID__
+    // (each read at its own place, nothing held: a document's descriptor is one file place for all its copies)
+    if (!file_) return false;
+    for (u64 done = 0; done < length;) {
+        const ssize_t got = pread64(fileno(file_), out + done, size_t(length - done), off64_t(offset + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        done += u64(got);
+    }
+    return true;
+#endif
     static std::mutex one_at_a_time;
     std::lock_guard<std::mutex> hold(one_at_a_time);
     if (!file_ || _fseeki64(file_, s64(offset), SEEK_SET) != 0) return false;

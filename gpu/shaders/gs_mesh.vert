@@ -47,6 +47,14 @@ out gl_PerVertex {
     float gl_ClipDistance[6];
 };
 #define GUARD gl_ClipDistance
+#elif defined(GUARD_NONE)
+// (a device with neither - Arm's Mali: a vertex outside puts itself outside the picture, all of them at one point. The
+// triangles all in or all out, as above: the same ones are not drawn.)
+out gl_PerVertex {
+    vec4 gl_Position;
+};
+float guard_of[6];
+#define GUARD guard_of
 #else
 out gl_PerVertex {
     vec4 gl_Position;
@@ -274,6 +282,10 @@ void main() {
     // ...on as gs.vert
     const vec2 ndc = (position + 0.5) / target.size * 2.0 - 1.0;
     gl_Position = vec4(ndc, DepthOfZ(z), 1.0);
+#ifdef GUARD_NONE
+    for (int d = 0; d < 6; ++d)
+        if (GUARD[d] < 0.0) gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+#endif
     shade = vec4(Unorm8(rgba.r), Unorm8(rgba.g), Unorm8(rgba.b), Unorm8(rgba.a));
     coordinate = stq;
     fog_out = Unorm8(f);

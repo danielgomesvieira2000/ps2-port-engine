@@ -263,6 +263,7 @@ protected:
     // GS thread, when it presents): the window closed, or its swapchain to be
     // made again (its size, fullscreen, its present mode).
     std::atomic<bool> closed_{false}, stale_{false};
+    std::atomic<bool> surface_gone_{false};     // (Android: the app was in the background)
     bool keep_refresh_ = false;                 // SetKeepRefresh's
     std::atomic<float> aspect_{4.0f / 3.0f};
     std::atomic<int> anti_aliasing_{int(AntiAliasing::kOff)};

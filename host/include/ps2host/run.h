@@ -784,6 +784,9 @@ ps2gpu::Display* WindowDisplay();
 void SetPictureSource(std::function<bool(std::vector<u32>*, u32*, u32*)> source);
 /* Whether the window has the keyboard (input is read only then). */
 bool WindowFocused();
+/* Whether the app came back from the background in the last three seconds, said once (Android: the run stood still
+   meanwhile). */
+bool TakeCameBack();
 /* Whether the window is minimised (high fps drops to the game's own rate). */
 bool WindowMinimized();
 /* Whether a key (a Win32 virtual key) is down, on the window's keyboard. */

@@ -3,11 +3,12 @@
  * both sticks, the four face buttons, L1 L2 R1 R2, Select and Start - drawn
  * by the system's compositor over SDL's surface (the game's renderer never
  * sees them) and redrawn only when a touch changes them. A small button at
- * the top shows and hides them; hidden, every touch but that button's goes
+ * the top (there for some seconds after a touch) shows and hides them; hidden, every touch but that button's goes
  * through to the game (SDL's touch and mouse events).
  */
 package org.ps2port;
 
+import android.os.SystemClock;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -88,9 +89,25 @@ public class TouchControls extends View {
         text.setTextAlign(Paint.Align.CENTER);
         text.setFakeBoldText(true);
         setFocusable(false);
+        postDelayed(toggleGone, 10050);
     }
 
     public void setListener(Listener listener) { this.listener = listener; }
+
+    /* The show/hide button, while the controls are off: there for some
+       seconds after a touch (and at the start), then out of the picture -
+       who plays with a controller never sees it. */
+    private long toggleUntil = SystemClock.uptimeMillis() + 10000;
+    private final Runnable toggleGone = new Runnable() { @Override public void run() { invalidate(); } };
+
+    private boolean toggleSeen() { return shown || SystemClock.uptimeMillis() < toggleUntil; }
+
+    private void showToggle() {
+        toggleUntil = SystemClock.uptimeMillis() + 5000;
+        removeCallbacks(toggleGone);
+        postDelayed(toggleGone, 5050);
+        invalidate();
+    }
 
     public void setShown(boolean on) {
         shown = on;
@@ -128,7 +145,9 @@ public class TouchControls extends View {
         final int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             final int i = e.getActionIndex();
-            if (toggle.contains(e.getX(i), e.getY(i))) {
+            final boolean there = toggleSeen();
+            showToggle();
+            if (there && toggle.contains(e.getX(i), e.getY(i))) {
                 if (action == MotionEvent.ACTION_DOWN || shown) {
                     setShown(!shown);
                     performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -208,7 +227,8 @@ public class TouchControls extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        // The show/hide button, always.
+        if (!toggleSeen()) return;
+        // The show/hide button.
         fill.setColor(0x60000000);
         final float round = toggle.height() / 2;
         canvas.drawRoundRect(toggle, round, round, fill);

@@ -85,6 +85,7 @@ endforeach()
 # three with MESH_LIT (lit per pixel).
 foreach(variant "gs_mesh_enh_vert gs_mesh.vert -DENHANCED"
                 "gs_mesh_clip_vert gs_mesh.vert -DGUARD_CLIP"
+                "gs_mesh_none_vert gs_mesh.vert -DGUARD_NONE"
                 "gs_mesh_nofma_vert gs_mesh.vert -DNO_FMA"
                 "gs_mesh_gen_vert gs_mesh.vert -DGENERATED"
                 "gs_mesh_gen_clip_vert gs_mesh.vert -DGENERATED -DGUARD_CLIP"
