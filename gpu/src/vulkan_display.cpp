@@ -86,13 +86,14 @@ public:
     VkBuffer label_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory label_memory_ = VK_NULL_HANDLE;
     void* label_mapped_ = nullptr;
+    std::size_t label_room_ = 0;            // a slot's part of it, in pixels
     VkDescriptorSetLayout label_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool label_descriptors_ = VK_NULL_HANDLE;
     VkDescriptorSet label_set_ = VK_NULL_HANDLE;
     VkPipelineLayout label_layout_ = VK_NULL_HANDLE;
     VkPipeline label_pipeline_ = VK_NULL_HANDLE;
     bool labels_failed_ = false;
-    bool EnsureLabels(std::uint32_t width, std::uint32_t height);
+    bool EnsureLabels(std::uint32_t width, std::uint32_t height, std::size_t pixels);
     void DestroyLabelImage();
     void DestroyLabels();
     /* `source` (TRANSFER_SRC) at the shown size with the labels on it, in labelled_ (left TRANSFER_SRC); false: none. */
@@ -964,28 +965,16 @@ void VulkanDisplay::DestroyLabels() {
     label_buffer_ = VK_NULL_HANDLE;
     label_memory_ = VK_NULL_HANDLE;
     label_mapped_ = nullptr;
+    label_room_ = 0;
     labels_failed_ = false;
 }
 
-bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height) {
+/* The picture's image width x height, and room for `pixels` of labels in each slot's part of the buffer. */
+bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height, std::size_t pixels) {
     if (labels_failed_ || !width || !height) return false;
-    if (labelled_ && width == labelled_width_ && height == labelled_height_) return true;
+    if (labelled_ && width == labelled_width_ && height == labelled_height_ && pixels <= label_room_) return true;
     labels_failed_ = true;                  // until it is all made
-    constexpr VkDeviceSize kBytes = VkDeviceSize(kLabelPixels) * 4;
     if (!label_pipeline_) {
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = kBytes * kInFlight;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        if (!Check(vkCreateBuffer(device_, &bci, nullptr, &label_buffer_), "vkCreateBuffer (labels)")) return false;
-        VkMemoryRequirements req;
-        vkGetBufferMemoryRequirements(device_, label_buffer_, &req);
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (!Check(vkAllocateMemory(device_, &mai, nullptr, &label_memory_), "vkAllocateMemory (labels)")) return false;
-        vkBindBufferMemory(device_, label_buffer_, label_memory_, 0);
-        if (!Check(vkMapMemory(device_, label_memory_, 0, bci.size, 0, &label_mapped_), "vkMapMemory (labels)")) return false;
         VkDescriptorSetLayoutBinding bindings[2] = {};
         for (std::uint32_t i = 0; i < 2; ++i) {
             bindings[i].binding = i;
@@ -1036,6 +1025,30 @@ bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height) {
         WaitIdle(device_);
     }
     DestroyLabelImage();
+    if (pixels > label_room_) {
+        std::size_t more = 256 * 1024;      // (names over heads; the wheel of calls in a large window is more)
+        while (more < pixels) more *= 2;
+        if (label_buffer_) vkDestroyBuffer(device_, label_buffer_, nullptr);
+        if (label_memory_) vkFreeMemory(device_, label_memory_, nullptr);       // (unmapped with it)
+        label_buffer_ = VK_NULL_HANDLE;
+        label_memory_ = VK_NULL_HANDLE;
+        label_mapped_ = nullptr;
+        label_room_ = 0;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = VkDeviceSize(more) * 4 * kInFlight;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (!Check(vkCreateBuffer(device_, &bci, nullptr, &label_buffer_), "vkCreateBuffer (labels)")) return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device_, label_buffer_, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!Check(vkAllocateMemory(device_, &mai, nullptr, &label_memory_), "vkAllocateMemory (labels)")) return false;
+        vkBindBufferMemory(device_, label_buffer_, label_memory_, 0);
+        if (!Check(vkMapMemory(device_, label_memory_, 0, bci.size, 0, &label_mapped_), "vkMapMemory (labels)")) return false;
+        label_room_ = more;
+    }
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1079,7 +1092,9 @@ bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height) {
 
 bool VulkanDisplay::RecordLabels(VkImage source, std::uint32_t width, std::uint32_t height, std::uint32_t shown_width,
                                  std::uint32_t shown_height) {
-    if (showing_.empty() || !EnsureLabels(shown_width, shown_height)) return false;
+    std::size_t pixels = 0;
+    for (const Label& l : showing_) pixels += std::size_t(l.width) * l.height;
+    if (showing_.empty() || !EnsureLabels(shown_width, shown_height, pixels)) return false;
     Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkImageBlit region{};
@@ -1095,7 +1110,7 @@ bool VulkanDisplay::RecordLabels(VkImage source, std::uint32_t width, std::uint3
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, label_pipeline_);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, label_layout_, 0, 1, &label_set_, 0, nullptr);
     // This slot's part of the buffer (BeginPresent waited for its fence: no present reads it).
-    std::size_t first = kLabelPixels * std::size_t(slot_);
+    std::size_t first = label_room_ * std::size_t(slot_);
     bool again = false;
     for (const Label& l : showing_) {
         const std::size_t own = std::size_t(l.width) * l.height;
