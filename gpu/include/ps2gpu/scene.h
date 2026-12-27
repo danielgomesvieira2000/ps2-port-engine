@@ -60,6 +60,7 @@ struct Thing {
     /* A place to the picture: x and y in its pixels times w, z the depth times w, w the distance in front of the
        camera - the columns multiplying x, y, z and 1. */
     float to_picture[4][4] = {};
+    float corner[2] = {};       // where the picture's upper left corner is, in those pixels
     float nearest = 0.0f, farthest = 1e30f;     // the distances it is seen between
     float bounds[4] = {-1e6f, -1e6f, 1e6f, 1e6f};       // left, top, right, bottom of what is made of it, in the picture's pixels
     float uv[3][2] = {{1, 0}, {0, 1}, {0, 0}};  // the columns multiplying u, v and 1

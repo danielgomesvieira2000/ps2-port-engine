@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 // The own renderer: a room's or a prop's mesh.
 #include "world.glsl"
+#include "sums.glsl"
 
 layout(location = 0) in vec3 place_in;
 layout(location = 1) in vec3 normal_in;
@@ -26,12 +27,11 @@ layout(location = 6) flat out uint draw;
 void main() {
     const Draw d = draws[draw_in];
     const Thing t = things[d.thing];
-    // (written out, for the sums to be taken in this order everywhere: what reads the depth afterwards - the ambient
-    // occlusion - sees its last bits)
-    precise vec4 at = t.to_clip[0] * place_in.x + t.to_clip[1] * place_in.y;
-    at = at + t.to_clip[2] * place_in.z;
-    at = at + t.to_clip[3];
+    vec4 at = Plus(Plus(Plus(Times(t.to_space[0], place_in.x), Times(t.to_space[1], place_in.y)), Times(t.to_space[2], place_in.z)),
+                   t.to_space[3]);
     const float w = at.w;
+    // (the picture's corner taken off here, not in the columns: a sum more for all of them alike)
+    at.xy = (at.xy - t.picture.zw * w) / t.picture.xy * 2.0 - w;
 #ifndef NO_CLIP
     gl_ClipDistance[0] = w - t.uv_x.w;
     gl_ClipDistance[1] = t.uv_y.w - w;

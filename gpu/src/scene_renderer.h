@@ -71,7 +71,7 @@ public:
 private:
     /* The records, as shaders/world.glsl has them. */
     struct ThingRecord {
-        float to_clip[4][4], uv_x[4], uv_y[4], ambient[4], light[4], colour[4], tint[4], light_place[4], eye[4], picture[4],
+        float to_space[4][4], uv_x[4], uv_y[4], ambient[4], light[4], colour[4], tint[4], light_place[4], eye[4], picture[4],
             bounds[4];
     };
     struct DrawRecord {

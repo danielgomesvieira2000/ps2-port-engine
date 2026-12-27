@@ -129,7 +129,7 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
     add_custom_command(OUTPUT ${out}
         COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${defines} --vn spirv_${name}
                 -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader}
-        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader} ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${GLSLANG}
+        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader} ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/sums.glsl ${GLSLANG}
         COMMENT "glslang ${shader} (${defines})")
     list(APPEND PS2GPU_SHADER_HEADERS ${out})
 endforeach()
@@ -233,7 +233,7 @@ if(PS2GPU_D3D11)
         # (the HLSL as an array too, for every shader: ${name}_hlsl.h)
         # (what it includes: the own renderer's by itself - the others take minutes)
         if(source MATCHES "^world")
-            set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl)
+            set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/sums.glsl)
         else()
             set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl
                     ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_depth.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_common.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_judge.glsl
@@ -251,7 +251,7 @@ if(PS2GPU_D3D11)
             COMMENT "HLSL ${name} (${source})")
         set(PS2GPU_SHADER_HEADERS ${PS2GPU_SHADER_HEADERS} ${out} PARENT_SCOPE)
     endfunction()
-    ps2gpu_hlsl(d3d_world_vert world.vert vs_5_0)
+    ps2gpu_hlsl(d3d_world_vert world.vert vs_5_0 -DNO_FMA)
     ps2gpu_hlsl(d3d_world_frag world.frag ps_5_0)
     ps2gpu_hlsl(d3d_world_holes_frag world.frag ps_5_0 -DHOLES)
     ps2gpu_hlsl(d3d_world_detail_frag world.frag ps_5_0 -DDETAIL)

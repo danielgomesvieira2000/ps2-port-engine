@@ -1,7 +1,7 @@
 // The own renderer's records of a picture (src/scene_renderer.cpp writes them):
 // the things in it and its draws, each draw naming its thing.
 struct Thing {
-    mat4 to_clip;
+    mat4 to_space;      // x and y in the picture's pixels, from its space's corner; z the depth; w the distance - times w
     vec4 uv_x;          // u, v and 1 to the texture's x; w: the nearest distance seen
     vec4 uv_y;          // ...to its y; w: the farthest
     vec4 ambient;       // w: the light's reach
@@ -10,7 +10,7 @@ struct Thing {
     vec4 tint;
     vec4 light_place;   // w: 1 lit at each pixel, 0 at the vertices, -1 mixed between them flat
     vec4 eye;           // the camera, in the mesh's space; w: 1 places on sixteenths of a pixel and whole depths
-    vec4 picture;       // its size in the game's pixels
+    vec4 picture;       // its size in the game's pixels; z, w: where in that space its corner is
     vec4 bounds;        // left, top, right, bottom of what is drawn, over it (in the clip space's units)
 };
 struct Draw {

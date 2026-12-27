@@ -310,10 +310,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const Images& images, float pic
         last_picture_[0] = picture_width, last_picture_[1] = picture_height;
         ThingRecord r{};
         for (int c = 0; c < 4; ++c) {
-            const float* from = t.to_picture[c];
-            r.to_clip[c][0] = from[0] * (2.0f / picture_width) - from[3];
-            r.to_clip[c][1] = from[1] * (2.0f / picture_height) - from[3];
-            r.to_clip[c][2] = from[2], r.to_clip[c][3] = from[3];
+            std::memcpy(r.to_space[c], t.to_picture[c], sizeof r.to_space[c]);
         }
         for (int c = 0; c < 3; ++c) r.uv_x[c] = t.uv[c][0], r.uv_y[c] = t.uv[c][1];
         r.uv_x[3] = t.nearest, r.uv_y[3] = t.farthest;
@@ -324,7 +321,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const Images& images, float pic
         r.light_place[3] = t.lit == scene::Thing::kPixels ? 1.0f : t.lit == scene::Thing::kVertices ? 0.0f : -1.0f;
         EyeOf(t.to_picture, r.eye);
         r.eye[3] = t.whole_places ? 1.0f : 0.0f;
-        r.picture[0] = picture_width, r.picture[1] = picture_height;
+        r.picture[0] = picture_width, r.picture[1] = picture_height, r.picture[2] = t.corner[0], r.picture[3] = t.corner[1];
         for (int l = 0; l < 4; ++l) r.bounds[l] = t.bounds[l] * 2.0f / (l & 1 ? picture_height : picture_width) - 1.0f;
         things_.push_back(r);
     }

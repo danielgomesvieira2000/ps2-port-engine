@@ -169,8 +169,8 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     const float *k = row(24), *offset = row(31);
     for (int c = 0; c < 4; ++c) {
         const float* from = row(3 + c);
-        t.to_picture[c][0] = from[0] - (offset[0] / 16.0f - 0.5f) * from[3];
-        t.to_picture[c][1] = from[1] - (offset[1] / 16.0f - 0.5f) * from[3];
+        t.to_picture[c][0] = from[0];
+        t.to_picture[c][1] = from[1];
         t.to_picture[c][2] = from[2] * float(1.0 / 8589934592.0);
         t.to_picture[c][3] = from[3];
     }
@@ -204,6 +204,8 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
         const double one = (-1 - n) / m, other = (1 - n) / m;
         t.bounds[l] = float(std::min(one, other)), t.bounds[2 + l] = float(std::max(one, other));
     }
+    t.corner[0] = offset[0] / 16.0f - 0.5f, t.corner[1] = offset[1] / 16.0f - 0.5f;
+    for (int l = 0; l < 2; ++l) t.bounds[l] -= t.corner[l], t.bounds[2 + l] -= t.corner[l];
     for (int l = 0; l < 2; ++l) t.uv[0][l] = row(15)[l], t.uv[1][l] = row(16)[l], t.uv[2][l] = row(17)[l];
     std::memcpy(t.ambient, row(0), 12);
     std::memcpy(t.tint, row(1), 16);
