@@ -431,6 +431,21 @@ std::uint16_t TriggerInput(SDL_GamepadAxis axis, int value) {
 
 namespace {
 std::atomic<std::uint64_t> g_came_back{0};      // TakeCameBack's: when (SDL's ticks)
+#ifdef __ANDROID__
+std::atomic<bool> g_back_in_front{false};
+/* The app away and back: SDL tells its watchers alone, never by its queue. */
+bool SDLCALL AppMoves(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        std::fprintf(stderr, "[window] back in front\n");
+        g_back_in_front = true;
+        g_came_back = std::max<std::uint64_t>(SDL_GetTicks(), 1);
+    }
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) std::fprintf(stderr, "[window] in the background\n");
+    if (e->type == SDL_EVENT_LOW_MEMORY) std::fprintf(stderr, "[window] the system is short of memory\n");
+    if (e->type == SDL_EVENT_TERMINATING) std::fprintf(stderr, "[window] ended by the system\n");
+    return true;
+}
+#endif
 }
 
 void SdlWindowDisplay::TestTap(int button, int with) {
@@ -518,6 +533,12 @@ bool SdlWindowDisplay::Pump() {
         for (Gamepad& g : pads_) g.tapped = 0;
     }
     SDL_Event e;
+#ifdef __ANDROID__
+    static const bool watched = SDL_AddEventWatch(AppMoves, nullptr);
+    (void)watched;
+    // (SDL_PollEvent stands still while the app is away, the sound too. The window there now is another.)
+    if (g_back_in_front.exchange(false)) surface_gone_ = stale_ = true;
+#endif
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && std::size_t(e.key.scancode) < std::size(tapped_keys_))
             tapped_keys_[e.key.scancode].store(true, std::memory_order_relaxed);
@@ -535,15 +556,6 @@ bool SdlWindowDisplay::Pump() {
             closed_ = true;
         }
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) stale_ = true;
-#ifdef __ANDROID__
-        // (Pump stood still in between, SDL's: the sound too. The window there now is another.)
-        if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-            std::fprintf(stderr, "[window] back in front: a new surface\n");
-            surface_gone_ = stale_ = true;
-            g_came_back = std::max<std::uint64_t>(SDL_GetTicks(), 1);
-        }
-        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND) std::fprintf(stderr, "[window] to the background\n");
-#endif
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_RETURN &&
             (e.key.mod & SDL_KMOD_ALT))
             SetFullscreen(!Fullscreen());

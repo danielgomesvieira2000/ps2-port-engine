@@ -253,7 +253,8 @@ if(NOT MSVC)
         set(PS2HOST_PGO "" CACHE STRING "Profile-guided build: the .profdata to build with")
         if(PS2HOST_ANDROID_LTO)
             target_compile_options(ps2rt PUBLIC -flto=thin)
-            target_link_options(ps2rt PUBLIC -flto=thin -Wl,--thinlto-jobs=${PS2HOST_LTO_JOBS})
+            target_link_options(ps2rt PUBLIC -flto=thin -Wl,--thinlto-jobs=${PS2HOST_LTO_JOBS}
+                                -Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache)     # (a change links in a minute, not in ten)
         endif()
         # PS2HOST_PGO: "generate" - a build that counts what runs (written
         # beside the settings: main.cpp) - or the .profdata merged from such

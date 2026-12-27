@@ -266,7 +266,7 @@ public class PortActivity extends SDLActivity {
                 answered = false;
                 picked = null;
                 runOnUiThread(() -> {
-                    AlertDialog dialog = new AlertDialog.Builder(this)
+                    AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle(title)
                         .setMessage(words)
                         .setCancelable(false)
