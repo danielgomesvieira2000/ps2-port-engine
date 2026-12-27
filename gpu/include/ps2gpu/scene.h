@@ -118,4 +118,9 @@ enum class Declined : std::uint8_t { kNo, kMesh, kTarget, kBlend, kChannels, kIm
 const char* WhyDeclined(Declined why);
 
 }  // namespace scene
+
+/* A pipeline of the own renderer's could not be made: its draws are not whole, the renderer beside it is to draw them all.
+   From any thread. */
+bool SceneBroken();
+
 }  // namespace ps2gpu

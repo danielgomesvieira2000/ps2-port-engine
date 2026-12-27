@@ -26,6 +26,8 @@
 namespace ps2gpu {
 
 std::atomic<std::size_t> g_scene_pipelines_made{0}, g_scene_pipelines_asked{0};
+std::atomic<bool> g_scene_broken{false};
+bool SceneBroken() { return g_scene_broken.load(std::memory_order_relaxed); }
 
 namespace scene {
 const char* WhyDeclined(Declined why) {
@@ -181,6 +183,9 @@ gfx::Pipeline SceneRenderer::Make(std::uint32_t key, std::uint32_t samples) {
     } else {
         d.set_depth_stencil = true;
     }
+    // PS2HOST_TEST_SCENE=pipeline: as if the driver could not make those with holes.
+    static const bool fails = std::getenv("PS2HOST_TEST_SCENE") && !std::strcmp(std::getenv("PS2HOST_TEST_SCENE"), "pipeline");
+    if (fails && (key & kHoles)) return nullptr;
     return g_.MakeGraphicsPipeline(d, cache_);
 }
 
@@ -198,6 +203,7 @@ void SceneRenderer::Work() {
         --working_;
         Made& entry = pipelines_[key];
         entry.pipeline = made, entry.done = true;
+        if (!made) g_scene_broken = true;           // (what it would draw is missing: the one who asks draws all some other way)
         if (entry.waited) g_scene_pipelines_made.fetch_add(1);
         wake_.notify_all();
     }

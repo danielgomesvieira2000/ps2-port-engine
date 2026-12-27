@@ -1646,9 +1646,15 @@ void OwnMeshGone(Bridge& s, u64 key) {
     if (found->second.most_alpha >= 0.0f) s.renderer->ReleaseSceneMesh(key);
     g_own_meshes.erase(found);
 }
+/* The rooms and characters drawn by the other renderer from here on: why. */
+void NoOwnRenderer(const char* why) {
+    if (g_own_rooms || g_own_figures) std::fprintf(stderr, "[own renderer] off: %s - the other one draws\n", why);
+    g_own_rooms = g_own_figures = false;
+}
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count) {
     ps2gpu::scene::Draw draw;
+    if (ps2gpu::SceneBroken()) return NoOwnRenderer("a pipeline of its could not be made"), false;
     if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
@@ -1666,6 +1672,7 @@ bool OwnFigure(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float
     ps2gpu::scene::Draw draw;
     ps2gpu::scene::FigureLight light;
     ps2gpu::scene::Extra extra;
+    if (ps2gpu::SceneBroken()) return NoOwnRenderer("a pipeline of its could not be made"), false;
     if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
@@ -3963,7 +3970,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     // and the native meshes again, from the CPU's copies (TheVerify's, kept for a declined draw).
     g_meshes.clear();
     g_own_meshes.clear();
-    if ((g_own_rooms || g_own_figures) && !b.renderer->StartScene()) g_own_rooms = g_own_figures = false;
+    if ((g_own_rooms || g_own_figures) && !b.renderer->StartScene()) NoOwnRenderer("not made again after the lost device");
     std::size_t meshes = 0;
     for (const auto& [key, m] : TheVerify().meshes) {
         if (key >> 63) {                // the characters': their vertices, four words a quadword, and the triangles of their own
@@ -4429,9 +4436,11 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         g_meshes_drawn = bridge.renderer->DrawsMeshes();
         g_enhanced_drawn = bridge.renderer->DrawsEnhancedMeshes();
         g_own_rooms = scene_own::Asked(scene_own::kRooms), g_own_figures = scene_own::Asked(scene_own::kFigures);
-        if ((g_own_rooms || g_own_figures) && !bridge.renderer->StartScene()) g_own_rooms = g_own_figures = false;
-        if (g_own_rooms || g_own_figures)
-            std::fprintf(stderr, "[own renderer]%s%s (PS2HOST_OWN_RENDERER)\n", g_own_rooms ? " rooms and props" : "", g_own_figures ? " figures" : "");
+        if ((g_own_rooms || g_own_figures) && !bridge.renderer->StartScene()) NoOwnRenderer("it could not be started");
+        else if (g_own_rooms || g_own_figures)
+            std::fprintf(stderr, "[own renderer] on:%s%s\n", g_own_rooms ? " rooms and props" : "", g_own_figures ? " figures" : "");
+        else
+            std::fprintf(stderr, "[own renderer] not asked for: the other one draws\n");
         ApplyNativeRendererSetting();
         ApplyGraphicsEnhancements();
     }

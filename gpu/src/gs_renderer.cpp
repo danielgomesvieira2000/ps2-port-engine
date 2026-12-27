@@ -4407,6 +4407,11 @@ void VulkanGsRenderer::OpenPass(gfx::Commands* cmd, Image* t, Image* depth, bool
 
 bool VulkanGsRenderer::StartScene() {
     if (scene_) return true;
+    // PS2HOST_TEST_SCENE=start: it cannot be started; =again: not a second time (a device lost).
+    static const std::string fails = std::getenv("PS2HOST_TEST_SCENE") ? std::getenv("PS2HOST_TEST_SCENE") : "";
+    static bool before = false;
+    if (fails == "start" || (fails == "again" && before)) return false;
+    before = true;
     const gfx::Set blank = SetFor(blank_, 7);
     auto scene = std::make_unique<SceneRenderer>(g_, set_layout_);
     if (!blank || !scene->Init(cache_, blank)) return false;
