@@ -82,6 +82,7 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gpu_bridge.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_own.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/phone_log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/profile.cpp)
 # The IOP interpreter names library functions from engine/data/iop_exports.csv,
 # built in (iop_exports.inc: a line of it a string), so that the executable
@@ -292,8 +293,15 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp
     DEPENDS ${PS2HOST_VURECOMP}
     COMMENT "vurecomp: the VU test corpus")
 if(ANDROID)
-    # (The tests run on the PC's build.)
-    add_library(ps2host_tests OBJECT EXCLUDE_FROM_ALL ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp)
+    # Built into the game's library, and run once on each phone (phone_log.cpp's SelfCheck): its processor
+    # is not the PC's. Their own code plain - no link-time work, no profile.
+    add_library(ps2host_tests OBJECT ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp
+                                     ${CMAKE_CURRENT_LIST_DIR}/tests/damaged_files.cpp
+                                     ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp)
+    # (the game has microprograms of its own under these names)
+    target_compile_definitions(ps2host_tests PRIVATE PS2HOST_TESTS_BUILT_IN=1 vu_generated=vu_corpus_generated
+                                                     VuGeneratedPrograms=VuCorpusPrograms)
+    target_compile_definitions(ps2host PRIVATE PS2HOST_SELF_CHECK=1)
 else()
 add_executable(ps2host_tests ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp
                              ${CMAKE_CURRENT_LIST_DIR}/tests/damaged_files.cpp
@@ -342,6 +350,9 @@ function(ps2_add_port target)
         target_link_libraries(${target} PRIVATE ps2_cpu_check)
     endif()
     target_link_libraries(${target} PRIVATE ps2host)
+    if(ANDROID)
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:ps2host_tests>)
+    endif()
     if(PORT_GAME)
         get_filename_component(game_dir ${PORT_GAME} ABSOLUTE)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${game_dir}/game.json)
@@ -402,6 +413,13 @@ function(ps2_add_port target)
                                                          PS2HOST_FIRST_START_DISC="${start_disc}"
                                                          PS2HOST_FIRST_START_SECOND="${start_second}")
             target_sources(${target} PRIVATE ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src/utf8.manifest)
+        elseif(ANDROID AND NOT no_first_start AND NOT no_second)
+            # (the picker's words for the two discs: main.cpp's AndroidDiscs)
+            string(JSON start_disc GET ${game_json} first_start disc)
+            string(JSON start_second GET ${game_json} first_start second_disc)
+            string(REPLACE "#" "\\043" start_disc "${start_disc}")
+            string(REPLACE "#" "\\043" start_second "${start_second}")
+            target_compile_definitions(${target} PRIVATE PS2HOST_START_DISC="${start_disc}" PS2HOST_START_SECOND="${start_second}")
         endif()
         set(icon ${game_dir}/build/port/icon.ico)
         if(NOT EXISTS ${icon})

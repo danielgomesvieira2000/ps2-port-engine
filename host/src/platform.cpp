@@ -5,6 +5,7 @@
  * (PortActivity's methods, over JNI).
  */
 
+#include "ps2host/high_fps.h"
 #include "ps2host/run.h"
 
 #ifdef __ANDROID__
@@ -130,6 +131,9 @@ struct Adpf {
 };
 Adpf g_adpf;
 constexpr long long kTargetNs = 13300000;   // the busiest thread's work a frame: 80% of a 60 Hz frame
+// (at 30 pictures a second two frames are told as one, of twice the target: a picture's 20 ms in every second frame would
+// ask for clocks nobody needs, and warm the phone)
+int g_adpf_frames = 1, g_adpf_waited = 0;
 
 bool OpenAdpf() {
     if (g_adpf.tried) return g_adpf.manager != nullptr;
@@ -178,16 +182,20 @@ void HeavyThreadsFrame() {
     if (!OpenAdpf()) return;
     std::lock_guard<std::mutex> hold(g_heavy_lock);
     if (g_heavy.empty()) return;
+    const double rate = SpeedRate();
+    const int frames = rate > 0 && rate < 31 ? 2 : 1;
+    if (frames != g_adpf_frames) g_adpf_frames = frames, g_adpf_waited = 0, g_heavy_changed = true;
     if (g_heavy_changed) {
         g_heavy_changed = false;
         if (g_adpf.session) g_adpf.close(g_adpf.session);
         std::vector<int32_t> tids;
         for (const HeavyThread& t : g_heavy) tids.push_back(t.tid);
-        g_adpf.session = g_adpf.create(g_adpf.manager, tids.data(), tids.size(), kTargetNs);
-        std::fprintf(stderr, "[android] performance hint session for %zu threads: %s\n", tids.size(),
+        g_adpf.session = g_adpf.create(g_adpf.manager, tids.data(), tids.size(), kTargetNs * g_adpf_frames);
+        std::fprintf(stderr, "[android] performance hint session for %zu threads, %.1f ms a picture: %s\n", tids.size(), kTargetNs * g_adpf_frames / 1e6,
                      g_adpf.session ? "open" : "refused");
     }
-    if (!g_adpf.session) return;
+    if (!g_adpf.session || ++g_adpf_waited < g_adpf_frames) return;
+    g_adpf_waited = 0;
     long long busiest = 0;
     for (HeavyThread& t : g_heavy) {
         const long long now = ThreadCpuNs(t.clock);
