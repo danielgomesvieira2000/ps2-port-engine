@@ -187,7 +187,8 @@ public:
                            const std::uint64_t* strides) override;
     void BindIndices(gfx::Buffer buffer, std::uint64_t offset) override;
     void Draw(std::uint32_t vertices, std::uint32_t first) override;
-    void DrawIndexed(std::uint32_t indices) override;
+    void DrawIndexed(std::uint32_t indices, std::uint32_t first, std::int32_t base, std::uint32_t instances,
+                     std::uint32_t first_instance) override;
     void End() override;
 
 private:

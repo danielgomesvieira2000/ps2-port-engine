@@ -136,7 +136,8 @@ struct PushRange {
 enum class Compare : std::uint8_t { kNever, kAlways, kGreaterOrEqual, kGreater, kEqual };
 enum class Factor : std::uint8_t {
     kZero, kOne, kSourceAlpha, kOneMinusSourceAlpha, kDestAlpha, kOneMinusDestAlpha,
-    kSecondAlpha, kOneMinusSecondAlpha      // the fragment shader's second output (Caps::dual_source)
+    kSecondAlpha, kOneMinusSecondAlpha,     // the fragment shader's second output (Caps::dual_source)
+    kConstant                               // Blend::constant
 };
 enum class BlendOp : std::uint8_t { kAdd, kSubtract /* source - dest */, kReverseSubtract };
 struct Blend {
@@ -145,6 +146,7 @@ struct Blend {
     BlendOp op = BlendOp::kAdd;
     Factor source_alpha = Factor::kZero, dest_alpha = Factor::kZero;    // (added)
     std::uint32_t channels = 0;             // written: R, G, B, A in bits 0-3
+    float constant = 0.0f;                  // kConstant's, for every channel
 };
 enum class Logic : std::uint8_t { kNone, kAnd, kOr };                   // Caps::logic_op
 
@@ -157,6 +159,7 @@ struct Stencil {
 
 struct VertexBuffer {
     std::uint32_t slot, stride;
+    bool per_instance = false;              // stepped an instance, not a vertex
 };
 struct VertexField {
     std::uint32_t location, slot;
@@ -287,7 +290,10 @@ public:
                                    const std::uint64_t* strides) = 0;
     virtual void BindIndices(Buffer buffer, std::uint64_t offset) = 0;          // 32 bits each
     virtual void Draw(std::uint32_t vertices, std::uint32_t first) = 0;
-    virtual void DrawIndexed(std::uint32_t indices) = 0;
+    /* From index `first` on, `base` added to each; `instances` from number `first_instance` on - which only what is read
+       from a VertexBuffer::per_instance sees: Direct3D's own instance number begins at 0. */
+    virtual void DrawIndexed(std::uint32_t indices, std::uint32_t first = 0, std::int32_t base = 0, std::uint32_t instances = 1,
+                             std::uint32_t first_instance = 0) = 0;
 
     virtual void End() = 0;                             // (a secondary's: Device::BeginSecondary)
 };

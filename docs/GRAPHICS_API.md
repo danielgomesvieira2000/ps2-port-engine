@@ -12,6 +12,7 @@ a graphics API is included there, nor by what uses it.
 | `gpu.cpp`, `gfx_vulkan.cpp`, `gpu_internal.h` | Vulkan: the device and its ring; objects and commands; the class |
 | `gfx_d3d11.cpp`, `d3d11_gpu.cpp`, `d3d11_renderer.cpp` | Direct3D 11: the same, on the display's device |
 | `gs_renderer.cpp`, `effects.cpp` | The users: the GS's renderer and the enhancements' passes |
+| `scene_renderer.cpp`, `ps2gpu/scene.h` | The other user: a renderer in a game's own terms (things, meshes, materials), begun; it draws into the GS renderer's picture in turn with it |
 
 ## The shape of it
 
@@ -36,6 +37,10 @@ nearest to Metal and the consoles; an API that needs less ignores what it is tol
   Direct3D 11 finds its HLSL by the SPIR-V's words.
 - **The ring.** `Record` adds to the open command list; `Flush` hands it over
   without waiting (three at most under way), `Submit` waits for everything.
+- **Instances.** A vertex buffer may be stepped an instance (`VertexBuffer::per_instance`)
+  and a draw begin at any one: that is how a draw finds its own record in a buffer
+  of a picture's. The shader's own instance number is not used: in Direct3D it
+  begins at 0 whatever the draw says.
 - **Threads.** One thread records and submits. Pipelines are made on any thread.
 
 ## Required and optional
