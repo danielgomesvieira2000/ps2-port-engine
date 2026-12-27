@@ -225,6 +225,14 @@ public:
         Put(pixels, bytes);
         End();
     }
+    void UploadTextureLevels(std::uint64_t key, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                             const std::uint8_t* data, std::size_t bytes) override {
+        const std::uint64_t head[3] = {key, std::uint64_t(width) << 32 | height, std::uint64_t(levels) << 32 | bytes};
+        Op(kUploadTextureLevels, sizeof head + bytes);
+        Put(head, sizeof head);
+        Put(data, bytes);
+        End();
+    }
     void UseReplacement(std::uint64_t key, std::uint64_t id) override {
         Op(kUseReplacement, 16);
         Put(&key, 8);
@@ -523,7 +531,7 @@ private:
         kClutFromMemory, kClutRows, kCopyTarget, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kBeginWorld, kEndWorld, kUploadReplacement,
         kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial, kUploadSceneMesh,
-        kReleaseSceneMesh, kDrawScene,
+        kReleaseSceneMesh, kDrawScene, kUploadTextureLevels,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
     // depth buffer as large as the target was made.
@@ -673,6 +681,14 @@ private:
                     words_.resize(std::size_t(w) * h);
                     std::memcpy(words_.data(), at, words_.size() * 4);
                     r.UploadTexture(key, words_.data(), w, h);
+                    break;
+                }
+                case kUploadTextureLevels: {
+                    const auto key = Take<std::uint64_t>(at), size = Take<std::uint64_t>(at), of = Take<std::uint64_t>(at);
+                    words_.resize(std::size_t(std::uint32_t(of)) / 4);
+                    std::memcpy(words_.data(), at, words_.size() * 4);
+                    r.UploadTextureLevels(key, std::uint32_t(size >> 32), std::uint32_t(size), std::uint32_t(of >> 32),
+                                          reinterpret_cast<const std::uint8_t*>(words_.data()), words_.size() * 4);
                     break;
                 }
                 case kUseReplacement: {

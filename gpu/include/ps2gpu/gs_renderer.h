@@ -311,6 +311,12 @@ public:
        top-down. Replaces what the key named. */
     virtual void UploadTexture(std::uint64_t key, const std::uint32_t* pixels, std::uint32_t width,
                                std::uint32_t height) = 0;
+    /* A texture's own levels, one after another in `data` (each half the one before): for the own renderer's
+       scene::Filter::kTaps. Gone with the texture. */
+    virtual void UploadTextureLevels(std::uint64_t key, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                                     const std::uint8_t* data, std::size_t bytes) {
+        (void)key, (void)width, (void)height, (void)levels, (void)data, (void)bytes;
+    }
     /* A texture pack's replacement: an image of its own under `id`, shared by
        every texture it replaces. `format` 0 RGBA8 (alpha as the GS's: 0x80
        is 1.0), 1-4 BC1, BC2, BC3, BC7 as a DDS stores them; `levels` (mipmap

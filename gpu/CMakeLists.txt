@@ -231,16 +231,22 @@ if(PS2GPU_D3D11)
         set(hlsl ${PS2GPU_SHADER_DIR}/${name}.hlsl)
         set(out ${PS2GPU_SHADER_DIR}/${name}_dxbc.h)
         # (the HLSL as an array too, for every shader: ${name}_hlsl.h)
+        # (what it includes: the own renderer's by itself - the others take minutes)
+        if(source MATCHES "^world")
+            set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl)
+        else()
+            set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl
+                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_depth.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_common.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_judge.glsl
+                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_enhanced.glsl ${PS2GPU_GENERATED_GLSL}
+                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_rw.glsl
+                    ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_common.glsl ${CMAKE_CURRENT_LIST_DIR}/third_party/smaa/SMAA.glsl)
+        endif()
         add_custom_command(OUTPUT ${out} ${PS2GPU_SHADER_DIR}/${name}_hlsl.h
             COMMAND ${GLSLANG} -V --target-env vulkan1.1 -DD3D11 ${ARGN}
                     -I${CMAKE_CURRENT_LIST_DIR}/third_party/smaa -o ${spv} ${CMAKE_CURRENT_LIST_DIR}/shaders/${source}
             COMMAND ps2gpu_spirv_to_hlsl ${spv} ${hlsl} ${PS2GPU_SHADER_DIR}/${name}_hlsl.h ${name}
             COMMAND ${PS2GPU_FXC} /nologo /O3 /T ${profile} /E main /Fh ${out} /Vn dxbc_${name} ${hlsl}
-            DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${source} ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl
-                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_depth.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_common.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_judge.glsl
-                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_enhanced.glsl ${PS2GPU_GENERATED_GLSL}
-                    ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_rw.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl
-                    ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_common.glsl ${CMAKE_CURRENT_LIST_DIR}/third_party/smaa/SMAA.glsl
+            DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${source} ${parts}
                     ${CMAKE_CURRENT_LIST_DIR}/tools/spirv_to_hlsl.cpp ${GLSLANG} ps2gpu_spirv_to_hlsl
             COMMENT "HLSL ${name} (${source})")
         set(PS2GPU_SHADER_HEADERS ${PS2GPU_SHADER_HEADERS} ${out} PARENT_SCOPE)

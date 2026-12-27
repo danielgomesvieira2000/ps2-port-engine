@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 // The own renderer: a room's or a prop's pixel. Built with HOLES (some alphas
 // are not drawn), DETAIL (a texture pack's normals and shine) and NO_CLIP
 // (a device without clip distances: cut at the near plane here).
@@ -20,15 +21,39 @@ layout(location = 6) flat in uint draw;
 
 layout(location = 0) out vec4 result;
 
+// Between the two levels that fit the footprint, up to so many looks along it (a level finer then: they keep it calm).
+vec4 Taps(Draw d, vec2 dx, vec2 dy) {
+    const float lx = length(dx * d.image.xy), ly = length(dy * d.image.xy);
+    const float major = max(lx, ly), minor = max(min(lx, ly), 1e-4), most = float((d.flags >> 8) & 31u);
+    const float taps = clamp(ceil(major / minor), 1.0, most);
+    const float level = clamp(log2(max(major / taps, 1e-4)) - (most > 1.0 ? 1.0 : 0.0), 0.0, float(textureQueryLevels(image) - 1));
+    const int n = int(floor(level)), levels = level > float(n) ? 2 : 1;
+    const vec2 along = lx > ly ? dx : dy;
+    vec4 sum = vec4(0.0);
+    [[dont_unroll]] for (int i = 0; i < int(taps); ++i) {
+        const vec2 from = uv + along * ((float(i) + 0.5) / taps - 0.5);
+        vec4 c = vec4(0.0);
+        [[dont_unroll]] for (int j = 0; j < levels; ++j) {
+            const vec2 size = vec2(textureSize(image, n + j));
+            const vec2 at = (floor((from * size - 0.5) * 16.0 + 1.0 / 1024.0) / 16.0 + 0.5 + 1.0 / 1024.0) / size;
+            const vec4 b = floor(textureLod(image, at, float(n + j)) * 255.0 + 1.0 / 64.0);
+            c = j == 0 ? b : mix(c, b, level - float(n));
+        }
+        sum += c;
+    }
+    return floor(sum / taps + 0.5);
+}
+
 // The texture's colour, 0 to 255.
 vec4 Texel(Draw d) {
-    const uint filtered = (d.flags >> kFilterShift) & 3u;
+    const uint filtered = (d.flags >> kFilterShift) & 7u;
     if (filtered == kFilterGame) {
         // (its place held to sixteenths of a texel, and a 1024th on: the sampler's 8 bits of weight are then these)
         const vec2 at = (floor((uv * d.image.xy - 0.5) * 16.0 + 1.0 / 1024.0) / 16.0 + 0.5 + 1.0 / 1024.0) * d.image.zw;
         return floor(textureLod(image, at, 0.0) * 255.0 + 1.0 / 64.0);
     }
     const vec2 size = vec2(textureSize(image, 0)), dx = dFdx(uv), dy = dFdy(uv);
+    if (filtered == kFilterTaps) return Taps(d, dx, dy);
     if (filtered == kFilterNearest || filtered == kFilterBilinear) {
         const float level = max(floor(log2(max(max(length(dx * size), length(dy * size)), 1e-6)) + 0.5), 0.0);
         if (filtered == kFilterNearest) {

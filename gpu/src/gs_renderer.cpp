@@ -674,6 +674,8 @@ public:
     bool Init(std::string* error);
     void UploadTexture(std::uint64_t key, const std::uint32_t* pixels, std::uint32_t width,
                        std::uint32_t height) override;
+    void UploadTextureLevels(std::uint64_t key, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                             const std::uint8_t* data, std::size_t bytes) override;
     bool UploadReplacement(std::uint64_t id, std::uint32_t format, std::uint32_t width, std::uint32_t height,
                            std::uint32_t levels, const std::uint8_t* data, std::size_t bytes) override;
     // (any thread: the threaded renderer asks it each draw without waiting
@@ -1037,6 +1039,10 @@ private:
     Image* scene_picture_ = nullptr;
     std::vector<gfx::Image> scene_sampled_;     // (a deferred pass's: what they sample)
     void FlushScene();
+    std::unordered_map<std::uint64_t, Texture> levelled_;       // (UploadTextureLevels', by the texture's key)
+    void LetGoLevels(std::uint64_t key);
+    bool LevelledTexture(std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                         const std::uint8_t* data, std::size_t bytes, Texture* made, std::uint64_t* size_made);
     void EndPass(gfx::Commands* cmd, PassEnd why = kEndOther) {
         if (!open_target_) return;
         ++g_pass_ends[why];
@@ -3283,9 +3289,9 @@ void VulkanGsRenderer::UploadTexture(std::uint64_t key, const std::uint32_t* pix
     render_census::Texture(key, pixels, std::uint64_t(width) * height);
 }
 
-bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format, std::uint32_t width,
-                                         std::uint32_t height, std::uint32_t levels, const std::uint8_t* data,
-                                         std::size_t bytes) {
+/* An image with its levels one after another in `data`; `size`: what they take of it. No image: false, `made` as it was. */
+bool VulkanGsRenderer::LevelledTexture(std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                                       const std::uint8_t* data, std::size_t bytes, Texture* made, std::uint64_t* size_made) {
     static const gfx::Format kFormats[] = {gfx::Format::kRgba8, gfx::Format::kBc1, gfx::Format::kBc2,
                                            gfx::Format::kBc3, gfx::Format::kBc7};
     if (format > 4 || (format != 0 && !g_.caps().bc) || width == 0 || height == 0) return false;
@@ -3307,14 +3313,6 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
         at += size;
     }
     if (copies.empty()) return false;
-    Flush();
-    auto old = replacements_.find(id);
-    if (old != replacements_.end()) {
-        replacement_bytes_ -= old->second.bytes;
-        DestroyTexture(old->second);
-        replacements_.erase(old);
-        Resident(id, false);
-    }
     Texture texture;
     if (!MakeImage(texture.image, width, height, gfx::kUseSampled | gfx::kUseCopyTo,
                    kFormats[format], 1, std::uint32_t(copies.size()))) {
@@ -3338,12 +3336,47 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
         Transition(cmd, t, gfx::State::kSampled);
     });
     texture.replaced = 0x100u | (std::uint32_t(copies.size()) - 1) << 9;
-    texture.last_used = frame_;
     texture.bytes = at;
+    *made = texture, *size_made = at;
+    return true;
+}
+
+bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format, std::uint32_t width,
+                                         std::uint32_t height, std::uint32_t levels, const std::uint8_t* data,
+                                         std::size_t bytes) {
+    if (format > 4 || width == 0 || height == 0) return false;
+    Flush();
+    auto old = replacements_.find(id);
+    if (old != replacements_.end()) {
+        replacement_bytes_ -= old->second.bytes;
+        DestroyTexture(old->second);
+        replacements_.erase(old);
+        Resident(id, false);
+    }
+    Texture texture;
+    std::uint64_t at = 0;
+    if (!LevelledTexture(format, width, height, levels, data, bytes, &texture, &at)) return false;
+    texture.last_used = frame_;
     replacement_bytes_ += at;
     replacements_[id] = texture;
     Resident(id, true);
     return true;
+}
+
+void VulkanGsRenderer::UploadTextureLevels(std::uint64_t key, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+                                           const std::uint8_t* data, std::size_t bytes) {
+    Texture texture;
+    std::uint64_t at = 0;
+    LetGoLevels(key);
+    if (LevelledTexture(0, width, height, levels, data, bytes, &texture, &at)) levelled_[key] = texture;
+}
+
+void VulkanGsRenderer::LetGoLevels(std::uint64_t key) {
+    const auto found = levelled_.find(key);
+    if (found == levelled_.end()) return;
+    Flush();
+    DestroyTexture(found->second);
+    levelled_.erase(found);
 }
 
 void VulkanGsRenderer::EvictReplacements() {
@@ -3595,6 +3628,7 @@ void VulkanGsRenderer::UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::u
 }
 
 void VulkanGsRenderer::ReleaseTexture(std::uint64_t key) {
+    LetGoLevels(key);
     auto found = textures_.find(key);
     if (found == textures_.end()) return;
     Flush();
@@ -4415,10 +4449,20 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
                 if (with != replacements_.end()) detail = &with->second, detail->last_used = frame_;
             }
         }
+        if (state.mip && texture && !(texture->replaced & 0x100u))
+            if (const auto levels = levelled_.find(state.texture); levels != levelled_.end()) {
+                images.least_alpha = texture->solid ? 128 : 0;
+                texture = &levels->second;
+            }
         if (!texture || !texture->image.view) return;
         const int clamps = (m.clamp_x ? 2 : 0) | (m.clamp_y ? 1 : 0);
         int sampler = 4 | clamps;
-        if (texture->replaced & 0x100u) {
+        if (state.mip && (texture->replaced & 0x100u) && levelled_.count(state.texture) &&
+            texture == &levelled_[state.texture]) {
+            m.filter = scene::Filter::kTaps;
+            m.anisotropy = std::uint8_t(1u << std::min((state.tag >> 8) & 7u, 4u));
+            sampler = 8 + clamps * 5;
+        } else if (texture->replaced & 0x100u) {
             // (one with levels of its own, filtered by the GPU: the player's filter, or the game's own)
             const std::uint32_t chosen = (state.tag >> 11) & 3u;
             m.filter = chosen == 1u || (!chosen && !state.bilinear) ? scene::Filter::kNearest
@@ -5162,6 +5206,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     g_.Submit();
     g_.WaitIdle();
     scene_.reset();
+    for (auto& [key, t] : levelled_) DestroyTexture(t);
     for (auto& [key, t] : targets_) DestroyImage(t);
     for (WorldImage& w : worlds_) DestroyImage(w.image);
     for (auto& [key, d] : depths_) DestroyImage(d);

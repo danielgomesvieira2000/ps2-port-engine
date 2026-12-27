@@ -12,7 +12,7 @@ layout(location = 4) in uint draw_in;           // (an instance's: which of `dra
 out gl_PerVertex {
     vec4 gl_Position;
 #ifndef NO_CLIP
-    float gl_ClipDistance[2];
+    float gl_ClipDistance[6];
 #endif
 };
 layout(location = 0) out vec4 shade;            // the light at the vertex (0-255), alpha in 128ths
@@ -26,11 +26,19 @@ layout(location = 6) flat out uint draw;
 void main() {
     const Draw d = draws[draw_in];
     const Thing t = things[d.thing];
-    vec4 at = t.to_clip * vec4(place_in, 1.0);
+    // (written out, for the sums to be taken in this order everywhere: what reads the depth afterwards - the ambient
+    // occlusion - sees its last bits)
+    precise vec4 at = t.to_clip[0] * place_in.x + t.to_clip[1] * place_in.y;
+    at = at + t.to_clip[2] * place_in.z;
+    at = at + t.to_clip[3];
     const float w = at.w;
 #ifndef NO_CLIP
     gl_ClipDistance[0] = w - t.uv_x.w;
     gl_ClipDistance[1] = t.uv_y.w - w;
+    gl_ClipDistance[2] = at.x - t.bounds.x * w;
+    gl_ClipDistance[3] = at.y - t.bounds.y * w;
+    gl_ClipDistance[4] = t.bounds.z * w - at.x;
+    gl_ClipDistance[5] = t.bounds.w * w - at.y;
 #endif
     if (t.eye.w != 0.0 && w > 0.0 && max(abs(at.x), abs(at.y)) < 4.0 * w) {
         const vec2 sixteenths = t.picture.xy * 8.0;

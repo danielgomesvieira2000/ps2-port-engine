@@ -11,6 +11,7 @@ struct Thing {
     vec4 light_place;   // w: 1 lit at each pixel, 0 at the vertices, -1 mixed between them flat
     vec4 eye;           // the camera, in the mesh's space; w: 1 places on sixteenths of a pixel and whole depths
     vec4 picture;       // its size in the game's pixels
+    vec4 bounds;        // left, top, right, bottom of what is drawn, over it (in the clip space's units)
 };
 struct Draw {
     uint thing;
@@ -21,8 +22,8 @@ struct Draw {
     vec4 image;         // the texture's size in the game's texels, and one over it
     vec4 unit;          // x: what a vertex's colour of 255 is, y: its alpha of 255
 };
-const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u, kDetailed = 16u;
-const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u;
+const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u;     // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
+const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u, kFilterTaps = 4u;
 
 layout(set = 2, binding = 0, std430) readonly buffer Things { Thing things[]; };
 layout(set = 2, binding = 1, std430) readonly buffer Draws { Draw draws[]; };

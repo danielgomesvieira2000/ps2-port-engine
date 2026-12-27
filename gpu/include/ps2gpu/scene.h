@@ -37,7 +37,8 @@ enum class Filter : std::uint8_t {
     kGame,                          // four texels in sixteenths of a texel, no smaller levels: as the console mixes them
     kNearest,                       // the nearest texel of the nearest level
     kBilinear,                      // four texels of the nearest level
-    kTrilinear                      // between two levels, with `anisotropy`
+    kTrilinear,                     // between two levels, with `anisotropy`
+    kTaps                           // the same by the shader, in the game's whole numbers: `anisotropy` looks along the footprint
 };
 
 struct Material {
@@ -60,6 +61,7 @@ struct Thing {
        camera - the columns multiplying x, y, z and 1. */
     float to_picture[4][4] = {};
     float nearest = 0.0f, farthest = 1e30f;     // the distances it is seen between
+    float bounds[4] = {-1e6f, -1e6f, 1e6f, 1e6f};       // left, top, right, bottom of what is made of it, in the picture's pixels
     float uv[3][2] = {{1, 0}, {0, 1}, {0, 0}};  // the columns multiplying u, v and 1
     /* The light: `ambient` times the vertex's colour, and a point light - `light` by the angle, `colour` times the
        vertex's - falling off as `reach` over the distance. Then all times `tint`. */

@@ -123,6 +123,16 @@ bool WrapOf(std::uint32_t mode, std::uint32_t low, std::uint32_t high, std::uint
     return false;
 }
 
+/* A thing whose guard band is not its view's: said, the first few. */
+Declined Away(const float* view, const float* guard) {
+    static int told = 0;
+    if (std::getenv("PS2HOST_OWN_RENDERER_LOG") && ++told <= 4)
+        for (int r = 0; r < 4; ++r)
+            std::fprintf(stderr, "[own renderer] view %g %g %g %g  guard %g %g %g %g\n", view[r * 4], view[r * 4 + 1], view[r * 4 + 2],
+                         view[r * 4 + 3], guard[r * 4], guard[r * 4 + 1], guard[r * 4 + 2], guard[r * 4 + 3]);
+    return Declined::kThing;
+}
+
 }  // namespace
 
 Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh, Draw* draw) {
@@ -140,7 +150,9 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
         if (s.texture_target || !s.texture) return Declined::kImage;
         if (int(s.tfx) != 0 || !s.tcc || !s.tw || !s.th) return Declined::kImage;
         if (!WrapOf(s.wms, s.minu, s.maxu, s.tw, &m.clamp_x) || !WrapOf(s.wmt, s.minv, s.maxv, s.th, &m.clamp_y)) return Declined::kImage;
-        if (s.mip) return Declined::kFilter;            // (levels of the game's own, one below another in its image)
+        // (levels made for the player's filter, which the own renderer has as an image's own: UploadTextureLevels. Not a
+        // game's own, chosen by the distance)
+        if (s.mip && !((s.mip >> 9) & 1u && (s.tag & 2u))) return Declined::kFilter;
     }
     m.fogged = s.fog;
     for (int l = 0; l < 3; ++l) m.fog_colour[l] = float((s.fogcol >> (8 * l)) & 0xFF) / 255.0f;
@@ -171,7 +183,7 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     const double apart = std::fabs(g0[3] - row(3)[3]) + std::fabs(g1[3] - row(4)[3]) + std::fabs(g2[3] - row(5)[3]);
     if (!(ww > 0) || off > 1e-3 * std::sqrt(ww) || apart > 1e-3 * std::sqrt(ww) ||
         std::fabs(g3[3] - row(6)[3]) > 1e-3 * (1.0 + std::fabs(g3[3])))
-        return Declined::kThing;
+        return Away(row(3), row(7));
     double nearest = 0, farthest = 1e30;
     const auto over = [&](double by, double from) {     // by * w + from >= 0
         if (by > 1e-9) nearest = std::max(nearest, -from / by);
@@ -179,6 +191,19 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     };
     over(a + 1, b), over(1 - a, -b);
     t.nearest = float(nearest), t.farthest = float(farthest);
+    // How far beyond the picture it is drawn: the guard band's x is so many of the picture's and so many w. (Seen in the
+    // fog, which is mixed flat between the corners there are: where a triangle is cut counts.)
+    for (int l = 0; l < 2; ++l) {
+        double xx = 0, xw = 0, vv = 0, gx = 0, gw = 0, gg = 0;
+        for (int c = 0; c < 4; ++c) {
+            const double x = t.to_picture[c][l], w = t.to_picture[c][3], g = row(7 + c)[l];
+            xx += x * x, xw += x * w, vv += w * w, gx += g * x, gw += g * w, gg += g * g;
+        }
+        const double d = xx * vv - xw * xw, m = d != 0 ? (gx * vv - gw * xw) / d : 0, n = d != 0 ? (gw * xx - gx * xw) / d : 0;
+        if (m == 0 || !(gg - m * gx - n * gw <= 1e-6 * gg)) return Away(row(3), row(7));
+        const double one = (-1 - n) / m, other = (1 - n) / m;
+        t.bounds[l] = float(std::min(one, other)), t.bounds[2 + l] = float(std::max(one, other));
+    }
     for (int l = 0; l < 2; ++l) t.uv[0][l] = row(15)[l], t.uv[1][l] = row(16)[l], t.uv[2][l] = row(17)[l];
     std::memcpy(t.ambient, row(0), 12);
     std::memcpy(t.tint, row(1), 16);
@@ -195,6 +220,20 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     if (std::min(mesh.most_alpha, 128.0f) * t.tint[3] >= 256.0f || (by_alpha && std::min(mesh.most_alpha, 128.0f) * t.tint[3] >= 129.0f))
         return Declined::kBlend;                        // (more than all of it: a blender takes 1 at most)
     return Declined::kNo;
+}
+
+bool Wanted(std::uint64_t frame) {
+    static unsigned from = 0, to = ~0u;
+    static const bool some = [] {
+        const char* e = std::getenv("PS2HOST_OWN_RENDERER_DRAWS");
+        return e && std::sscanf(e, "%u-%u", &from, &to) == 2;
+    }();
+    if (!some) return true;
+    static std::uint64_t now = ~std::uint64_t(0);
+    static unsigned at = 0;
+    if (frame != now) now = frame, at = 0;
+    const unsigned n = at++;
+    return n >= from && n <= to;
 }
 
 void Count(Declined why, const GsDrawState& s) {

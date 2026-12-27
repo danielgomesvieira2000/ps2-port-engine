@@ -71,13 +71,14 @@ public:
 private:
     /* The records, as shaders/world.glsl has them. */
     struct ThingRecord {
-        float to_clip[4][4], uv_x[4], uv_y[4], ambient[4], light[4], colour[4], tint[4], light_place[4], eye[4], picture[4];
+        float to_clip[4][4], uv_x[4], uv_y[4], ambient[4], light[4], colour[4], tint[4], light_place[4], eye[4], picture[4],
+            bounds[4];
     };
     struct DrawRecord {
         std::uint32_t thing, flags;
         float amount, alpha, fog_colour[4], image[4], unit[4];
     };
-    static_assert(sizeof(ThingRecord) == 208 && sizeof(DrawRecord) == 64);
+    static_assert(sizeof(ThingRecord) == 224 && sizeof(DrawRecord) == 64);
 
     // ------------------------------------------------------------- meshes
     struct Block {

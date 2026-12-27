@@ -325,6 +325,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const Images& images, float pic
         EyeOf(t.to_picture, r.eye);
         r.eye[3] = t.whole_places ? 1.0f : 0.0f;
         r.picture[0] = picture_width, r.picture[1] = picture_height;
+        for (int l = 0; l < 4; ++l) r.bounds[l] = t.bounds[l] * 2.0f / (l & 1 ? picture_height : picture_width) - 1.0f;
         things_.push_back(r);
     }
     const Mesh& mesh = found->second;
@@ -336,8 +337,8 @@ void SceneRenderer::Add(const scene::Draw& draw, const Images& images, float pic
         const std::uint32_t image = m.textured ? images.least_alpha : 128;
         if (float(mesh.least_alpha) * draw.alpha_unit * t.tint[3] >= 2.0f && image >= 128) holes = false;
     }
-    d.flags = (m.textured ? 1u : 0u) | (m.fogged ? 2u : 0u) | (images.detail ? 16u : 0u) | (m.clamp_x ? 32u : 0u) |
-              (m.clamp_y ? 64u : 0u) | std::uint32_t(m.filter) << 2 | std::uint32_t(m.alpha_least) << 16 |
+    d.flags = (m.textured ? 1u : 0u) | (m.fogged ? 2u : 0u) | (m.clamp_x ? 32u : 0u) |
+              (m.clamp_y ? 64u : 0u) | std::uint32_t(m.filter) << 2 | std::uint32_t(std::min<int>(m.anisotropy, 16)) << 8 | std::uint32_t(m.alpha_least) << 16 |
               std::uint32_t(m.alpha_most) << 24;
     d.amount = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? m.amount : 1.0f;
     d.alpha = m.blend == scene::Blend::kNone ? kSharedOpaque / 128.0f : 1.0f / 128.0f;

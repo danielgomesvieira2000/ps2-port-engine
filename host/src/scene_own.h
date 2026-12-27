@@ -30,6 +30,10 @@ bool MeshOf(const std::uint32_t* quads, std::size_t quad_count, const std::uint3
 /* `header`: as ps2gpu's room meshes take it (GsRenderer::DrawMesh). kNo: `draw` is the draw, but for its mesh. */
 ps2gpu::scene::Declined DrawOf(const ps2gpu::GsDrawState& state, const float* header, const MeshFacts& mesh, ps2gpu::scene::Draw* draw);
 
+/* PS2HOST_OWN_RENDERER_DRAWS=<from>-<to>: of a frame's draws only those, the others left to the other renderer - to find the
+   one a difference comes from. */
+bool Wanted(std::uint64_t frame);
+
 /* Counted, and said now and then (PS2HOST_OWN_RENDERER_LOG=1: each kind's first ones too). */
 void Count(ps2gpu::scene::Declined why, const ps2gpu::GsDrawState& state);
 
