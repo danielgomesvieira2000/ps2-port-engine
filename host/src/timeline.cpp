@@ -17,12 +17,15 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
+#include <intrin.h>
 #endif
 
 namespace ps2host::timeline {
@@ -177,6 +180,48 @@ std::string ThreadCpu() {
                           int(100.0 * double(used) / 1e7 / seconds + 0.5));
         out += one;
     }
+#endif
+    return out;
+}
+
+std::string CpuReport(double pictures) {
+    std::string out;
+#ifdef _WIN32
+    static std::unordered_map<std::string, u64> before;
+    static u64 process_before = 0, counter_before = 0;
+    static std::int64_t clock_before = 0;
+    char one[128];
+    // (Cycles, not the thread's times: Windows counts those in ticks of 15.6 ms. They run at the counter's own rate,
+    // which is measured over the same pictures.)
+    LARGE_INTEGER clock, rate;
+    QueryPerformanceFrequency(&rate), QueryPerformanceCounter(&clock);
+    const u64 counter = __rdtsc();
+    const double a_ms = clock_before ? double(counter - counter_before) / (double(clock.QuadPart - clock_before) * 1000.0 / double(rate.QuadPart)) : 1.0;
+    counter_before = counter, clock_before = clock.QuadPart;
+    {
+        std::lock_guard<std::mutex> hold(g_named_mutex);
+        std::unordered_map<std::string, u64> now;
+        for (const Named& n : g_named) {
+            ULONG64 cycles = 0;
+            if (QueryThreadCycleTime(n.handle, &cycles)) now[n.name] += cycles;
+        }
+        for (const auto& [name, cpu] : now) {
+            std::snprintf(one, sizeof one, "[cpu report] %s: %.4f ms\n", name.c_str(), double(cpu - before[name]) / a_ms / pictures);
+            out += one;
+        }
+        before = now;
+    }
+    ULONG64 process = 0;
+    QueryProcessCycleTime(GetCurrentProcess(), &process);
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof memory;
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof memory);
+    std::snprintf(one, sizeof one, "[cpu report] process: %.4f ms\n[cpu report] memory: %.0f MB\n", double(process - process_before) / a_ms / pictures,
+                  double(memory.PrivateUsage) / 1048576.0);
+    out += one;
+    process_before = process;
+#else
+    (void)pictures;
 #endif
     return out;
 }

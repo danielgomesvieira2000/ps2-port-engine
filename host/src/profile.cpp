@@ -234,7 +234,8 @@ double RendererThreadCpuMs() {
 void SetSampleRendererThread(bool on) {
     g_sample_renderer = on;
 #if PS2HOST_VULKAN
-    ps2gpu::SetRendererThreadStart(on ? +[] { NoteRendererThread(); StartSampler(); } : nullptr);
+    ps2gpu::SetRendererThreadStart(on ? +[] { NoteRendererThread(); StartSampler(); }
+                                      : std::getenv("PS2HOST_CPU_REPORT") ? +[] { NoteRendererThread(); } : nullptr);
 #endif
 }
 bool SampleRendererThread() { return g_sample_renderer; }

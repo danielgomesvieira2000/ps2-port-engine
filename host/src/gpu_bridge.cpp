@@ -4611,6 +4611,11 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
             if (to && (frame == from || frame == to)) {
                 const std::string said = ps2gpu::GpuReport(std::max(1.0, double(to - from) / each), frame == from);
                 if (!said.empty()) std::fprintf(stderr, "%s\n", said.c_str());
+                static const bool cpu = std::getenv("PS2HOST_CPU_REPORT") != nullptr;
+                if (cpu) {
+                    const std::string times = timeline::CpuReport(std::max(1.0, double(to - from) / each));
+                    if (frame == to) std::fprintf(stderr, "%s", times.c_str());
+                }
             }
         }
         if (frame % 300 == 0 && std::getenv("PS2HOST_GPU_PROFILE") && !std::getenv("PS2HOST_GPU_REPORT"))
