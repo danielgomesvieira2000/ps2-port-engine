@@ -78,7 +78,14 @@ void LoadSettings(const std::string& path) {
     g_values.clear();
     g_file.clear();
     std::string text, before;
+#ifdef __ANDROID__
+    // (read twice in a start, the disc images already kept by the second time: a first start all the same)
+    static bool first_start = false;
+    first_start |= !std::filesystem::exists(path);
+    g_new = !Text(path, &text) || first_start;
+#else
     g_new = !Text(path, &text);
+#endif
     g_damaged = !g_new && Damaged(text);
     if (g_damaged) {
         const bool other = Text(Backup(), &before) && !Damaged(before);
