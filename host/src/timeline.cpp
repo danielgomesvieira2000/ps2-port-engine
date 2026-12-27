@@ -25,6 +25,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <intrin.h>
 #endif
 
@@ -184,6 +185,46 @@ std::string ThreadCpu() {
     return out;
 }
 
+#ifdef _WIN32
+/* Every thread that is not one of ours by name: its cycles, and the module its first function is in (a driver's threads are
+   told apart so). */
+struct OtherThread { DWORD id; std::string from; u64 cycles; };
+std::vector<OtherThread> OtherThreads() {
+    std::vector<OtherThread> out;
+    std::vector<DWORD> ours;
+    {
+        std::lock_guard<std::mutex> hold(g_named_mutex);
+        for (const Named& n : g_named) ours.push_back(GetThreadId(n.handle));
+    }
+    using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+    static const Query query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
+    const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (all == INVALID_HANDLE_VALUE) return out;
+    THREADENTRY32 t{};
+    t.dwSize = sizeof t;
+    for (BOOL more = Thread32First(all, &t); more; more = Thread32Next(all, &t)) {
+        if (t.th32OwnerProcessID != GetCurrentProcessId() || std::find(ours.begin(), ours.end(), t.th32ThreadID) != ours.end()) continue;
+        const HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, t.th32ThreadID);
+        if (!h) continue;
+        ULONG64 cycles = 0;
+        void* start = nullptr;
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = "?";
+        QueryThreadCycleTime(h, &cycles);
+        if (query && query(h, 9 /* its first function */, &start, sizeof start, nullptr) >= 0 &&
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<const char*>(start), &module))
+            GetModuleFileNameA(module, path, sizeof path);
+        CloseHandle(h);
+        const char* name = std::strrchr(path, '\\');
+        char at[32];
+        std::snprintf(at, sizeof at, "+%llX", (unsigned long long)(module ? static_cast<char*>(start) - reinterpret_cast<char*>(module) : 0));
+        out.push_back({t.th32ThreadID, std::string(name ? name + 1 : path) + at, cycles});
+    }
+    CloseHandle(all);
+    return out;
+}
+#endif
+
 std::string CpuReport(double pictures) {
     std::string out;
 #ifdef _WIN32
@@ -210,6 +251,14 @@ std::string CpuReport(double pictures) {
             out += one;
         }
         before = now;
+    }
+    static std::unordered_map<DWORD, u64> others_before;
+    for (const OtherThread& t : OtherThreads()) {
+        const double ms = double(t.cycles - others_before[t.id]) / a_ms / pictures;
+        others_before[t.id] = t.cycles;
+        if (ms < 0.01) continue;
+        std::snprintf(one, sizeof one, "[cpu report] (%s): %.4f ms\n", t.from.c_str(), ms);
+        out += one;
     }
     ULONG64 process = 0;
     QueryProcessCycleTime(GetCurrentProcess(), &process);
