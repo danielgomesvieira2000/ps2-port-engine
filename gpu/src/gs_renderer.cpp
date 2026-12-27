@@ -3348,7 +3348,10 @@ bool VulkanGsRenderer::LevelledTexture(std::uint32_t format, std::uint32_t width
 bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format, std::uint32_t width,
                                          std::uint32_t height, std::uint32_t levels, const std::uint8_t* data,
                                          std::size_t bytes) {
-    if (format > 4 || width == 0 || height == 0) return false;
+    // (one that cannot be made at all - the format, or not even its first level there - leaves the one before it)
+    if (format > 4 || (format != 0 && !g_.caps().bc) || width == 0 || height == 0) return false;
+    if (bytes < (format == 0 ? std::uint64_t(width) * height * 4 : std::uint64_t((width + 3) / 4) * ((height + 3) / 4) * (format == 1 ? 8 : 16)))
+        return false;
     Flush();
     auto old = replacements_.find(id);
     if (old != replacements_.end()) {
