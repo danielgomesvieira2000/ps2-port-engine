@@ -120,7 +120,10 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
                 "world_holes_frag world.frag -DHOLES" "world_noclip_holes_frag world.frag -DHOLES -DNO_CLIP"
                 "world_detail_frag world.frag -DDETAIL" "world_noclip_detail_frag world.frag -DDETAIL -DNO_CLIP"
                 "world_holes_detail_frag world.frag -DHOLES -DDETAIL"
-                "world_noclip_holes_detail_frag world.frag -DHOLES -DDETAIL -DNO_CLIP")
+                "world_noclip_holes_detail_frag world.frag -DHOLES -DDETAIL -DNO_CLIP"
+                "figure_vert world.vert -DFIGURE -DNO_CLIP" "figure_frag world.frag -DFIGURE"
+                "figure_holes_frag world.frag -DFIGURE -DHOLES" "figure_detail_frag world.frag -DFIGURE -DDETAIL"
+                "figure_holes_detail_frag world.frag -DFIGURE -DHOLES -DDETAIL")
     separate_arguments(parts UNIX_COMMAND "${variant}")
     list(GET parts 0 name)
     list(GET parts 1 shader)
@@ -256,6 +259,11 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_world_holes_frag world.frag ps_5_0 -DHOLES)
     ps2gpu_hlsl(d3d_world_detail_frag world.frag ps_5_0 -DDETAIL)
     ps2gpu_hlsl(d3d_world_holes_detail_frag world.frag ps_5_0 -DHOLES -DDETAIL)
+    ps2gpu_hlsl(d3d_figure_vert world.vert vs_5_0 -DFIGURE -DNO_CLIP -DNO_FMA)
+    ps2gpu_hlsl(d3d_figure_frag world.frag ps_5_0 -DFIGURE)
+    ps2gpu_hlsl(d3d_figure_holes_frag world.frag ps_5_0 -DFIGURE -DHOLES)
+    ps2gpu_hlsl(d3d_figure_detail_frag world.frag ps_5_0 -DFIGURE -DDETAIL)
+    ps2gpu_hlsl(d3d_figure_holes_detail_frag world.frag ps_5_0 -DFIGURE -DHOLES -DDETAIL)
     ps2gpu_hlsl(d3d_gs_vert gs.vert vs_5_0)
     ps2gpu_hlsl(d3d_gs_frag gs.frag ps_5_0)
     ps2gpu_hlsl(d3d_gs_frag_single gs.frag ps_5_0 -DSINGLE_OUTPUT)

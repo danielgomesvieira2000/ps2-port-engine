@@ -1,12 +1,17 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// The own renderer: a room's or a prop's mesh.
+// The own renderer: a room's or a prop's mesh; built with FIGURE, one that moves by its bones.
 #include "world.glsl"
 #include "sums.glsl"
 
 layout(location = 0) in vec3 place_in;
 layout(location = 1) in vec3 normal_in;
+#ifdef FIGURE
+layout(location = 2) in vec4 weights_in;
+layout(location = 5) in uint bones_in;          // four bytes
+#else
 layout(location = 2) in vec4 colour_in;
+#endif
 layout(location = 3) in vec2 uv_in;
 layout(location = 4) in uint draw_in;           // (an instance's: which of `draws`)
 
@@ -27,7 +32,26 @@ layout(location = 6) flat out uint draw;
 void main() {
     const Draw d = draws[draw_in];
     const Thing t = things[d.thing];
-    vec4 at = Plus(Plus(Plus(Times(t.to_space[0], place_in.x), Times(t.to_space[1], place_in.y)), Times(t.to_space[2], place_in.z)),
+#ifdef FIGURE
+    // its bones' columns, one bone's or four mixed; the normal by its own bone's, or by the mixture and made whole again
+    vec4 column[4];
+    vec3 turned;
+    const uvec4 bone = uvec4(bones_in & 255u, (bones_in >> 8) & 255u, (bones_in >> 16) & 255u, bones_in >> 24) + d.bones;
+    if (weights_in == vec4(0.0)) {
+        for (uint i = 0u; i < 4u; ++i) column[i] = rows[bone.x + i];
+        turned = rows[bone.y].xyz * normal_in.x + rows[bone.y + 1u].xyz * normal_in.y + rows[bone.y + 2u].xyz * normal_in.z;
+    } else {
+        for (uint i = 0u; i < 4u; ++i)
+            column[i] = Plus(Plus(Plus(Times(rows[bone.x + i], weights_in.x), Times(rows[bone.y + i], weights_in.y)),
+                                  Times(rows[bone.z + i], weights_in.z)), Times(rows[bone.w + i], weights_in.w));
+        turned = column[0].xyz * normal_in.x + column[1].xyz * normal_in.y + column[2].xyz * normal_in.z;
+        turned *= inversesqrt(max(dot(turned, turned), 1e-30));
+    }
+    const vec3 stands = Plus(Plus(Plus(Times(column[0], place_in.x), Times(column[1], place_in.y)), Times(column[2], place_in.z)), column[3]).xyz;
+#else
+    const vec3 stands = place_in, turned = normal_in;
+#endif
+    vec4 at = Plus(Plus(Plus(Times(t.to_space[0], stands.x), Times(t.to_space[1], stands.y)), Times(t.to_space[2], stands.z)),
                    t.to_space[3]);
     const float w = at.w;
     // (the picture's corner taken off here, not in the columns: a sum more for all of them alike)
@@ -46,14 +70,19 @@ void main() {
         at.z = floor(at.z / w * 8589934592.0 + 1.0 / 256.0) / 8589934592.0 * w;
     }
     gl_Position = at;
+#ifdef FIGURE
+    const vec4 c = vec4(0.0);
+    shade = vec4(LightOnFigure(t, d.light, stands, turned), t.tint.a);
+#else
     const vec4 c = colour_in * d.unit.xxxy;
-    shade.rgb = LightOn(t, place_in, normal_in, c.rgb);
+    shade.rgb = LightOn(t, stands, turned, c.rgb);
     shade.a = clamp(Whole(min(round(c.a), 128.0) * t.tint.a), 0.0, 255.0);
+#endif
     if (t.light_place.w < 0.0) shade *= w;      // (world.frag's 1/w takes it off again: mixed as on a flat picture)
     uv = vec2(dot(t.uv_x.xyz, vec3(uv_in, 1.0)), dot(t.uv_y.xyz, vec3(uv_in, 1.0)));
     fog = Whole(clamp((t.light.w - w) * t.colour.w * 255.0, 0.0, 255.0));
-    place = place_in;
-    normal = vec4(normal_in, length(normal_in));
+    place = stands;
+    normal = vec4(turned, length(turned));
     colour = c.rgb;
     draw = draw_in;
 }

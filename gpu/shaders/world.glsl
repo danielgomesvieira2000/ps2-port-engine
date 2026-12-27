@@ -20,19 +20,41 @@ struct Draw {
     float alpha;        // ...and its alpha
     vec4 fog_colour;    // w: the texture's alpha that is 1.0 (0.50196: a console's texture, 1: any other)
     vec4 image;         // the texture's size in the game's texels, and one over it
-    vec4 unit;          // x: what a vertex's colour of 255 is, y: its alpha of 255
+    vec2 unit;          // x: what a vertex's colour of 255 is, y: its alpha of 255
+    uint light;         // a figure's: the first of its light's rows
+    uint bones;         // ...and of its bones'
 };
 const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u;     // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
 const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u, kFilterTaps = 4u;
-
-layout(set = 2, binding = 0, std430) readonly buffer Things { Thing things[]; };
-layout(set = 2, binding = 1, std430) readonly buffer Draws { Draw draws[]; };
 
 // A colour as whole 255ths, cut: the console's arithmetic has whole numbers
 // after each step, and its look is the sum of the halves it loses. (All of it
 // is in this function: a picture in finer colours leaves it out.)
 vec3 Whole(vec3 c) { return floor(c); }
 float Whole(float c) { return floor(c); }
+
+layout(set = 2, binding = 0, std430) readonly buffer Things { Thing things[]; };
+layout(set = 2, binding = 1, std430) readonly buffer Draws { Draw draws[]; };
+#ifdef FIGURE
+// Three rows a light - where it is from and its reach, its colour by the angle, its colour whatever the angle - and the bones'.
+layout(set = 2, binding = 2, std430) readonly buffer Rows { vec4 rows[]; };
+
+vec3 LightOnFigure(Thing t, uint first, vec3 place, vec3 normal) {
+    vec3 c = t.ambient.rgb;
+    for (uint i = 0u; i < 3u; ++i) {
+        const vec4 from = rows[first + i * 3u];
+        vec3 l = from.xyz;
+        float fall = 1.0;
+        if (i > 0u) {
+            l -= place;
+            const float nearness = inversesqrt(max(dot(l, l), 1e-30));
+            l *= nearness, fall = min(from.w * nearness, 1.0);
+        }
+        c += (rows[first + i * 3u + 1u].rgb * max(dot(l, normal), 0.0) + rows[first + i * 3u + 2u].rgb) * fall;
+    }
+    return clamp(Whole(min(c, vec3(128.0)) * t.tint.rgb), 0.0, 255.0);
+}
+#endif
 
 // The light on a place: 0 to 255, 128 the texture's own colour.
 vec3 LightOn(Thing t, vec3 place, vec3 normal, vec3 colour) {

@@ -69,7 +69,7 @@ vec4 Texel(Draw d) {
     return floor(textureGrad(image, uv, dx, dy) * 255.0 + 0.5);
 }
 
-vec3 Lit(Thing t) {
+vec3 Lit(Thing t, uint light) {
     vec3 n = normal.xyz;
     const float size = length(n);
     if (size > 0.0) n *= normal.w / size;       // (as long as its vertices' are, between them too)
@@ -86,6 +86,24 @@ vec3 Lit(Thing t) {
         const vec3 bent = normalize(mat3(tx * k, ty * k, un) * (detail.rgb * 2.0 - 1.0));
         n = bent * normal.w;
         const float shine = detail.a;
+#ifdef FIGURE
+        vec3 c = t.ambient.rgb;
+        const vec3 view = normalize(t.eye.xyz - place);
+        for (uint i = 0u; i < 3u; ++i) {
+            const vec4 from = rows[light + i * 3u];
+            vec3 l = from.xyz;
+            float fall = 1.0;
+            if (i > 0u) {
+                l -= place;
+                const float nearness = inversesqrt(max(dot(l, l), 1e-30));
+                l *= nearness, fall = min(from.w * nearness, 1.0);
+            }
+            const vec3 by_angle = rows[light + i * 3u + 1u].rgb;
+            c += (by_angle * max(dot(l, n), 0.0) + rows[light + i * 3u + 2u].rgb) * fall;
+            if (shine > 0.0)
+                c += by_angle * (shine * pow(max(dot(bent, normalize(normalize(l) + view)), 0.0), 8.0 + 56.0 * shine)) * fall;
+        }
+#else
         const vec3 l = t.light_place.xyz - place;
         const float nearness = inversesqrt(max(dot(l, l), 1e-30)), fall = min(t.ambient.w * nearness, 1.0);
         vec3 c = (t.light.rgb * max(dot(l * nearness, n), 0.0) + t.colour.rgb * colour) * fall + t.ambient.rgb * colour;
@@ -93,10 +111,15 @@ vec3 Lit(Thing t) {
             const vec3 half_way = normalize(l * nearness + normalize(t.eye.xyz - place));
             c += t.light.rgb * (shine * pow(max(dot(bent, half_way), 0.0), 8.0 + 56.0 * shine)) * fall;
         }
+#endif
         return clamp(Whole(min(c, vec3(128.0)) * t.tint.rgb), 0.0, 255.0);
     }
 #endif
+#ifdef FIGURE
+    return LightOnFigure(t, light, place, n);
+#else
     return LightOn(t, place, n, colour);
+#endif
 }
 
 void main() {
@@ -107,7 +130,7 @@ void main() {
     if (far_away < t.uv_x.w || far_away > t.uv_y.w) discard;
 #endif
     const vec4 at_vertices = round(t.light_place.w < 0.0 ? shade * gl_FragCoord.w : shade);
-    vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t) : at_vertices.rgb, at_vertices.a);
+    vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t, d.light) : at_vertices.rgb, at_vertices.a);
     if ((d.flags & kTextured) != 0u) {
         const vec4 texel = Texel(d);
         c.rgb = min(Whole(texel.rgb * c.rgb / 128.0), vec3(255.0));

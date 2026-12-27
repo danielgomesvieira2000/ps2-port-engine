@@ -729,7 +729,11 @@ public:
         if (scene_) scene_->UploadMesh(key, vertices, count, indices, index_count);
     }
     void ReleaseSceneMesh(std::uint64_t key) override;
-    void DrawScene(const GsDrawState& state, const scene::Draw& draw) override;
+    void UploadSceneFigure(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
+                           std::size_t index_count) override {
+        if (scene_) scene_->UploadMesh(key, vertices, count, indices, index_count);
+    }
+    void DrawScene(const GsDrawState& state, const scene::Draw& draw, const scene::Extra& extra) override;
     bool HasTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm) const override {
         return targets_.count(Key{fbp, fbw, psm}) != 0;
     }
@@ -3817,7 +3821,7 @@ void VulkanGsRenderer::DrawMeshWith(const GsDrawState& state, std::uint64_t key,
     }
     // One batch of its own, through Flush (its target, pass, states as a batch of triangles'). What it
     // reads of its own target (feedback, the shader's blending): all of it - its place is the GPU's.
-    if (std::FILE* list = call.program == kMeshRoom ? DrawList() : nullptr)
+    if (std::FILE* list = call.program == kMeshRoom || call.program == kMeshCharacters ? DrawList() : nullptr)
         std::fprintf(list, "M %016llX %llX %d %d %d %d %d %u %d %u %u %d %u %d %d %u %u\n", static_cast<unsigned long long>(key),
                      static_cast<unsigned long long>(state.textured ? state.texture : 0), int(state.blend), int(state.a), int(state.b),
                      int(state.c), int(state.d), unsigned(state.fix), int(state.alpha_test), unsigned(state.atst), unsigned(state.aref),
@@ -4414,7 +4418,7 @@ void VulkanGsRenderer::ReleaseSceneMesh(std::uint64_t key) {
     scene_->ReleaseMesh(key);
 }
 
-void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& given) {
+void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& given, const scene::Extra& extra) {
     if (!scene_ || !scene_->HasMesh(given.mesh)) return;
     if (scene_->Empty()) {
         Flush();                            // (what was drawn before it, first)
@@ -4480,7 +4484,7 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
             if (detail) scene_sampled_.push_back(detail->image.image);
         }
     }
-    scene_->Add(draw, images, float(scene_picture_->width), float(scene_picture_->height));
+    scene_->Add(draw, extra, images, float(scene_picture_->width), float(scene_picture_->height));
     if (std::FILE* list = DrawList())
         std::fprintf(list, "S %016llX %llX %d %u %u %d %d %d %d %d\n", static_cast<unsigned long long>(draw.mesh),
                      static_cast<unsigned long long>(m.textured ? state.texture : 0), int(m.blend), unsigned(m.alpha_least),

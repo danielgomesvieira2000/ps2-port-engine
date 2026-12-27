@@ -1,5 +1,7 @@
 #include "scene_own.h"
 
+#include "ps2host/native_chars.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,7 +22,8 @@ bool Asked(Part part) {
         const std::string s = e ? e : "";
         if (s.empty() || s == "0") return 0u;
         if (s == "1") return ~0u;
-        return s.find("rooms") != std::string::npos ? std::uint32_t(kRooms) : 0u;
+        return (s.find("rooms") != std::string::npos ? std::uint32_t(kRooms) : 0u) |
+               (s.find("figures") != std::string::npos ? std::uint32_t(kFigures) : 0u);
     }();
     return (parts & part) != 0;
 }
@@ -68,7 +71,7 @@ bool MeshOf(const std::uint32_t* quads, std::size_t quad_count, const std::uint3
     for (std::size_t i = 0; i < index_count; ++i)
         if (indices[i] < 2 || indices[i] >= n) return no("a triangle", indices[i], float(n));
     if (!index_count) return false;
-    facts->most_alpha = most;
+    facts->most_alpha = most, facts->vertices = std::uint32_t(n);
     return true;
 }
 
@@ -133,13 +136,8 @@ Declined Away(const float* view, const float* guard) {
     return Declined::kThing;
 }
 
-}  // namespace
-
-Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh, Draw* draw) {
-    if (mesh.most_alpha < 0.0f) return Declined::kMesh;
-    draw->colour_unit = mesh.colour_unit, draw->alpha_unit = mesh.alpha_unit;
-    Material& m = draw->material;
-    Thing& t = draw->thing;
+Declined MaterialOf(const GsDrawState& s, Material* material) {
+    Material& m = *material;
     if (s.psm != 0 || s.sprite || (s.tag & (1u | 4u | 8u))) return Declined::kTarget;
     // (a channel's lowest bit alone kept - a habit of the console's programs for a frame's red - is a 255th nobody sees)
     if (s.fbmsk & 0xFEFEFEFEu) return Declined::kChannels;
@@ -163,17 +161,105 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
         m.depth = s.ztst == 1 ? DepthTest::kAlways : s.ztst == 3 ? DepthTest::kNearer : DepthTest::kNearerOrEqual;
         m.depth_write = s.depth_write;
     }
+    return Declined::kNo;
+}
 
+bool ByAlpha(const Material& m) { return m.blend == Blend::kAlpha || m.blend == Blend::kAddAlpha || m.blend == Blend::kSubtractAlpha; }
+
+/* Where the picture is and how a thing's light is worked out, for either kind. */
+void PlaceOf(const float* view, const float* offset, std::uint32_t enhancements, Thing* t) {
+    for (int c = 0; c < 4; ++c) {
+        const float* from = view + c * 4;
+        t->to_picture[c][0] = from[0];
+        t->to_picture[c][1] = from[1];
+        t->to_picture[c][2] = from[2] * float(1.0 / 8589934592.0);
+        t->to_picture[c][3] = from[3];
+    }
+    t->corner[0] = offset[0] / 16.0f - 0.5f, t->corner[1] = offset[1] / 16.0f - 0.5f;
+    t->lit = enhancements & 1u ? Thing::kPixels : enhancements ? Thing::kVertices : Thing::kVerticesFlat;
+    t->whole_places = !(enhancements & 2u);
+}
+
+}  // namespace
+
+bool Drawable(const MeshFacts& mesh, const std::uint32_t* indices, std::size_t count) {
+    std::uint32_t least = ~0u, most = 0;
+    for (std::size_t i = 0; i < count; ++i) least = std::min(least, indices[i]), most = std::max(most, indices[i]);
+    return !count || (count % 3 == 0 && least >= 2 && most < mesh.vertices);
+}
+
+bool FigureMeshOf(const std::uint32_t* quads, std::size_t quad_count, const std::uint32_t* indices, std::size_t index_count,
+                  std::vector<FigureVertex>* vertices, MeshFacts* facts) {
+    facts->most_alpha = -1.0f;
+    const std::size_t n = quad_count / 5;
+    if (quad_count % 5 || n < 3 || !index_count) return false;
+    vertices->assign(n, FigureVertex{});
+    std::uint32_t low = 255, end = 0;
+    for (std::size_t i = 2; i < n; ++i) {               // (the first two: empty)
+        const std::uint32_t* q = quads + i * 20;
+        FigureVertex& v = (*vertices)[i];
+        std::memcpy(v.place, q, 12), std::memcpy(v.normal, q + 4, 12), std::memcpy(v.uv, q + 8, 8);
+        float third;
+        std::memcpy(&third, q + 10, 4);
+        if (third != 1.0f) return false;
+        const bool mixed = (q[12] & native_chars::kVertexBlended) != 0;
+        if (mixed) std::memcpy(v.weights, q + 16, 16);
+        if (mixed && v.weights[0] == 0.0f && v.weights[1] == 0.0f && v.weights[2] == 0.0f && v.weights[3] == 0.0f) return false;
+        for (int k = 0; k < (mixed ? 4 : 2); ++k) {
+            const std::uint32_t row = q[12 + k] & 0xFFFF;
+            if (row > 251) return false;
+            v.bones[k] = std::uint8_t(row);
+            low = std::min(low, row), end = std::max(end, row + (mixed || !k ? 4 : 3));
+        }
+    }
+    for (std::size_t i = 0; i < index_count; ++i)
+        if (indices[i] < 2 || indices[i] >= n) return false;
+    facts->most_alpha = 128.0f, facts->vertices = std::uint32_t(n), facts->first_bone = low, facts->bones_end = end;
+    return true;
+}
+
+Declined FigureOf(const GsDrawState& s, const float* header, std::size_t quads, const MeshFacts& mesh, Draw* draw, FigureLight* light,
+                  Extra* extra) {
+    if (mesh.most_alpha < 0.0f) return Declined::kMesh;
+    if (const Declined why = MaterialOf(s, &draw->material); why != Declined::kNo) return why;
+    // The header: vf00-vf21, rows 11-13 (22-24), misc (25), the kept vertices, the enhanced draws' words (32), the bones' rows.
+    const auto row = [&](int r) { return header + r * 4; };
+    if (quads <= std::size_t(native_chars::kRows) || native_chars::Blended(header)) return Declined::kBones;
+    const std::uint32_t first = native_chars::First(header), rows = std::uint32_t(quads) - native_chars::kRows;
+    if (mesh.first_bone < first || mesh.bones_end > first + rows) return Declined::kBones;
+    Thing& t = draw->thing;
+    std::uint32_t enhancements = 0, alpha = 0;
+    std::memcpy(&enhancements, row(32) + 1, 4), std::memcpy(&alpha, row(25) + 3, 4);
+    PlaceOf(row(1), row(25), enhancements, &t);
+    for (int l = 0; l < 2; ++l) t.uv[0][l] = row(22)[l], t.uv[1][l] = row(23)[l], t.uv[2][l] = row(24)[l];
+    t.fog_far = row(10)[0], t.fog_scale = row(10)[1];
+    std::memcpy(t.tint, row(9), 12);
+    t.tint[3] = float(alpha & 0xFF);
+    if (ByAlpha(draw->material) && t.tint[3] > 128.0f) return Declined::kBlend;
+    for (int l = 0; l < 3; ++l) t.ambient[l] = row(18)[l] + row(21)[l];
+    for (int k = 0; k < 3; ++k) {
+        for (int l = 0; l < 3; ++l) light->from[k][l] = row(11 + l)[k];
+        light->reach[k] = row(14)[k];
+        std::memcpy(light->angle[k], row(15 + k), 12);
+        if (k) std::memcpy(light->around[k], row(18 + k), 12);
+    }
+    draw->first_bone = first;
+    extra->light = light, extra->bones = row(native_chars::kRows), extra->bone_rows = rows;
+    return Declined::kNo;
+}
+
+Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh, Draw* draw) {
+    if (mesh.most_alpha < 0.0f) return Declined::kMesh;
+    draw->colour_unit = mesh.colour_unit, draw->alpha_unit = mesh.alpha_unit;
+    if (const Declined why = MaterialOf(s, &draw->material); why != Declined::kNo) return why;
+    const Material& m = draw->material;
+    Thing& t = draw->thing;
     // The thing: rows of four from the header (gs_mesh.vert's: VU1's 0-23, then the seven of the light and fog, the offset).
     const auto row = [&](int r) { return header + r * 4; };
     const float *k = row(24), *offset = row(31);
-    for (int c = 0; c < 4; ++c) {
-        const float* from = row(3 + c);
-        t.to_picture[c][0] = from[0];
-        t.to_picture[c][1] = from[1];
-        t.to_picture[c][2] = from[2] * float(1.0 / 8589934592.0);
-        t.to_picture[c][3] = from[3];
-    }
+    std::uint32_t enhancements = 0;
+    std::memcpy(&enhancements, header + ps2gpu::GsRenderer::kMeshRoomExt + 1, 4);
+    PlaceOf(row(3), offset, enhancements, &t);
     // The distances it is seen between: where the guard band's z (row 7-10's) is its w, or less than nothing by as much -
     // both a line in the distance.
     const float *g0 = row(7), *g1 = row(8), *g2 = row(9), *g3 = row(10);
@@ -204,7 +290,6 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
         const double one = (-1 - n) / m, other = (1 - n) / m;
         t.bounds[l] = float(std::min(one, other)), t.bounds[2 + l] = float(std::max(one, other));
     }
-    t.corner[0] = offset[0] / 16.0f - 0.5f, t.corner[1] = offset[1] / 16.0f - 0.5f;
     for (int l = 0; l < 2; ++l) t.bounds[l] -= t.corner[l], t.bounds[2 + l] -= t.corner[l];
     for (int l = 0; l < 2; ++l) t.uv[0][l] = row(15)[l], t.uv[1][l] = row(16)[l], t.uv[2][l] = row(17)[l];
     std::memcpy(t.ambient, row(0), 12);
@@ -213,12 +298,7 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     t.reach = k[4];
     std::memcpy(t.light, k + 8, 12), std::memcpy(t.colour, k + 12, 12);
     t.light_place[0] = k[16], t.light_place[1] = k[20], t.light_place[2] = k[24];
-    std::uint32_t enhancements = 0;
-    std::memcpy(&enhancements, header + ps2gpu::GsRenderer::kMeshRoomExt + 1, 4);
-    t.lit = enhancements & 1u ? Thing::kPixels : enhancements ? Thing::kVertices : Thing::kVerticesFlat;
-    t.whole_places = !(enhancements & 2u);
-
-    const bool by_alpha = m.blend == Blend::kAlpha || m.blend == Blend::kAddAlpha || m.blend == Blend::kSubtractAlpha;
+    const bool by_alpha = ByAlpha(m);
     if (std::min(mesh.most_alpha, 128.0f) * t.tint[3] >= 256.0f || (by_alpha && std::min(mesh.most_alpha, 128.0f) * t.tint[3] >= 129.0f))
         return Declined::kBlend;                        // (more than all of it: a blender takes 1 at most)
     return Declined::kNo;
@@ -255,7 +335,7 @@ void Count(Declined why, const GsDrawState& s) {
         std::string line;
         for (std::size_t i = 0; i < std::size_t(Declined::kCount); ++i)
             if (counts[i]) line += (line.empty() ? "" : ", ") + std::to_string(counts[i]) + " " + WhyDeclined(Declined(i));
-        std::fprintf(stderr, "[own renderer] rooms and props, %llu draws: %s\n", (unsigned long long)all, line.c_str());
+        std::fprintf(stderr, "[own renderer] %llu draws: %s\n", (unsigned long long)all, line.c_str());
     }
 }
 

@@ -402,8 +402,14 @@ public:
                                  std::size_t index_count) {
         (void)key, (void)vertices, (void)count, (void)indices, (void)index_count;
     }
+    virtual void UploadSceneFigure(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
+                                   std::size_t index_count) {
+        (void)key, (void)vertices, (void)count, (void)indices, (void)index_count;
+    }
     virtual void ReleaseSceneMesh(std::uint64_t key) { (void)key; }
-    virtual void DrawScene(const GsDrawState& state, const scene::Draw& draw) { (void)state, (void)draw; }
+    virtual void DrawScene(const GsDrawState& state, const scene::Draw& draw, const scene::Extra& extra) {
+        (void)state, (void)draw, (void)extra;
+    }
     /* The mesh's triangles drawn in `state`, in turn with DrawTriangles';
        `header` kMeshHeaderFloats floats (gs_mesh.vert's Header: VU1 data
        rows 0-23, vf11-vf17, XYOFFSET). */

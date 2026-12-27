@@ -47,6 +47,8 @@ public:
     /* A mesh of these triangles, under its key for good; the same key again: nothing. */
     void UploadMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
                     std::size_t index_count);
+    void UploadMesh(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
+                    std::size_t index_count);
     void ReleaseMesh(std::uint64_t key);
     bool HasMesh(std::uint64_t key) const { return meshes_.count(key) != 0; }
 
@@ -59,11 +61,11 @@ public:
         std::uint32_t least_alpha = 0;      // no texel's is less, in 128ths
     };
     /* A draw after those before it, in a picture of this size. */
-    void Add(const scene::Draw& draw, const Images& images, float picture_width, float picture_height);
+    void Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height);
     bool Empty() const { return draws_.empty(); }
     std::size_t Waiting() const { return draws_.size(); }
     /* What was added and not recorded, forgotten. */
-    void Drop() { things_.clear(), records_.clear(), draws_.clear(); }
+    void Drop() { things_.clear(), records_.clear(), draws_.clear(), rows_.clear(), lists_.clear(), rows_begin_ = 0; }
     /* All that was added, into the open pass: viewport and scissor are set already, everything else is set here. How many
        draws. `wrote_depth`, `read_depth`: whether any did. */
     std::size_t Record(gfx::Commands* cmd, std::uint32_t samples, bool* read_depth, bool* wrote_depth);
@@ -76,7 +78,8 @@ private:
     };
     struct DrawRecord {
         std::uint32_t thing, flags;
-        float amount, alpha, fog_colour[4], image[4], unit[4];
+        float amount, alpha, fog_colour[4], image[4], unit[2];
+        std::uint32_t light, bones;
     };
     static_assert(sizeof(ThingRecord) == 224 && sizeof(DrawRecord) == 64);
 
@@ -92,13 +95,17 @@ private:
         std::int32_t base = 0;              // its first vertex
         std::uint32_t first = 0, count = 0; // its indices
         std::uint32_t least_alpha = 0;
+        bool figure = false;
     };
+    void Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
+              std::size_t index_count, std::uint32_t least_alpha, bool figure);
     std::unordered_map<std::uint64_t, Mesh> meshes_;
     std::vector<Block*> blocks_;
 
     // ---------------------------------------------------------- pipelines
     /* A pipeline's number: the blend, kHoles, kDetail, kSamples; with Caps::states_in_pipelines the depth's test and write. */
-    static constexpr std::uint32_t kHoles = 8, kDetail = 16, kSamples = 32, kDepthShift = 6, kDepthWrites = 1u << 8;
+    static constexpr std::uint32_t kHoles = 8, kDetail = 16, kSamples = 32, kDepthShift = 6, kDepthWrites = 1u << 8,
+                                   kFigure = 1u << 9;
     gfx::Pipeline Make(std::uint32_t key, std::uint32_t samples);
     gfx::Pipeline PipelineFor(std::uint32_t key);
     void Ask(std::uint32_t key, bool waited);
@@ -116,24 +123,26 @@ private:
     std::mutex lock_;
     std::condition_variable wake_;
     std::vector<std::thread> workers_;
-    std::array<gfx::Pipeline, 512> known_{};        // (the renderer's thread's: PipelineFor's answers)
+    std::array<gfx::Pipeline, 1024> known_{};        // (the renderer's thread's: PipelineFor's answers)
 
     // ------------------------------------------------------------ records
     /* A slot's buffers of records, free again once its commands have run. */
     struct Chunk {
-        gfx::Buffer things = nullptr, draws = nullptr;
-        std::uint8_t *things_at = nullptr, *draws_at = nullptr;
+        gfx::Buffer things = nullptr, draws = nullptr, rows = nullptr, lists = nullptr;
+        std::uint8_t *things_at = nullptr, *draws_at = nullptr, *rows_at = nullptr, *lists_at = nullptr;
         gfx::Set set = nullptr;
     };
-    static constexpr std::uint32_t kThings = 2048, kDraws = 4096;
+    static constexpr std::uint32_t kThings = 2048, kDraws = 4096, kRows = 1u << 15, kIndices = 1u << 19;
+    static constexpr std::uint32_t kLightRows = 9;      // (a figure's rows: its light's, then its bones')
     struct Ring {
         std::vector<Chunk> chunks;
         std::size_t chunk = 0;
-        std::uint32_t things = 0, draws = 0;
+        std::uint32_t things = 0, draws = 0, rows = 0, indices = 0;
         bool reset_pending = false;
     };
     Ring rings_[gfx::Device::kSlots];
-    Chunk* Room(std::uint32_t things, std::uint32_t draws, std::uint32_t* first_thing, std::uint32_t* first_draw);
+    struct Lot { std::uint32_t things = 0, draws = 0, rows = 0, indices = 0; };
+    Chunk* Room(const Lot& lot, Lot* first);
 
     struct Waiting_ {
         const Mesh* mesh;
@@ -141,10 +150,15 @@ private:
         std::uint32_t pipeline;
         scene::DepthTest depth;
         bool depth_write;
+        std::uint32_t rows, rows_end;               // in rows_ (a room's: where the last figure's began)
+        std::uint32_t list, list_end;               // in lists_ (none: the mesh's own triangles)
     };
     std::vector<ThingRecord> things_;
     std::vector<DrawRecord> records_;
     std::vector<Waiting_> draws_;
+    std::vector<float> rows_;
+    std::uint32_t rows_begin_ = 0;      // the last figure's, in rows
+    std::vector<std::uint32_t> lists_;
     scene::Thing last_thing_;
     float last_picture_[2] = {};
 
@@ -155,6 +169,7 @@ private:
     gfx::PipelineCache cache_ = nullptr;
     gfx::Set blank_ = nullptr;
     gfx::Shader vertex_ = nullptr, pixel_[4] = {};  // (HOLES 1, DETAIL 2)
+    gfx::Shader figure_vertex_ = nullptr, figure_pixel_[4] = {};
     gfx::Buffer numbers_ = nullptr;                 // 0, 1, 2...: an instance's number, whatever it is the first of
 };
 

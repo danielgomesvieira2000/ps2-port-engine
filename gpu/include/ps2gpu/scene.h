@@ -24,6 +24,16 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 36);
 
+/* A figure's: one that moves by its bones. */
+struct FigureVertex {
+    float place[3];
+    float normal[3];
+    float uv[2];
+    float weights[4];               // all 0: one bone, its place by bones[0], its normal by bones[1]
+    std::uint8_t bones[4];          // each the first of its rows among Extra::bones (four: the columns times x, y, z and 1)
+};
+static_assert(sizeof(FigureVertex) == 52);
+
 /* How a pixel meets the picture. */
 enum class Blend : std::uint8_t {
     kNone,                          // in its place
@@ -78,15 +88,33 @@ struct Thing {
     bool whole_places = false;      // vertices on sixteenths of a pixel and whole depths, as the console puts them
 };
 
+/* The light on a figure, in place of its thing's (whose `ambient` it has, and `tint`: its alpha in tint[3], in 128ths):
+   the first from a direction, two from places, falling off as a thing's does. */
+struct FigureLight {
+    float from[3][3] = {}, reach[3] = {};
+    float angle[3][3] = {};         // each one's colour by the angle...
+    float around[3][3] = {};        // ...and whatever the angle (the first's: none)
+};
+
+/* What a draw brings of its own, read while it is handed over. */
+struct Extra {
+    const FigureLight* light = nullptr;             // a figure's, with
+    const float* bones = nullptr;                   // its rows, four numbers each
+    std::uint32_t bone_rows = 0;
+    const std::uint32_t* indices = nullptr;         // triangles in place of the mesh's; null: the mesh's
+    std::uint32_t index_count = 0;
+};
+
 struct Draw {
     std::uint64_t mesh = 0;
     float colour_unit = 1.0f, alpha_unit = 1.0f;        // what a 1 of its vertices' bytes is
+    std::uint32_t first_bone = 0;       // a figure's: what its vertices call the first of Extra::bones
     Thing thing;
     Material material;
 };
 
 /* Why a draw was not taken (the renderer beside it draws it): counted. */
-enum class Declined : std::uint8_t { kNo, kMesh, kTarget, kBlend, kChannels, kImage, kFilter, kTest, kThing, kCount };
+enum class Declined : std::uint8_t { kNo, kMesh, kTarget, kBlend, kChannels, kImage, kFilter, kTest, kThing, kBones, kCount };
 const char* WhyDeclined(Declined why);
 
 }  // namespace scene

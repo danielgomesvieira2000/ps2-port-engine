@@ -272,7 +272,7 @@ struct Cached {
     u64 bytes = 0;                  // its image's on the GPU (every level), for the cache's budget
 };
 
-bool g_own_rooms = false;      // the own renderer draws the rooms (scene_own.h)
+bool g_own_rooms = false, g_own_figures = false;       // the own renderer draws the rooms, the characters (scene_own.h)
 
 struct Bridge {
     std::unique_ptr<ps2gpu::Gpu> gpu;
@@ -1424,7 +1424,7 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     t.renderer_key = b.next_texture++;
     t.bytes = bytes;
     b.renderer->UploadTexture(t.renderer_key, pixels->data(), image->width, u32(pixels->size() / image->width));
-    if (g_own_rooms && pixels == &made) {
+    if ((g_own_rooms || g_own_figures) && pixels == &made) {
         // (the own renderer's: each level by itself, not one under another in one image)
         std::vector<u32> apart;
         std::size_t row = 0;
@@ -1633,6 +1633,13 @@ void OwnMesh(Bridge& s, u64 key, const u32* quads, u32 quad_count, const u32* in
     if (scene_own::MeshOf(quads, quad_count, indices, index_count, &vertices, &facts))
         s.renderer->UploadSceneMesh(key, vertices.data(), vertices.size(), indices, index_count);
 }
+void OwnFigureMesh(Bridge& s, u64 key, const u32* quads, u32 quad_count, const u32* indices, u32 index_count) {
+    if (!g_own_figures) return;
+    static std::vector<ps2gpu::scene::FigureVertex> vertices;
+    scene_own::MeshFacts& facts = g_own_meshes[key];
+    if (scene_own::FigureMeshOf(quads, quad_count, indices, index_count, &vertices, &facts))
+        s.renderer->UploadSceneFigure(key, vertices.data(), vertices.size(), indices, index_count);
+}
 void OwnMeshGone(Bridge& s, u64 key) {
     const auto found = g_own_meshes.find(key);
     if (found == g_own_meshes.end()) return;
@@ -1640,16 +1647,35 @@ void OwnMeshGone(Bridge& s, u64 key) {
     g_own_meshes.erase(found);
 }
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
-bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, bool chosen) {
+bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count) {
     ps2gpu::scene::Draw draw;
     if (!scene_own::Wanted(FrameNumber())) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
-    if (mesh != g_own_meshes.end() && !chosen) why = scene_own::DrawOf(state, header, mesh->second, &draw);
+    if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count)) why = scene_own::DrawOf(state, header, mesh->second, &draw);
     scene_own::Count(why, state);
     if (why != ps2gpu::scene::Declined::kNo) return false;
     draw.mesh = key;
-    s.renderer->DrawScene(state, draw);
+    ps2gpu::scene::Extra extra;
+    extra.indices = indices, extra.index_count = index_count;
+    s.renderer->DrawScene(state, draw, extra);
+    return true;
+}
+/* A character's likewise; `indices`: the triangles chosen for this draw, or null - its mesh's. */
+bool OwnFigure(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, u32 quads, const u32* indices, u32 index_count) {
+    ps2gpu::scene::Draw draw;
+    ps2gpu::scene::FigureLight light;
+    ps2gpu::scene::Extra extra;
+    if (!scene_own::Wanted(FrameNumber())) return false;
+    const auto mesh = g_own_meshes.find(key);
+    auto why = ps2gpu::scene::Declined::kMesh;
+    if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count))
+        why = scene_own::FigureOf(state, header, quads, mesh->second, &draw, &light, &extra);
+    scene_own::Count(why, state);
+    if (why != ps2gpu::scene::Declined::kNo) return false;
+    draw.mesh = key;
+    extra.indices = indices, extra.index_count = index_count;
+    s.renderer->DrawScene(state, draw, extra);
     return true;
 }
 
@@ -1692,6 +1718,13 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
     const u32 misc = rw ? ps2host::rw_native::kRwMisc : 25;
     header[misc * 4 + 0] = float(n.ofx) - 16.0f * float(x_offset);
     header[misc * 4 + 1] = float(n.ofy) - 16.0f * float(y_offset);
+    // (the triangles chosen by the port, or the mesh's; those the GPU would judge are the other renderer's)
+    const bool chosen = indices || !(n.words[0] & scene::kPayloadMeshIndices);
+    if (g_own_figures && !rw && !(n.words[0] & scene::kPayloadJudged) && !(chosen && !indices) &&
+        OwnFigure(s, state, key, header.data(), quads, chosen ? n.words + 7 + quads * 4 : nullptr, chosen ? indices : 0)) {
+        ++g_draws;
+        return true;
+    }
     ps2gpu::GsRenderer::MeshCall mc;
     mc.program = rw ? ps2gpu::GsRenderer::kMeshRenderWare : ps2gpu::GsRenderer::kMeshCharacters;
     mc.header = header.data();
@@ -1759,9 +1792,13 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
     std::memcpy(header + ps2gpu::GsRenderer::kMeshRoomExt, n.words + 5 + 148, 48 * 4);
     ++g_draws;
     // (triangles across the guard band among them: all of the mesh, which the own renderer has the GPU cut)
-    if (g_own_rooms && OwnRoom(s, state, key, header, (n.words[0] & 8) && !(n.words[0] & scene::kPayloadClipped))) return true;
+    const bool whole = !(n.words[0] & 8) || (n.words[0] & scene::kPayloadClipped);
     u32 draw_count = 0;
-    if (const u32* draw = RoomDrawIndices(n.words, n.count, &draw_count)) {
+    const u32* const draw = RoomDrawIndices(n.words, n.count, &draw_count);
+    if (g_own_rooms && (whole || (draw && draw_count)) &&
+        OwnRoom(s, state, key, header, whole ? nullptr : draw, whole ? 0 : draw_count))
+        return true;
+    if (draw) {
         ps2gpu::GsRenderer::MeshCall mc;
         mc.program = ps2gpu::GsRenderer::kMeshRoom;
         mc.header = header;
@@ -3516,6 +3553,7 @@ bool OnNative(const gs::Gs::NativeCall& given) {
                 const u32 vertices = call.words[at], own = call.words[at + 1];
                 if (call.count >= at + 2 + vertices * 4 + own) {
                     s.renderer->UploadMesh(key, call.words + at + 2, vertices, call.words + at + 2 + vertices * 4, own);
+                    if (!(flags & 0x200)) OwnFigureMesh(s, key, call.words + at + 2, vertices, call.words + at + 2 + vertices * 4, own);
                     g_meshes.insert(key);
                 }
             }
@@ -3925,13 +3963,14 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     // and the native meshes again, from the CPU's copies (TheVerify's, kept for a declined draw).
     g_meshes.clear();
     g_own_meshes.clear();
-    if (g_own_rooms) g_own_rooms = b.renderer->StartScene();
+    if ((g_own_rooms || g_own_figures) && !b.renderer->StartScene()) g_own_rooms = g_own_figures = false;
     std::size_t meshes = 0;
     for (const auto& [key, m] : TheVerify().meshes) {
         if (key >> 63) {                // the characters': their vertices, four words a quadword, and the triangles of their own
             const auto own = TheVerify().indices.find(key);
             const bool has = own != TheVerify().indices.end() && !own->second.empty();
             b.renderer->UploadMesh(key, m.data(), m.size() / 4, has ? own->second.data() : nullptr, has ? own->second.size() : 0);
+            if (has) OwnFigureMesh(b, key, m.data(), u32(m.size() / 4), own->second.data(), u32(own->second.size()));
         } else {                        // the room's: quadwords, indices, then them
             if (m.size() < 2 || m.size() < 2 + std::size_t(m[0]) * 4 + m[1]) continue;
             b.renderer->UploadMesh(key, m.data() + 2, m[0], m.data() + 2 + std::size_t(m[0]) * 4, m[1]);
@@ -4372,8 +4411,10 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         // Files' pictures as recorded with them; PC SETTINGS' NATIVE RENDERER, PS2HOST_NATIVE_DRAW=0 off.
         g_meshes_drawn = bridge.renderer->DrawsMeshes();
         g_enhanced_drawn = bridge.renderer->DrawsEnhancedMeshes();
-        g_own_rooms = scene_own::Asked(scene_own::kRooms) && bridge.renderer->StartScene();
-        if (g_own_rooms) std::fprintf(stderr, "[own renderer] rooms and props (PS2HOST_OWN_RENDERER)\n");
+        g_own_rooms = scene_own::Asked(scene_own::kRooms), g_own_figures = scene_own::Asked(scene_own::kFigures);
+        if ((g_own_rooms || g_own_figures) && !bridge.renderer->StartScene()) g_own_rooms = g_own_figures = false;
+        if (g_own_rooms || g_own_figures)
+            std::fprintf(stderr, "[own renderer]%s%s (PS2HOST_OWN_RENDERER)\n", g_own_rooms ? " rooms and props" : "", g_own_figures ? " figures" : "");
         ApplyNativeRendererSetting();
         ApplyGraphicsEnhancements();
     }

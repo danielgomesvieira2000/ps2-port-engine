@@ -5,6 +5,11 @@
 #include "world_holes_frag.h"
 #include "world_detail_frag.h"
 #include "world_holes_detail_frag.h"
+#include "figure_vert.h"
+#include "figure_frag.h"
+#include "figure_holes_frag.h"
+#include "figure_detail_frag.h"
+#include "figure_holes_detail_frag.h"
 #include "world_noclip_vert.h"
 #include "world_noclip_frag.h"
 #include "world_noclip_holes_frag.h"
@@ -23,7 +28,7 @@ std::atomic<std::size_t> g_scene_pipelines_made{0}, g_scene_pipelines_asked{0};
 namespace scene {
 const char* WhyDeclined(Declined why) {
     static const char* const kNames[] = {"drawn", "its mesh", "its target", "its blend", "channels kept", "its image", "its filter",
-                                         "its alpha test", "its place"};
+                                         "its alpha test", "its place", "its bones"};
     static_assert(sizeof kNames / sizeof kNames[0] == std::size_t(Declined::kCount));
     return kNames[std::size_t(why)];
 }
@@ -94,12 +99,19 @@ bool SceneRenderer::Init(gfx::PipelineCache cache, gfx::Set blank) {
         pixel_[2] = shader(spirv_world_noclip_detail_frag, sizeof spirv_world_noclip_detail_frag);
         pixel_[3] = shader(spirv_world_noclip_holes_detail_frag, sizeof spirv_world_noclip_holes_detail_frag);
     }
+    figure_vertex_ = shader(spirv_figure_vert, sizeof spirv_figure_vert);
+    figure_pixel_[0] = shader(spirv_figure_frag, sizeof spirv_figure_frag);
+    figure_pixel_[1] = shader(spirv_figure_holes_frag, sizeof spirv_figure_holes_frag);
+    figure_pixel_[2] = shader(spirv_figure_detail_frag, sizeof spirv_figure_detail_frag);
+    figure_pixel_[3] = shader(spirv_figure_holes_detail_frag, sizeof spirv_figure_holes_detail_frag);
+    if (!figure_vertex_ || !figure_pixel_[0] || !figure_pixel_[1] || !figure_pixel_[2] || !figure_pixel_[3]) return false;
     if (!vertex_ || !pixel_[0] || !pixel_[1] || !pixel_[2] || !pixel_[3]) return false;
-    const gfx::SetLayoutEntry entries[2] = {
+    const gfx::SetLayoutEntry entries[3] = {
         {0, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage},
-        {1, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage}};
-    records_layout_ = g_.MakeSetLayout(entries, 2);
-    const gfx::SetPoolSize size{gfx::Binding::kStorageBuffer, 2 * 256};
+        {1, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage},
+        {2, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage}};
+    records_layout_ = g_.MakeSetLayout(entries, 3);
+    const gfx::SetPoolSize size{gfx::Binding::kStorageBuffer, 3 * 256};
     pool_ = g_.MakeSetPool(256, &size, 1, false);
     const gfx::SetLayout layouts[3] = {images_, images_, records_layout_};
     layout_ = g_.MakePipelineLayout(layouts, 3, nullptr, 0);
@@ -122,30 +134,39 @@ SceneRenderer::~SceneRenderer() {
     for (auto& [key, made] : pipelines_) g_.Destroy(made.pipeline);
     for (Block* b : blocks_) g_.Destroy(b->buffer), delete b;
     for (Ring& ring : rings_)
-        for (Chunk& c : ring.chunks) g_.Destroy(c.things), g_.Destroy(c.draws);
+        for (Chunk& c : ring.chunks) g_.Destroy(c.things), g_.Destroy(c.draws), g_.Destroy(c.rows), g_.Destroy(c.lists);
     g_.Destroy(numbers_);
     g_.Destroy(pool_);
     g_.Destroy(layout_);
     g_.Destroy(records_layout_);
     g_.Destroy(vertex_);
     for (gfx::Shader s : pixel_) g_.Destroy(s);
+    g_.Destroy(figure_vertex_);
+    for (gfx::Shader s : figure_pixel_) g_.Destroy(s);
 }
 
 // -------------------------------------------------------------- pipelines
 
 gfx::Pipeline SceneRenderer::Make(std::uint32_t key, std::uint32_t samples) {
-    const gfx::VertexBuffer buffers[2] = {{0, sizeof(scene::Vertex)}, {1, 4, true}};
+    const bool figure = (key & kFigure) != 0;
+    const gfx::VertexBuffer buffers[2] = {{0, std::uint32_t(figure ? sizeof(scene::FigureVertex) : sizeof(scene::Vertex))}, {1, 4, true}};
     const gfx::VertexField fields[5] = {{0, 0, gfx::Format::kRgb32Float, 0},
                                         {1, 0, gfx::Format::kRgb32Float, 12},
                                         {2, 0, gfx::Format::kRgba8, 24},
                                         {3, 0, gfx::Format::kRg32Float, 28},
                                         {4, 1, gfx::Format::kR32Uint, 0}};
+    const gfx::VertexField figure_fields[6] = {{0, 0, gfx::Format::kRgb32Float, 0},
+                                               {1, 0, gfx::Format::kRgb32Float, 12},
+                                               {2, 0, gfx::Format::kRgba32Float, 32},
+                                               {3, 0, gfx::Format::kRg32Float, 24},
+                                               {4, 1, gfx::Format::kR32Uint, 0},
+                                               {5, 0, gfx::Format::kR32Uint, 48}};
     gfx::GraphicsDesc d;
-    d.vertex = vertex_;
-    d.fragment = pixel_[(key & kHoles ? 1 : 0) | (key & kDetail ? 2 : 0)];
+    d.vertex = figure ? figure_vertex_ : vertex_;
+    d.fragment = (figure ? figure_pixel_ : pixel_)[(key & kHoles ? 1 : 0) | (key & kDetail ? 2 : 0)];
     d.layout = layout_;
     d.vertex_buffers = buffers, d.vertex_buffer_count = 2;
-    d.vertex_fields = fields, d.vertex_field_count = 5;
+    d.vertex_fields = figure ? figure_fields : fields, d.vertex_field_count = figure ? 6 : 5;
     d.samples = samples;
     d.blend = BlendOf(scene::Blend(key & 7));
     d.depth_test = true, d.depth_write = true, d.depth_compare = gfx::Compare::kGreaterOrEqual;
@@ -192,10 +213,11 @@ void SceneRenderer::Ask(std::uint32_t key, bool waited) {
 void SceneRenderer::AskAll() {
     {
         std::lock_guard<std::mutex> hold(lock_);
-        for (const std::uint32_t detail : {0u, kDetail})
+        for (const std::uint32_t figure : {0u, kFigure})
+          for (const std::uint32_t detail : {0u, kDetail})
             for (std::uint32_t blend = 0; blend < std::uint32_t(scene::Blend::kCount); ++blend)
                 for (const std::uint32_t holes : {0u, kHoles}) {
-                    const std::uint32_t key = blend | holes | detail | (samples_ > 1 ? kSamples : 0u);
+                    const std::uint32_t key = blend | holes | detail | figure | (samples_ > 1 ? kSamples : 0u);
                     if (!g_.caps().states_in_pipelines) Ask(key, !detail);
                     else
                         for (const std::uint32_t write : {0u, kDepthWrites})
@@ -251,8 +273,19 @@ gfx::Pipeline SceneRenderer::PipelineFor(std::uint32_t key) {
 
 void SceneRenderer::UploadMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
                                std::size_t index_count) {
+    std::uint32_t least = 255;
+    for (std::size_t i = 0; i < index_count; ++i) least = std::min<std::uint32_t>(least, vertices[indices[i]].colour[3]);
+    Hold(key, vertices, count, sizeof *vertices, indices, index_count, least, false);
+}
+
+void SceneRenderer::UploadMesh(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
+                               std::size_t index_count) {
+    Hold(key, vertices, count, sizeof *vertices, indices, index_count, 1, true);        // (its alpha is the draw's)
+}
+
+void SceneRenderer::Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
+                         std::size_t index_count, std::uint32_t least_alpha, bool figure) {
     if (!count || !index_count || meshes_.count(key)) return;
-    const std::uint64_t stride = sizeof(scene::Vertex);
     const std::uint64_t vertex_bytes = count * stride, index_bytes = index_count * 4, most = vertex_bytes + index_bytes + stride + 4;
     Block* block = blocks_.empty() ? nullptr : blocks_.back();
     if (!block || block->used + most > block->size) {
@@ -277,8 +310,7 @@ void SceneRenderer::UploadMesh(std::uint64_t key, const scene::Vertex* vertices,
     std::memcpy(block->mapped + vertex_at, vertices, vertex_bytes);
     std::memcpy(block->mapped + index_at, indices, index_bytes);
     g_.HostWrote(block->buffer, vertex_at, index_at + index_bytes - vertex_at);
-    mesh.least_alpha = 255;
-    for (std::size_t i = 0; i < index_count; ++i) mesh.least_alpha = std::min<std::uint32_t>(mesh.least_alpha, vertices[indices[i]].colour[3]);
+    mesh.least_alpha = least_alpha, mesh.figure = figure;
     block->used = index_at + index_bytes;
     ++block->live;
     meshes_.emplace(key, mesh);
@@ -299,9 +331,11 @@ void SceneRenderer::ReleaseMesh(std::uint64_t key) {
 
 // ------------------------------------------------------------------ draws
 
-void SceneRenderer::Add(const scene::Draw& draw, const Images& images, float picture_width, float picture_height) {
+void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height) {
     auto found = meshes_.find(draw.mesh);
     if (found == meshes_.end()) return;
+    if (found->second.figure && (!extra.light || !extra.bones || extra.bone_rows + kLightRows > kRows)) return;
+    if (extra.index_count > kIndices) return;
     const scene::Thing& t = draw.thing;
     const scene::Material& m = draw.material;
     if (things_.empty() || picture_width != last_picture_[0] || picture_height != last_picture_[1] ||
@@ -344,38 +378,61 @@ void SceneRenderer::Add(const scene::Draw& draw, const Images& images, float pic
     d.image[0] = float(images.width), d.image[1] = float(images.height);
     d.image[2] = 1.0f / d.image[0], d.image[3] = 1.0f / d.image[1];
     d.unit[0] = 255.0f * draw.colour_unit, d.unit[1] = 255.0f * draw.alpha_unit;
+    if (mesh.figure) {
+        const std::size_t at = rows_.size(), n = (std::size_t(kLightRows) + extra.bone_rows) * 4;
+        rows_.resize(at + n);
+        float* to = rows_.data() + at;
+        for (int i = 0; i < 3; ++i, to += 12) {
+            std::memcpy(to, extra.light->from[i], 12), to[3] = extra.light->reach[i];
+            std::memcpy(to + 4, extra.light->angle[i], 12), to[7] = 0.0f;
+            std::memcpy(to + 8, extra.light->around[i], 12), to[11] = 0.0f;
+        }
+        std::memcpy(to, extra.bones, std::size_t(extra.bone_rows) * 16);
+        // (a figure's meshes stand by the same bones: once)
+        if (at - std::size_t(rows_begin_) * 4 == n && std::memcmp(rows_.data() + std::size_t(rows_begin_) * 4, rows_.data() + at, n * 4) == 0)
+            rows_.resize(at);
+        else
+            rows_begin_ = std::uint32_t(at / 4);
+        d.light = rows_begin_, d.bones = rows_begin_ + kLightRows - draw.first_bone;
+    }
     records_.push_back(d);
-    std::uint32_t key = std::uint32_t(m.blend) | (holes ? kHoles : 0u) | (images.detail ? kDetail : 0u);
-    draws_.push_back({&mesh, images.image ? images.image : blank_, images.detail ? images.detail : blank_, key, m.depth, m.depth_write});
+    const std::uint32_t list = std::uint32_t(lists_.size());
+    if (extra.indices) lists_.insert(lists_.end(), extra.indices, extra.indices + extra.index_count);
+    std::uint32_t key = std::uint32_t(m.blend) | (holes ? kHoles : 0u) | (images.detail ? kDetail : 0u) | (mesh.figure ? kFigure : 0u);
+    draws_.push_back({&mesh, images.image ? images.image : blank_, images.detail ? images.detail : blank_, key, m.depth, m.depth_write,
+                      rows_begin_, std::uint32_t(rows_.size() / 4), list, std::uint32_t(lists_.size())});
 }
 
-SceneRenderer::Chunk* SceneRenderer::Room(std::uint32_t things, std::uint32_t draws, std::uint32_t* first_thing,
-                                          std::uint32_t* first_draw) {
+SceneRenderer::Chunk* SceneRenderer::Room(const Lot& lot, Lot* first) {
     Ring& ring = rings_[g_.slot()];
     if (!ring.reset_pending) {
         ring.reset_pending = true;
-        g_.AfterSubmit([&ring] { ring.chunk = 0, ring.things = ring.draws = 0, ring.reset_pending = false; });
+        g_.AfterSubmit([&ring] { ring.chunk = 0, ring.things = ring.draws = ring.rows = ring.indices = 0, ring.reset_pending = false; });
     }
-    if (ring.chunk < ring.chunks.size() && (ring.things + things > kThings || ring.draws + draws > kDraws))
-        ++ring.chunk, ring.things = ring.draws = 0;
+    if (ring.chunk < ring.chunks.size() && (ring.things + lot.things > kThings || ring.draws + lot.draws > kDraws ||
+                                            ring.rows + lot.rows > kRows || ring.indices + lot.indices > kIndices))
+        ++ring.chunk, ring.things = ring.draws = ring.rows = ring.indices = 0;
     if (ring.chunk == ring.chunks.size()) {
         Chunk c;
-        void *a = nullptr, *b = nullptr;
+        void *a = nullptr, *b = nullptr, *r = nullptr, *l = nullptr;
         c.things = g_.MakeBuffer(kThings * sizeof(ThingRecord), gfx::kUseStorage, gfx::Memory::kHost, &a);
         c.draws = g_.MakeBuffer(kDraws * sizeof(DrawRecord), gfx::kUseStorage, gfx::Memory::kHost, &b);
-        c.set = a && b ? g_.MakeSet(pool_, records_layout_) : nullptr;
+        c.rows = g_.MakeBuffer(kRows * 16, gfx::kUseStorage, gfx::Memory::kHost, &r);
+        c.lists = g_.MakeBuffer(kIndices * 4, gfx::kUseIndices, gfx::Memory::kHost, &l);
+        c.set = a && b && r && l ? g_.MakeSet(pool_, records_layout_) : nullptr;
         if (!c.set) {
-            g_.Destroy(c.things), g_.Destroy(c.draws);
+            g_.Destroy(c.things), g_.Destroy(c.draws), g_.Destroy(c.rows), g_.Destroy(c.lists);
             return nullptr;
         }
         c.things_at = static_cast<std::uint8_t*>(a), c.draws_at = static_cast<std::uint8_t*>(b);
-        const gfx::SetWrite writes[2] = {gfx::SetWrite::Data(0, c.things), gfx::SetWrite::Data(1, c.draws)};
-        g_.WriteSet(c.set, writes, 2);
+        c.rows_at = static_cast<std::uint8_t*>(r), c.lists_at = static_cast<std::uint8_t*>(l);
+        const gfx::SetWrite writes[3] = {gfx::SetWrite::Data(0, c.things), gfx::SetWrite::Data(1, c.draws), gfx::SetWrite::Data(2, c.rows)};
+        g_.WriteSet(c.set, writes, 3);
         ring.chunks.push_back(c);
-        ring.things = ring.draws = 0;
+        ring.things = ring.draws = ring.rows = ring.indices = 0;
     }
-    *first_thing = ring.things, *first_draw = ring.draws;
-    ring.things += things, ring.draws += draws;
+    *first = {ring.things, ring.draws, ring.rows, ring.indices};
+    ring.things += lot.things, ring.draws += lot.draws, ring.rows += lot.rows, ring.indices += lot.indices;
     return &ring.chunks[ring.chunk];
 }
 
@@ -383,7 +440,7 @@ std::size_t SceneRenderer::Record(gfx::Commands* cmd, std::uint32_t samples, boo
     const bool baked = g_.caps().states_in_pipelines;
     gfx::Pipeline pipeline = nullptr;
     gfx::Set image = nullptr, detail = nullptr;
-    gfx::Buffer meshes = nullptr;
+    gfx::Buffer meshes = nullptr, indices = nullptr;
     int test = -1, write = -1;
     std::size_t drawn = 0;
     if (!baked) {
@@ -392,12 +449,27 @@ std::size_t SceneRenderer::Record(gfx::Commands* cmd, std::uint32_t samples, boo
     }
     for (std::size_t at = 0; at < draws_.size();) {
         // (as many as a chunk holds: a picture's are one or two such lots)
-        const std::size_t n = std::min<std::size_t>(draws_.size() - at, kThings);
+        std::size_t n = std::min<std::size_t>(draws_.size() - at, kThings);
+        const std::uint32_t low_row = draws_[at].rows, low_index = draws_[at].list;
+        while (n > 1 && (draws_[at + n - 1].rows_end - low_row > kRows || draws_[at + n - 1].list_end - low_index > kIndices)) n -= n / 2;
         const std::uint32_t low = records_[at].thing, things = records_[at + n - 1].thing + 1 - low;
-        std::uint32_t first_thing = 0, first_draw = 0;
-        Chunk* chunk = Room(things, std::uint32_t(n), &first_thing, &first_draw);
+        const std::uint32_t rows = draws_[at + n - 1].rows_end - low_row, listed = draws_[at + n - 1].list_end - low_index;
+        Lot first;
+        Chunk* chunk = Room({things, std::uint32_t(n), rows, listed}, &first);
         if (!chunk) break;
-        for (std::size_t i = at; i < at + n; ++i) records_[i].thing += first_thing - low;
+        const std::uint32_t first_thing = first.things, first_draw = first.draws;
+        for (std::size_t i = at; i < at + n; ++i) {
+            records_[i].thing += first_thing - low;
+            if (draws_[i].mesh->figure) records_[i].light += first.rows - low_row, records_[i].bones += first.rows - low_row;
+        }
+        if (rows) {
+            std::memcpy(chunk->rows_at + std::size_t(first.rows) * 16, rows_.data() + std::size_t(low_row) * 4, std::size_t(rows) * 16);
+            g_.HostWrote(chunk->rows, first.rows * 16, rows * 16);
+        }
+        if (listed) {
+            std::memcpy(chunk->lists_at + std::size_t(first.indices) * 4, lists_.data() + low_index, std::size_t(listed) * 4);
+            g_.HostWrote(chunk->lists, first.indices * 4, listed * 4);
+        }
         std::memcpy(chunk->things_at + first_thing * sizeof(ThingRecord), &things_[low], things * sizeof(ThingRecord));
         std::memcpy(chunk->draws_at + first_draw * sizeof(DrawRecord), &records_[at], n * sizeof(DrawRecord));
         g_.HostWrote(chunk->things, first_thing * sizeof(ThingRecord), things * sizeof(ThingRecord));
@@ -429,9 +501,12 @@ std::size_t SceneRenderer::Record(gfx::Commands* cmd, std::uint32_t samples, boo
                 const gfx::Buffer buffers[2] = {meshes, numbers_};
                 const std::uint64_t offsets[2] = {0, 0};
                 cmd->BindVertexBuffers(2, buffers, offsets, nullptr);
-                cmd->BindIndices(meshes, 0);
             }
-            cmd->DrawIndexed(d.mesh->count, d.mesh->first, d.mesh->base, 1, first_draw + std::uint32_t(i));
+            const std::uint32_t own = d.list_end - d.list;
+            const gfx::Buffer from = own ? chunk->lists : meshes;
+            if (from != indices) cmd->BindIndices(indices = from, 0);
+            cmd->DrawIndexed(own ? own : d.mesh->count, own ? first.indices + d.list - low_index : d.mesh->first, d.mesh->base, 1,
+                             first_draw + std::uint32_t(i));
             ++drawn;
         }
         at += n;
