@@ -272,6 +272,8 @@ struct Cached {
     u64 bytes = 0;                  // its image's on the GPU (every level), for the cache's budget
 };
 
+bool g_own_rooms = false;      // the own renderer draws the rooms (scene_own.h)
+
 struct Bridge {
     std::unique_ptr<ps2gpu::Gpu> gpu;
     std::unique_ptr<ps2gpu::GsRenderer> renderer;
@@ -1622,8 +1624,7 @@ const scene::Material* g_2d_material = nullptr;     // a 2D packet's own (Draw2D
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
 bool g_enhanced_drawn = false;          // ...and their enhanced draws (DrawsEnhancedMeshes)
 std::unordered_set<u64> g_meshes;       // the meshes the renderer holds (UploadMesh), by key
-/* The own renderer's (scene_own.h): whether it draws the rooms, and the meshes known to it or known not to be its own. */
-bool g_own_rooms = false;
+/* The own renderer's meshes (scene_own.h): those known to it, or known not to be its own. */
 std::unordered_map<u64, scene_own::MeshFacts> g_own_meshes;
 void OwnMesh(Bridge& s, u64 key, const u32* quads, u32 quad_count, const u32* indices, u32 index_count) {
     if (!g_own_rooms) return;
@@ -1641,6 +1642,7 @@ void OwnMeshGone(Bridge& s, u64 key) {
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, bool chosen) {
     ps2gpu::scene::Draw draw;
+    if (!scene_own::Wanted(FrameNumber())) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
     if (mesh != g_own_meshes.end() && !chosen) why = scene_own::DrawOf(state, header, mesh->second, &draw);
