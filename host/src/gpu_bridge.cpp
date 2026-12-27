@@ -4091,7 +4091,7 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
    scripted run (no PC settings): it draws the game's own textures. */
 std::vector<std::string> g_texture_folders;          // SetTextureFolders'
 
-void OpenTexturePack() {
+std::vector<std::string> TextureFolders() {
     namespace fs = std::filesystem;
     std::string dir = std::getenv("PS2HOST_TEXTURE_PACK") ? std::getenv("PS2HOST_TEXTURE_PACK") : "";
     if (dir.empty() && !SettingsPath().empty()) {
@@ -4102,6 +4102,22 @@ void OpenTexturePack() {
     std::vector<std::string> all;
     if (!dir.empty()) all.push_back(dir);
     all.insert(all.end(), g_texture_folders.begin(), g_texture_folders.end());
+    return all;
+}
+
+/* Whether there are textures of a pack or of the port's for this start. */
+bool TexturesThere() {
+    if (texture_pack::Count()) return true;
+    for (const std::string& folder : TextureFolders()) {
+        std::error_code error;
+        const std::filesystem::directory_iterator at(std::filesystem::u8path(folder), error);
+        if (!error && at != std::filesystem::directory_iterator()) return true;
+    }
+    return false;
+}
+
+void OpenTexturePack() {
+    const std::vector<std::string> all = TextureFolders();
     if (all.empty() && !texture_pack::Count()) return;
     texture_pack::SetEnabled(SettingOn("texture_pack", true));
     texture_pack::SetBlockCompression(g_bridge->renderer->BlockCompression());
@@ -4202,6 +4218,8 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         device = bridge.gpu.get();
     }
     ps2gpu::SetPipelineHints(g_pipeline_hints.data(), g_pipeline_hints.size());
+    ps2gpu::SetPipelineHintsFor(WantedScale(WindowDisplay()), true, SettingOn("texture_pack", true) && TexturesThere());
+    ApplyGraphicsEnhancements();            // (MSAA's pipelines are among those the start waits for)
     // The renderer's thread named, for --frame-times' CPU of each thread (the
     // sampler's own start names it too: --sample-renderer).
     if (!SampleRendererThread()) ps2gpu::SetRendererThreadStart([] { NoteRendererThread(); });

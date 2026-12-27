@@ -4,11 +4,13 @@
 
        ps2gpu_warm <folder>
 
-   A cold driver: the folder without gpu_pipeline_cache.bin, and the driver's
+   PS2HOST_RENDERER=d3d11: on Direct3D 11. A cold driver: the folder without gpu_pipeline_cache.bin, and the driver's
    own shader cache emptied or turned off. No window. */
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -20,7 +22,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::string error;
-    auto gpu = ps2gpu::CreateGpu(&error);
+    const char* api = std::getenv("PS2HOST_RENDERER");
+    auto gpu = api && std::strcmp(api, "d3d11") == 0 ? ps2gpu::CreateD3D11Gpu(&error) : ps2gpu::CreateGpu(&error);
     if (!gpu) {
         std::printf("no GPU: %s\n", error.c_str());
         return 1;

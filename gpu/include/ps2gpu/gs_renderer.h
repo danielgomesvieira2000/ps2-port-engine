@@ -526,6 +526,10 @@ void SetPipelineCacheDir(const std::string& dir);
    are - a player's first run then makes none in the middle of a race. Keys
    of an older engine are only made in vain. Set before CreateGsRenderer. */
 void SetPipelineHints(const std::uint32_t* keys, std::size_t count);
+/* What this start draws with: the internal scale, native meshes enhanced or not, a texture pack (the hints' textured
+   draws then with its textures too). The hints for it are made first and
+   counted by PipelineWarmProgress; the rest after them, unwaited for. Set before CreateGsRenderer. */
+void SetPipelineHintsFor(std::uint32_t scale, bool enhanced, bool replaced);
 /* The start's pipelines (the last runs', the hints) being made: true while
    some are still to come, with how many are made of how many. */
 bool PipelineWarmProgress(std::size_t* made, std::size_t* total);

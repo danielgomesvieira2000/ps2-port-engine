@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -500,6 +502,10 @@ constexpr std::uint32_t kMeshRenderWareKey = kMeshVertices | kMeshCharactersKey;
 // A key's bits that pick its vertex stage (and its samples): kept in a stand-in's key.
 constexpr std::uint32_t kMeshKeys = kMeshVertices | kMeshCharactersKey | kMeshEnhancedKey | kMsaaKey;
 // The bits of a key that pick its shaders (modules, features): VulkanGsRenderer::ShaderGroup.
+constexpr std::uint32_t kFeatureKeys = kFeatureBits << kFeatureShift;
+// The first pipeline made (Init), which says whether the device makes any: the plainest there is. (The whole shader's
+// took an integrated GPU seconds, and nothing is drawn with it now but PS2HOST_GPU_UBERSHADER's.)
+constexpr std::uint32_t kFirstKey = kFeatureKeys;
 constexpr std::uint32_t kShaderGroupBits = kShaderBlend | (kFeatureBits << kFeatureShift) | kMeshKeys;
 
 /* A start's list in the order the workers best take it: a pipeline of each
@@ -511,6 +517,54 @@ static void FirstOfEachGroup(std::vector<Id>& ids) {
         return seen.insert(std::uint32_t(id) & kShaderGroupBits).second;
     });
 }
+
+namespace {
+// WarmPipelines' progress (PipelineWarmProgress): asked, and made by the workers.
+std::atomic<std::size_t> g_warm_total{0}, g_warm_made{0};
+std::vector<std::uint32_t> g_pipeline_hints;    // SetPipelineHints
+std::uint32_t g_hint_scale = 1;                 // SetPipelineHintsFor
+bool g_hint_enhanced = true, g_hint_replaced = false;
+constexpr std::uint32_t kNotReplaced = 2u << kFeatureShift, kNotTextured = 1u << kFeatureShift;    // (keys' features: inverted)
+/* Whether this start draws with a key of the list from its beginning: its scale's (Features' kFine and kSnap are a
+   larger scale's), its meshes' way. The others are for a setting changed later, or a page's own pictures (kReplaced:
+   without a texture pack the collection's alone, and slow to make). */
+bool HintNow(std::uint32_t key) {
+    constexpr std::uint32_t kLarger = (32u | 64u) << kFeatureShift;             // (inverted: set is left out)
+    if ((key & (kMeshVertices | kMeshCharactersKey)) && bool(key & kMeshEnhancedKey) != g_hint_enhanced) return false;
+    if (!g_hint_replaced && !(key & kNotReplaced)) return false;
+    if (g_hint_scale == 1) return (key & kLarger) == kLarger;
+    return (key & kLarger) != kLarger ||
+           std::none_of(g_pipeline_hints.begin(), g_pipeline_hints.end(), [&](std::uint32_t other) {
+               return other != key && (other | kLarger) == key;
+           });
+}
+/* For each of a list's shader kinds (vertex stage, blending in the shader) a key with every feature its draws have. */
+std::vector<std::uint32_t> Covers(const std::vector<std::uint32_t>& keys) {
+    std::map<std::uint32_t, std::uint32_t> kinds;           // (features inverted: what all of them leave out)
+    for (std::uint32_t key : keys) {
+        if ((key >> 13 & 3u) || (key & kMsaaKey)) continue;
+        const std::uint32_t features = key & kFeatureKeys;
+        auto [at, first] = kinds.emplace(key & (kMeshKeys | kShaderBlend), features);
+        if (!first) at->second &= features;
+    }
+    std::vector<std::uint32_t> covers;
+    for (const auto& [kind, features] : kinds)
+        if (features) covers.push_back(kind | features);
+    return covers;
+}
+/* The game's list, for this start: the keys it draws with now, and those after them - for each vertex stage one shader
+   that does all its draws there may ask, what a kind of draw the list does not have is drawn with until its own is made
+   (StandIn); then the keys for another scale or a setting changed (HintNow). */
+void SortHints(std::vector<std::uint32_t>* now, std::vector<std::uint32_t>* later) {
+    for (std::uint32_t key : g_pipeline_hints)
+        if (key & kFeatureKeys) (HintNow(key) ? now : later)->push_back(key);
+    if (g_hint_replaced)
+        for (std::size_t i = 0, n = now->size(); i < n; ++i)
+            if (!((*now)[i] & kNotTextured)) now->push_back((*now)[i] & ~kNotReplaced);
+    const std::vector<std::uint32_t> covers = Covers(*now);
+    later->insert(later->begin(), covers.begin(), covers.end());
+}
+}  // namespace
 
 /* The pipeline a state needs: blending and its operands, and the write mask
    (bits 9-12, inverted so that 0 is the plain pipeline); bit 15 the blend
@@ -944,7 +998,7 @@ private:
     std::uint32_t msaa_samples_ = 1, msaa_asked_ = 1;
     bool Twins(Image& t, Image& depth);
     void ExpandTwins(gfx::Commands* cmd, Image& t, Image& depth);
-    void ApplyMsaa();
+    void ApplyMsaa(bool starting = false);
     gfx::Pipeline msaa_expand_[3] = {};        // colour and depth, colour alone, depth alone
     gfx::PipelineLayout msaa_expand_layout_ = nullptr;
     gfx::SetLayout msaa_set_layout_ = nullptr;
@@ -1152,9 +1206,12 @@ private:
     }
     std::unordered_set<std::uint32_t> groups_busy_;     // (pipeline_lock_'s)
     gfx::Pipeline MakeGrouped(std::uint64_t id);
+    gfx::Pipeline StandIn(std::uint64_t id);
+    bool states_compile_ = false;       // (a pipeline of made shaders with other states was slow to make too)
+    std::unordered_map<std::uint64_t, gfx::Pipeline> stand_ins_;       // (StandIn's, until the worker's next come)
     gfx::Pipeline MakePipeline(std::uint32_t key, std::uint32_t baked = kDynamicStates);
     void AskWorker(std::uint64_t id, bool soon);
-    std::size_t warm_left_ = 0;         // WarmPipelines' still to come
+    std::unordered_set<std::uint64_t> warm_waited_;     // WarmPipelines' still to come, that the start waits for (pipeline_lock_'s)
     std::chrono::steady_clock::time_point warm_began_{};
     void KeepPipeline(std::uint32_t key, gfx::Pipeline pipeline, double ms);
     void TakeMadePipelines();
@@ -1519,7 +1576,7 @@ bool VulkanGsRenderer::MakeMsaaExpand() {
 
 /* The player's MSAA (GpuMsaa) taken, at a frame's end: the samples the device has (at most), the twins and
    multisampled pipelines of the samples before let go - the images hold the picture (each pass resolved). */
-void VulkanGsRenderer::ApplyMsaa() {
+void VulkanGsRenderer::ApplyMsaa(bool starting) {
     msaa_asked_ = GpuMsaa();
     std::uint32_t want = msaa_asked_;
     if (defer_passes_) want = 1;
@@ -1561,6 +1618,7 @@ void VulkanGsRenderer::ApplyMsaa() {
     }
     last_pipeline_key_ = ~0u;
     last_baked_key_ = ~0ull;
+    stand_ins_.clear();
     drawn_ = DrawState{};
     open_target_ = open_depth_ = nullptr;
     open_msaa_ = false;
@@ -1575,9 +1633,23 @@ void VulkanGsRenderer::ApplyMsaa() {
     // first time it is drawn, in the middle of the game.
     if (msaa_samples_ > 1 && async_pipelines_) {
         std::vector<std::uint32_t> keys;
+        const auto ask = [&](std::uint32_t key) {
+            if (!pipelines_.count(key) && pipelines_asked_.insert(key).second) keys.push_back(key);
+        };
         for (std::uint32_t key : known_keys_)
-            if ((key & kMsaaKey) && !pipelines_.count(key) && pipelines_asked_.insert(key).second) keys.push_back(key);
+            if (key & kMsaaKey) ask(key);
+        std::vector<std::uint32_t> now, later;
+        SortHints(&now, &later);
+        for (std::uint32_t key : now) ask(key | kMsaaKey);
         FirstOfEachGroup(keys);
+        if (starting && !keys.empty()) {        // (the start waits for these too: PipelineWarmProgress)
+            std::lock_guard<std::mutex> hold(pipeline_lock_);
+            for (std::uint32_t key : keys) g_warm_total += warm_waited_.insert(key).second;
+        }
+        // (before what is still to come of the start's list: those not waited for among it)
+        for (auto at = keys.rbegin(); at != keys.rend(); ++at) AskWorker(*at, true);
+        keys.clear();
+        for (std::uint32_t key : later) ask(key | kMsaaKey);
         for (std::uint32_t key : keys) AskWorker(key, false);
     }
 }
@@ -1770,8 +1842,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
                                     {gfx::kFragmentStage, kFragmentOffset, sizeof(FragmentParams)}};
     layout_ = g_.MakePipelineLayout(set_layouts, 4, push, 2);
     // The last runs' pipelines asked of the workers first: made while this
-    // thread makes the whole shader's (on a cold driver the slowest of all,
-    // half a minute) and the rest below, not after them.
+    // thread makes the rest below, not after them.
     WarmPipelines();
     const auto init_began = std::chrono::steady_clock::now();
     static const bool init_log = std::getenv("PS2HOST_PIPELINE_LOG") != nullptr;
@@ -1780,7 +1851,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
             std::fprintf(stderr, "[gpu] start: %s after %.0f ms\n", what,
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - init_began).count());
     };
-    if (!(g_.caps().states_in_pipelines ? BakedPipelineFor(0, 0) : PipelineFor(0)) || (init_step("the first pipeline"), !MakeDatePipeline())) {
+    if (!(g_.caps().states_in_pipelines ? BakedPipelineFor(kFirstKey, 0) : PipelineFor(kFirstKey)) || (init_step("the first pipeline"), !MakeDatePipeline())) {
         if (error) *error = "the GS's pipelines were not made";
         return false;
     }
@@ -1801,6 +1872,7 @@ bool VulkanGsRenderer::Init(std::string* error) {
     init_step("DATE's");
     if (!InitMemory(error)) return false;
     init_step("the memory's (compute)");
+    if (GpuMsaa() > 1) ApplyMsaa(true);         // (the player's already: before the first picture)
     return true;
 }
 
@@ -1860,13 +1932,20 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
         // direction and scale constants (swizzle.comp's specialisation) so
         // the driver drops the branches the rest take. One that fails to
         // build leaves that transfer to the general pipeline.
-        for (std::uint32_t f = 0; f < 4; ++f)
-            for (std::uint32_t direction = 0; direction < 2; ++direction)
-                for (std::uint32_t scale = 1; scale <= 4; ++scale) {
-                    const std::uint32_t values[] = {kSpecialisedFormats[f], direction, scale, 0};
-                    swizzle_image_specialised_[f][direction][scale - 1] =
-                        g_.MakeComputePipeline(swizzle_image_, swizzle_image_layout_, cache_, values, 4);
-                }
+        // Side by side: an integrated GPU's cold driver takes a tenth of a second for each.
+        std::atomic<std::uint32_t> next{0};
+        const auto make = [&] {
+            for (std::uint32_t i; (i = next.fetch_add(1)) < 32;) {
+                const std::uint32_t f = i & 3, direction = i >> 2 & 1, scale = (i >> 3) + 1;
+                const std::uint32_t values[] = {kSpecialisedFormats[f], direction, scale, 0};
+                swizzle_image_specialised_[f][direction][scale - 1] =
+                    g_.MakeComputePipeline(swizzle_image_, swizzle_image_layout_, cache_, values, 4);
+            }
+        };
+        std::vector<std::thread> makers(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u) - 1);
+        for (std::thread& maker : makers) maker = std::thread(make);
+        make();
+        for (std::thread& maker : makers) maker.join();
     }
     if (!MakeDepthPipelines()) {
         if (error) *error = "the depth buffer shaders did not load";
@@ -2118,6 +2197,9 @@ void VulkanGsRenderer::MemoryWrite(std::uint32_t begin, std::uint32_t end, const
 void VulkanGsRenderer::MemoryPatch(const std::uint32_t* words, std::size_t count) {
     if (!count || !patch_pipeline_) return;
     Flush();
+    // (Vulkan: what is pushed by one layout leaves the others' undefined - the target's size, the next draw's, pushed
+    // again. An integrated GPU's draw after it went elsewhere.)
+    drawn_.size[0] = -1;
     g_.Record([&](gfx::Commands* cmd) {
         MemoryBarrier(cmd);
         cmd->BindPipeline(gfx::Point::kCompute, patch_pipeline_);
@@ -2636,9 +2718,6 @@ void VulkanGsRenderer::DropImages() {
 
 namespace {
 std::string g_pipeline_cache_dir;       // SetPipelineCacheDir
-std::vector<std::uint32_t> g_pipeline_hints;    // SetPipelineHints
-// WarmPipelines' progress (PipelineWarmProgress): asked, and made by the workers.
-std::atomic<std::size_t> g_warm_total{0}, g_warm_made{0};
 std::string CacheFile(const char* name) { return g_pipeline_cache_dir + "/" + name; }
 }  // namespace
 
@@ -2669,7 +2748,8 @@ void VulkanGsRenderer::WarmPipelines() {
         while (baked && baked >> word) {
             const std::uint64_t id = std::strtoull(word.c_str(), nullptr, 16);
             if (id & kMsaaKey) continue;
-            if (id == BakedId(0, 0)) continue;      // (Init's own)
+            if (id == BakedId(kFirstKey, 0)) continue;      // (Init's own)
+            if (!(id & kFeatureKeys)) continue;     // (the whole shader's, an older version's stand-ins)
             if (!(id >> 32) || baked_pipelines_.count(id) || !pipelines_asked_.insert(id).second) continue;
             known_baked_.insert(id);
             ids.push_back(id);
@@ -2677,39 +2757,47 @@ void VulkanGsRenderer::WarmPipelines() {
         if (ids.empty()) return;
         FirstOfEachGroup(ids);
         warm_began_ = std::chrono::steady_clock::now();
-        warm_left_ = ids.size();
+        warm_waited_.insert(ids.begin(), ids.end());
         g_warm_made = 0;
         g_warm_total = ids.size();
         for (std::uint64_t id : ids) AskWorker(id, false);
         return;
     }
     std::ifstream in(CacheFile("gpu_pipelines.txt"));
-    std::vector<std::uint32_t> keys;
+    std::vector<std::uint32_t> keys, now, later;
+    SortHints(&now, &later);
     while (in && in >> word) {
         const std::uint32_t key = std::uint32_t(std::strtoul(word.c_str(), nullptr, 16));
+        if (!(key & kFeatureKeys)) continue;        // (the whole shader's, an older version's stand-ins)
         if (key & kMsaaKey) {               // (made as MSAA asks, for its samples then)
             known_keys_.insert(key);
             continue;
         }
-        if (key == 0) {                     // (Init's own)
+        if (key == kFirstKey) {             // (Init's own)
             known_keys_.insert(key);
             continue;
         }
-        if (pipelines_.count(key) || !pipelines_asked_.insert(key).second) continue;
         known_keys_.insert(key);
+        if (std::find(later.begin(), later.end(), key) != later.end()) continue;
+        if (pipelines_.count(key) || !pipelines_asked_.insert(key).second) continue;
         keys.push_back(key);
     }
     // The game's own list after (SetPipelineHints): kept in the file only
-    // once drawn with.
-    for (std::uint32_t key : g_pipeline_hints)
-        if (key && !pipelines_.count(key) && pipelines_asked_.insert(key).second) keys.push_back(key);
-    if (keys.empty()) return;
+    // once drawn with; those for this start waited for.
+    const auto known = [&](std::uint32_t key) {
+        return key == kFirstKey || pipelines_.count(key) || !pipelines_asked_.insert(key).second;
+    };
+    for (std::uint32_t key : now)
+        if (!known(key)) keys.push_back(key);
+    later.erase(std::remove_if(later.begin(), later.end(), known), later.end());
+    if (keys.empty() && later.empty()) return;
     FirstOfEachGroup(keys);
     warm_began_ = std::chrono::steady_clock::now();
-    warm_left_ = keys.size();
+    warm_waited_.insert(keys.begin(), keys.end());
     g_warm_made = 0;
     g_warm_total = keys.size();
     for (std::uint32_t key : keys) AskWorker(key, false);
+    for (std::uint32_t key : later) AskWorker(key, false);
 }
 
 /* A pipeline for the worker to make: a player's draw first (`soon`), the
@@ -2757,7 +2845,9 @@ void VulkanGsRenderer::AskWorker(std::uint64_t id, bool soon) {
                     groups_busy_.erase(ShaderGroup(next));
                     pipelines_made_.emplace_back(next, made);
                     pipelines_ready_.store(true, std::memory_order_release);
-                    g_warm_made.fetch_add(1, std::memory_order_relaxed);
+                    if (warm_waited_.erase(next) && g_warm_made.fetch_add(1, std::memory_order_relaxed) + 1 == g_warm_total)
+                        std::fprintf(stderr, "[gpu] the pipelines known from the start (the last runs', the game's) made ready in %.0f ms\n",
+                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_began_).count());
                     pipeline_wake_.notify_all();        // (one its shaders held back, a MakeGrouped)
                 }
             });
@@ -2768,6 +2858,46 @@ void VulkanGsRenderer::AskWorker(std::uint64_t id, bool soon) {
         else pipeline_queue_.push_back(id);
     }
     pipeline_wake_.notify_one();
+}
+
+/* A made pipeline that draws what this one would: its states, its vertex
+   stage, all of its features and as few more as there are. Shaders made for
+   other states only do too: their pipeline for these is made here, which
+   compiles nothing (ShaderGroup) with most drivers. Null: none covers it. */
+gfx::Pipeline VulkanGsRenderer::StandIn(std::uint64_t id) {
+    const auto known = stand_ins_.find(id);
+    if (known != stand_ins_.end()) return known->second;
+    constexpr std::uint64_t kFeatureMask = kFeatureKeys;
+    const auto logic = [](std::uint64_t k) { return (k >> 13 & 3u) != 0; };     // (Direct3D 11's: a shader of its own)
+    // (A key's features are inverted: a bit set is one its shader leaves out.)
+    const std::uint32_t may = std::uint32_t(id & kFeatureMask);
+    int least = INT_MAX;
+    gfx::Pipeline found = nullptr;
+    std::uint64_t covering = 0;
+    const auto look = [&](std::uint64_t other, gfx::Pipeline pipeline) {
+        const std::uint32_t left_out = std::uint32_t(other & kFeatureMask);
+        if (!pipeline || ((other ^ id) & (kMeshKeys | kShaderBlend)) || logic(other) != logic(id) || (left_out & ~may)) return;
+        const bool states = !((other ^ id) & ~kFeatureMask);
+        const int more = int(std::bitset<32>(may & ~left_out).count()) * 2 + (states ? 0 : 1);
+        if (more >= least) return;
+        least = more;
+        found = states ? pipeline : nullptr;
+        covering = (id & ~kFeatureMask) | left_out;
+    };
+    if (id >> 32) for (const auto& [other, pipeline] : baked_pipelines_) look(other, pipeline);
+    else for (const auto& [other, pipeline] : pipelines_) look(other, pipeline);
+    if (least != INT_MAX && !found && !states_compile_) {
+        const auto began = std::chrono::steady_clock::now();
+        if ((found = MakeGrouped(covering))) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+            if (id >> 32) KeepBaked(covering, found);
+            else KeepPipeline(std::uint32_t(covering), found, ms);
+            // (Intel's Vulkan compiles the shader again for another blend: the draw's own is then no slower to make.)
+            states_compile_ = ms > 30.0;
+        }
+    }
+    if (found) stand_ins_[id] = found;
+    return found;
 }
 
 /* A pipeline made on this thread now, after any other thread making one of
@@ -2828,6 +2958,12 @@ void VulkanGsRenderer::SavePipelineCache() {
 gfx::Pipeline VulkanGsRenderer::PipelineFor(std::uint32_t key) {
     // Batch after batch asks for the same one.
     if (key == last_pipeline_key_ && last_pipeline_) return last_pipeline_;
+    // PS2HOST_GPU_COVERS=1 (a test): every draw with a shader that does more than it asks, as StandIn's - the same pictures.
+    static const bool covers = std::getenv("PS2HOST_GPU_COVERS") != nullptr;
+    if (covers)
+        for (std::uint32_t cover : Covers(g_pipeline_hints))
+            if (!((cover ^ key) & (kMeshKeys | kShaderBlend)) && !(cover & kFeatureKeys & ~key) && !(key >> 13 & 3u))
+                key = (key & ~kFeatureKeys) | (cover & kFeatureKeys);
     if (pipelines_ready_.load(std::memory_order_acquire)) TakeMadePipelines();
     auto found = pipelines_.find(key);
     if (found != pipelines_.end()) {
@@ -2835,14 +2971,17 @@ gfx::Pipeline VulkanGsRenderer::PipelineFor(std::uint32_t key) {
         last_pipeline_ = found->second;
         return found->second;
     }
-    // A kind of draw's own, while playing: asked of the worker, the whole
-    // shader's meanwhile (made now if it is not yet: one for many kinds - a
-    // kind's own made here instead, the first time a player meets each, took
-    // up to 0.7 s on an integrated GPU's cold driver).
+    // A kind of draw's own, while playing: asked of the worker, one that
+    // draws all of its features and more meanwhile (the same picture). With
+    // none, its own is made here: the whole shader's in its place, for a
+    // native mesh, took an integrated GPU's cold driver 6 s.
     if (async_pipelines_ && ((key >> kFeatureShift) & kFeatureBits)) {
-        const gfx::Pipeline stand_in = PipelineFor(key & (((1u << kFeatureShift) - 1) | kMeshKeys));
-        if (stand_in) {
+        if (!g_pipeline_hints.empty() && !(key & kMsaaKey) && key != kFirstKey && !known_keys_.count(key) && !pipelines_asked_.count(key))
+            std::fprintf(stderr, "[gpu] a kind of draw the game's list does not have: %08X\n", unsigned(key));
+        if (const gfx::Pipeline stand_in = StandIn(key)) {
             if (pipelines_asked_.insert(key).second) AskWorker(key, true);
+            last_pipeline_key_ = key;       // (until the worker's come: TakeMadePipelines)
+            last_pipeline_ = stand_in;
             return stand_in;
         }
     }
@@ -2866,12 +3005,13 @@ gfx::Pipeline VulkanGsRenderer::BakedPipelineFor(std::uint32_t key, std::uint32_
         last_baked_ = found->second;
         return found->second;
     }
-    // A kind of draw's own asked of the worker, the whole shader's with the
-    // same states meanwhile (PipelineFor's way).
+    // A kind of draw's own asked of the worker, one covering it meanwhile
+    // (PipelineFor's way).
     if (async_pipelines_ && ((key >> kFeatureShift) & kFeatureBits)) {
-        const gfx::Pipeline stand_in = BakedPipelineFor(key & (((1u << kFeatureShift) - 1) | kMeshKeys), baked);
-        if (stand_in) {
+        if (const gfx::Pipeline stand_in = StandIn(id)) {
             if (pipelines_asked_.insert(id).second) AskWorker(id, true);
+            last_baked_key_ = id;
+            last_baked_ = stand_in;
             return stand_in;
         }
     }
@@ -2903,9 +3043,6 @@ void VulkanGsRenderer::TakeMadePipelines() {
     }
     for (const auto& [id, pipeline] : made) {
         pipelines_asked_.erase(id);
-        if (warm_left_ && --warm_left_ == 0)
-            std::fprintf(stderr, "[gpu] the pipelines known from the start (the last runs', the game's) made ready in %.0f ms\n",
-                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_began_).count());
         if (!pipeline) continue;
         if (id >> 32) {
             if (baked_pipelines_.count(id)) g_.Destroy(pipeline);
@@ -2916,7 +3053,8 @@ void VulkanGsRenderer::TakeMadePipelines() {
         if (pipelines_.count(key)) g_.Destroy(pipeline);
         else KeepPipeline(key, pipeline, -1.0);
     }
-    last_pipeline_key_ = ~0u;           // (it may have been the whole shader's, standing in)
+    last_pipeline_key_ = ~0u;           // (it may have been another's, standing in)
+    stand_ins_.clear();
     last_baked_key_ = ~0ull;
 }
 
@@ -5017,7 +5155,16 @@ std::string SubmitStats() {
 }
 
 void SetPipelineCacheDir(const std::string& dir) { g_pipeline_cache_dir = dir; }
-void SetPipelineHints(const std::uint32_t* keys, std::size_t count) { g_pipeline_hints.assign(keys, keys + count); }
+void SetPipelineHints(const std::uint32_t* keys, std::size_t count) {
+    // (Without MSAA's bit: its pipelines are made from these when it is on. With it, an older list's were asked for
+    // twice, and the start waited for the second.)
+    std::set<std::uint32_t> plain;
+    for (std::size_t i = 0; i < count; ++i) plain.insert(keys[i] & ~kMsaaKey);
+    g_pipeline_hints.assign(plain.begin(), plain.end());
+}
+void SetPipelineHintsFor(std::uint32_t scale, bool enhanced, bool replaced) {
+    g_hint_scale = scale, g_hint_enhanced = enhanced, g_hint_replaced = replaced;
+}
 
 std::string PipelineCacheDir() { return g_pipeline_cache_dir; }
 
