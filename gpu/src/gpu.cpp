@@ -141,6 +141,9 @@ void VulkanGpu::FillCaps(const VkPhysicalDeviceFeatures& features, bool dual_sou
     caps_.bc = features.textureCompressionBC == VK_TRUE;                // texture packs' DDS uploaded as they are
     caps_.cull_distance = features.shaderCullDistance == VK_TRUE;       // native mesh draws (gs_mesh.vert)
     caps_.clip_distance = features.shaderClipDistance == VK_TRUE;       // their enhanced draws (gs_mesh_enhanced.glsl)
+    // PS2HOST_GPU_AS=mali (a test): without what Arm's Mali lacks - neither distance, no BC textures - as a phone draws.
+    if (const char* as = std::getenv("PS2HOST_GPU_AS"); as && std::string(as) == "mali")
+        caps_.cull_distance = caps_.clip_distance = caps_.bc = false;
     // Anisotropy for texture packs' and ANISOTROPIC's samplers.
     if (features.samplerAnisotropy) caps_.anisotropy = properties.limits.maxSamplerAnisotropy;
     // (MSAA's passes, resolved as they end: the dynamic rendering path's alone)

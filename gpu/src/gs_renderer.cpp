@@ -51,6 +51,7 @@
 #include "gs_mesh_rw_vert.h"
 #include "gs_mesh_enh_vert.h"
 #include "gs_mesh_clip_vert.h"
+#include "gs_mesh_none_vert.h"
 #include "gs_mesh_nofma_vert.h"
 #include "gs_mesh_gen_vert.h"
 #include "gs_mesh_gen_clip_vert.h"
@@ -1828,6 +1829,12 @@ bool VulkanGsRenderer::Init(std::string* error) {
                                        : module(spirv_gs_frag_single_lit, sizeof spirv_gs_frag_single_lit);
             frag_blend_lit_ = module(spirv_gs_frag_blend_lit, sizeof spirv_gs_frag_blend_lit);
         }
+    } else if (!g_.caps().copies_host_memory) {      // (not Direct3D 11's)
+        // (Arm's Mali: neither. The plain draws by the vertices themselves; the enhanced ones are the own renderer's there.)
+        mesh_vert_ = module(spirv_gs_mesh_none_vert, sizeof spirv_gs_mesh_none_vert);
+        mesh_chars_vert_ = module(spirv_gs_mesh_chars_vert, sizeof spirv_gs_mesh_chars_vert);
+        mesh_rw_vert_ = module(spirv_gs_mesh_rw_vert, sizeof spirv_gs_mesh_rw_vert);
+        std::fprintf(stderr, "[gpu] native meshes: the guard band by the vertices (neither cull nor clip distances)\n");
     }
     if (generated || generated_chars)
         std::fprintf(stderr, "[gpu] native meshes: %s values by the generated functions (PS2HOST_MESH_GENERATED)\n",
