@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,8 @@ def main(argv=None) -> int:
                         help="run with --vu-fast (compared with the same CRCs: what the exact VU drew)")
     parser.add_argument("--update", action="store_true", help="record this run's pictures as expected")
     parser.add_argument("--keep", help="keep the pictures in this directory")
+    parser.add_argument("--args", metavar="TEXT", help="the run's arguments, instead of its file's: nothing is compared or recorded")
+    parser.add_argument("--also", metavar="TEXT", default="", help="arguments after the run's own: nothing is compared or recorded")
     parser.add_argument("--exe", help="the port's executable to run (default: the one port.py builds)")
     parser.add_argument("--native", action="store_true", help="the game as a player has it, not the way it was recorded")
     parser.add_argument("--log", metavar="FILE", help="the run's whole log (stderr) to FILE")
@@ -65,8 +68,12 @@ def main(argv=None) -> int:
     game = game_config.from_args(args)
 
     runs = game.path(os.path.join("port", "runs"))
-    with open(os.path.join(runs, args.run + ".args"), encoding="utf-8") as handle:
-        run_args = handle.read().split()
+    if args.args is None:
+        with open(os.path.join(runs, args.run + ".args"), encoding="utf-8") as handle:
+            run_args = handle.read().split()
+    else:
+        run_args = shlex.split(args.args)
+    run_args += shlex.split(args.also)
     executable = args.exe or game.path(os.path.join(game.build, "port", "cmake", os.path.basename(
         os.path.normpath(game.directory)) + ".exe"))
     elf = game.path(os.path.join(game.extracted, game.executable))
@@ -116,6 +123,11 @@ def main(argv=None) -> int:
                     key = "memcard/" + os.path.relpath(path, card).replace(os.sep, "/")
                     found[key] = "%08X" % (zlib.crc32(handle.read()) & 0xFFFFFFFF)
         shutil.rmtree(card, ignore_errors=True)
+    if args.args is not None or args.also:
+        print("%d pictures, not compared" % len(found))
+        if not args.keep:
+            shutil.rmtree(pictures, ignore_errors=True)
+        return 0 if found else 1
     expected_path = os.path.join(runs, "%s.%s.crc" % (args.run, renderer))
     # Direct3D 11 (PS2HOST_RENDERER=d3d11) draws the GPU recordings' pictures,
     # but where a run has a set of its own (<run>.d3d11.crc: the PC's effects,
