@@ -79,6 +79,8 @@ Out vs_main(uint id : SV_VertexID) {
     return o;
 }
 float4 ps_main(Out i) : SV_Target { return picture.Sample(sampled, i.uv); }
+cbuffer Page : register(b0) { float light; };
+float4 ps_page(Out i) : SV_Target { return picture.Sample(sampled, i.uv) * light; }
 )";
 
 class D3D11Display final : public SdlWindowDisplay {
@@ -89,6 +91,8 @@ public:
     bool PresentImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) override;
     bool PresentImageAt(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height,
                         std::uint64_t due_ns) override;
+    bool SetPage(const Page& page) override;
+    bool PresentPage() override;
     int HoldImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) override;
     void ShowHeld(int slot, std::uint64_t due_ns) override;
     void SetPresentObserver(PresentObserver observer) override {
@@ -120,6 +124,14 @@ private:
     void DrawLabels(std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h);
     std::vector<Label> showing_;
     ID3D11BlendState* over_blend_ = nullptr;
+    bool EnsureOverBlend();
+    /* SetPage's page in the shown rectangle; under present_lock_. Its texture is made as the page is set, on the caller's
+       thread (the device's, not the context's), and taken by the next picture shown (overlay_lock_). */
+    void DrawPage(const Page& page, std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h);
+    ID3D11ShaderResourceView* page_view_ = nullptr;
+    std::uint64_t page_made_ = 0;           // whose it is
+    ID3D11PixelShader* page_ps_ = nullptr;
+    ID3D11Buffer* page_light_ = nullptr;
     void CountPresent();
     /* The display's own GPU time (GpuTimed), as the Vulkan display's: a present's begun, smoothed, done; a paced copy's
        begun, done. A ring of them, each read as its place comes round again. All under the context's lock. */
@@ -449,11 +461,14 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     }
     const std::int32_t x0 = (w - dw) / 2, y0 = (h - dh) / 2;
     SetShownRect(x0, y0, std::max(dw, 1), std::max(dh, 1));
-    Smooth(&picture, &width, &height, &texture_width, &texture_height, std::uint32_t(std::max(dw, 1)),
-           std::uint32_t(std::max(dh, 1)));
+    const Page page = PageNow();
+    if (page.pixels && !page.over) picture = nullptr;       // (hidden)
+    if (picture)
+        Smooth(&picture, &width, &height, &texture_width, &texture_height, std::uint32_t(std::max(dw, 1)),
+               std::uint32_t(std::max(dh, 1)));
     Stamp(timed, 1);
     // Black where the picture does not reach; where it covers the window, what was there is said to be done with.
-    if (dw < w || dh < h) {
+    if (dw < w || dh < h || !picture) {
         const float black[4] = {0, 0, 0, 1};
         c->ClearRenderTargetView(back_, black);
     } else {
@@ -476,8 +491,9 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     c->PSSetShader(ps_, nullptr, 0);
     c->PSSetShaderResources(0, 1, &picture);
     c->PSSetSamplers(0, 1, &linear_);
-    c->Draw(3, 0);
-    DrawLabels(x0, y0, dw, dh);
+    if (picture) c->Draw(3, 0);
+    if (page.pixels) DrawPage(page, x0, y0, std::max(dw, 1), std::max(dh, 1));
+    else DrawLabels(x0, y0, dw, dh);
     DrawReticle(back_width_, back_height_);
     DrawOverlay(back_width_, back_height_);
     // (What it bound unbound: the GS renderer draws on this context too.)
@@ -494,20 +510,111 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     return !closed_;
 }
 
-void D3D11Display::DrawLabels(std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h) {
-    if (showing_.empty()) return;
-    if (!over_blend_) {
-        D3D11_BLEND_DESC bd{};
-        bd.RenderTarget[0].BlendEnable = TRUE;
-        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;          // (the colours are multiplied by the alpha)
-        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
-        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        if (FAILED(gpu_.device->CreateBlendState(&bd, &over_blend_))) return;
+bool D3D11Display::EnsureOverBlend() {
+    if (over_blend_) return true;
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;          // (the colours are multiplied by the alpha)
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    return SUCCEEDED(gpu_.device->CreateBlendState(&bd, &over_blend_));
+}
+
+bool D3D11Display::SetPage(const Page& page) {
+    ID3D11ShaderResourceView* view = nullptr;
+    if (!page.pixels) {
+        {
+            std::lock_guard<std::mutex> hold(overlay_lock_);
+            std::swap(page_view_, view);
+            page_made_ = 0;
+        }
+        Release(view);
+        return SdlWindowDisplay::SetPage(page);
     }
+    if (page_failed_ || page.pixels->size() < std::size_t(page.width) * page.height) return SdlWindowDisplay::SetPage(page);
+    if (page.made == page_made_) return SdlWindowDisplay::SetPage(page);        // (page_made_: written on this thread alone)
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = page.width;
+    td.Height = page.height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA data{page.pixels->data(), page.width * 4, 0};
+    ID3D11Texture2D* texture = nullptr;
+    const bool made = SUCCEEDED(gpu_.device->CreateTexture2D(&td, &data, &texture)) &&
+                      SUCCEEDED(gpu_.device->CreateShaderResourceView(texture, nullptr, &view));
+    Release(texture);                       // (the view keeps it)
+    if (!made) {
+        PageFailed();
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        std::swap(page_view_, view);
+        page_made_ = page.made;
+        page_ = page;                       // (with its texture: a picture may be shown meanwhile)
+    }
+    Release(view);
+    return true;
+}
+
+bool D3D11Display::PresentPage() {
+    std::lock_guard<std::mutex> hold(present_lock_);
+    std::lock_guard<std::mutex> context(gpu_.context_lock);
+    showing_.clear();
+    return Show(nullptr, 1, 1, 1, 1);
+}
+
+void D3D11Display::DrawPage(const Page& page, std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h) {
+    if (!page_ps_) {
+        ID3DBlob* code = nullptr;
+        ID3DBlob* errors = nullptr;
+        const HRESULT hr = D3DCompile(kBlitHlsl, sizeof kBlitHlsl - 1, "page", nullptr, nullptr, "ps_page", "ps_4_0", 0, 0, &code, &errors);
+        Release(errors);
+        if (SUCCEEDED(hr)) gpu_.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &page_ps_);
+        Release(code);
+        const D3D11_BUFFER_DESC bd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (page_ps_ && FAILED(gpu_.device->CreateBuffer(&bd, nullptr, &page_light_))) Release(page_ps_);
+    }
+    ID3D11ShaderResourceView* view = nullptr;
+    {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        if ((view = page_view_)) view->AddRef();
+    }
+    if (!view) return;                      // (taken away meanwhile)
+    if (!page_ps_ || !EnsureOverBlend()) {
+        Release(view);
+        return PageFailed();
+    }
+    ID3D11DeviceContext* c = gpu_.context;
+    const float light[4] = {page.light, 0, 0, 0};
+    c->UpdateSubresource(page_light_, 0, nullptr, light, 0, 0);
+    const D3D11_VIEWPORT vp{float(x0), float(y0), float(w), float(h), 0.0f, 1.0f};
+    const D3D11_RECT scissor{x0, y0, x0 + w, y0 + h};
+    c->OMSetBlendState(over_blend_, nullptr, 0xFFFFFFFFu);
+    c->RSSetViewports(1, &vp);
+    c->RSSetScissorRects(1, &scissor);
+    c->PSSetShader(page_ps_, nullptr, 0);
+    c->PSSetConstantBuffers(0, 1, &page_light_);
+    c->PSSetShaderResources(0, 1, &view);
+    c->PSSetSamplers(0, 1, &linear_);
+    c->Draw(3, 0);
+    ID3D11Buffer* none = nullptr;
+    c->PSSetConstantBuffers(0, 1, &none);
+    c->PSSetShader(ps_, nullptr, 0);
+    c->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    Release(view);
+}
+
+void D3D11Display::DrawLabels(std::int32_t x0, std::int32_t y0, std::int32_t w, std::int32_t h) {
+    if (showing_.empty() || !EnsureOverBlend()) return;
     ID3D11DeviceContext* c = gpu_.context;
     const D3D11_RECT scissor{x0, y0, x0 + w, y0 + h};
     c->OMSetBlendState(over_blend_, nullptr, 0xFFFFFFFFu);
@@ -1006,6 +1113,9 @@ D3D11Display::~D3D11Display() {
     Release(overlay_view_);
     Release(overlay_texture_);
     Release(over_blend_);
+    Release(page_view_);
+    Release(page_ps_);
+    Release(page_light_);
     Release(reticle_view_);
     Release(reticle_texture_);
     Release(alpha_blend_);

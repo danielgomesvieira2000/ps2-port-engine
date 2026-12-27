@@ -588,7 +588,7 @@ void SetWindowBadge(const std::string& text);
    picture's shape (PictureAspect, or the window's) at full resolution,
    until ClearMoviePicture. MoviePicture gives it as it is shown (the
    presenters' and the frame dumps'), false when there is none. */
-void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height);
+void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height, u32 light = 256);     // (light: SetPageLight's)
 /* The same, by a port that has laid the film on the picture itself (picture_fit.h): shown over the whole picture as
    it is, no black added. (Its pixels need not be square.) */
 void SetFittedPicture(const std::vector<u32>& pixels, u32 width, u32 height);
@@ -601,8 +601,21 @@ bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height);
    is taken anew all the time; else now and then. ClearMoviePicture ends it.
    PagePicture gives it as set, false when there is none; `made` counts what
    was set. MoviePicture has nothing meanwhile. */
-void SetPagePicture(const std::vector<u32>& pixels, u32 width, u32 height, bool live);
+void SetPagePicture(const std::vector<u32>& pixels, u32 width, u32 height, bool live, u32 light = 256);
 bool PageShown(u64* made = nullptr, bool* live = nullptr);
+/* The picture or page set last as light as this, 0 (none of it: black, or the game's picture alone) to 256 (as set) - a
+   fade, without its pixels sent again: a new one is whole. PictureMade counts what was set and taken away. */
+void SetPageLight(u32 light);
+u64 PictureMade();
+/* What is shown in place of the game's picture or over it (`over`: SetPagePicture's), as it was set; no pixels: nothing.
+   (The display lays it over the picture by itself; MoviePicture and PagePicture copy it, its light in it.) */
+struct CoverPicture {
+    std::shared_ptr<const std::vector<u32>> pixels;
+    u32 width = 0, height = 0, light = 256;
+    u64 made = 0;
+    bool over = false, live = false;
+};
+CoverPicture CoverNow();
 bool PagePicture(std::vector<u32>* pixels, u32* width, u32* height);
 /* Such a page (page_w x page_h) over a picture of any size: BGRA, opaque, the page's size. */
 void PageOverPicture(const std::vector<u32>& page, u32 page_w, u32 page_h, const std::vector<u32>& game, u32 game_w,

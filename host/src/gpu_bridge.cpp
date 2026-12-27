@@ -3980,7 +3980,7 @@ static bool FullPicture(std::vector<u32>* pixels, u32* width, u32* height) {
     return gs::TheGs().Picture(pixels, width, height);
 }
 
-/* A port's page over the game's picture (SetPagePicture), put together by the processor: when the page has changed, and
+/* Where the display cannot lay it over by itself (SetPage) - a port's page over the game's picture (SetPagePicture), put together by the processor: when the page has changed, and
    every other picture where the game goes on behind it - else twice a second, for what is changed about the picture. */
 static bool PresentPage(ps2gpu::Display& display) {
     static std::vector<u32> shown;
@@ -4078,16 +4078,33 @@ bool ShownAlready(ps2gpu::Display& display, std::uint64_t image, std::uint64_t s
     return false;
 }
 
+/* What a port shows over the game's picture or in its place, given to the display to lay it there itself. */
+enum class Laid { kNothing, kOver, kInPlace, kNot };
+Laid LayPage(ps2gpu::Display& display) {
+    const CoverPicture cover = CoverNow();
+    if (!display.SetPage({cover.pixels, cover.width, cover.height, cover.made, float(cover.light) / 256.0f, cover.over})) return Laid::kNot;
+    return !cover.pixels ? Laid::kNothing : cover.over ? Laid::kOver : Laid::kInPlace;
+}
+
 void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     std::vector<u32> cover;
     const LastShown before = std::exchange(g_shown_picture, {});     // (another picture below: this one forgotten)
-    u32 cover_w = 0, cover_h = 0;
-    if (MoviePicture(&cover, &cover_w, &cover_h)) {     // a port's movie at its own resolution
-        display.Present(cover.data(), cover_w, cover_h);
+    const Laid laid = LayPage(display);
+    if (laid == Laid::kInPlace) {               // a port's movie or page (once: the screen keeps it)
+        g_shown_picture = before;
+        if (!due_ns || !ShownAlready(display, 1, 0, 1, 1)) display.PresentPage();
+        else PictureLeftOut(due_ns);
         return;
     }
-    if (PresentPage(display)) return;
-    if (LoadingScreen(&cover)) {                // a port's loading screen in its place
+    u32 cover_w = 0, cover_h = 0;
+    if (laid == Laid::kNot) {
+        if (MoviePicture(&cover, &cover_w, &cover_h)) {
+            display.Present(cover.data(), cover_w, cover_h);
+            return;
+        }
+        if (PresentPage(display)) return;
+    }
+    if (laid != Laid::kOver && LoadingScreen(&cover)) {     // a port's loading screen in its place
         display.Present(cover.data(), 640, 448);
         return;
     }
@@ -4106,7 +4123,7 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
             PicturePart(fbp, k, lines, &w, &h);
             g_shown_picture = before;
             if (due_ns && ShownAlready(display, image, found->second.drawn_serial, w, h)) return PictureLeftOut(due_ns);
-            GivePictureLabels(display, fbp);
+            if (laid == Laid::kNothing) GivePictureLabels(display, fbp);
             if (due_ns) display.PresentImageAt(image, layout, w, h, due_ns);
             else display.PresentImage(image, layout, w, h);
             return;
@@ -4448,8 +4465,8 @@ void PresentWaiting() {
                           (unsigned long long)FrameEndedNs(g_present_frame), (unsigned long long)blank, period);
         }
         std::vector<u32> cover;
-        u32 movie_w = 0, movie_h = 0;
-        if (g_held >= 0 && !PageShown() && !LoadingScreen(&cover) && !MoviePicture(&cover, &movie_w, &movie_h)) {
+        const Laid laid = g_held >= 0 ? LayPage(*display) : Laid::kNot;
+        if (laid == Laid::kOver || (laid == Laid::kNothing && !LoadingScreen(&cover))) {
             // Copied as the frame ended (MakeBetween), before the picture
             // between was drawn over it: the shown buffer holds that one now.
             display->ShowHeld(g_held, due);

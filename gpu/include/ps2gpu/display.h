@@ -161,6 +161,20 @@ public:
     };
     static constexpr std::size_t kLabels = 8, kLabelPixels = 4096 * 1024;
     virtual void SetLabels(std::vector<Label> labels) { (void)labels; }
+    /* A page of the caller's own over every picture shown from now on, filling the picture's place: 0xAARRGGBB, rows
+       top-down, any size; `over`: the picture is seen through it (the colours multiplied by the alpha), else it hides the
+       picture. `light` 0 to 1: how much of it is there (a fade: over black, or over the picture). Sent to the GPU only
+       when `made` is another. No pixels: none. False where the display cannot (the caller puts them together itself). */
+    struct Page {
+        std::shared_ptr<const std::vector<std::uint32_t>> pixels;
+        std::uint32_t width = 0, height = 0;
+        std::uint64_t made = 0;
+        float light = 1.0f;
+        bool over = false;
+    };
+    virtual bool SetPage(const Page& page) { return !page.pixels; }
+    /* The page alone (one that hides the picture), now. False: as Present. */
+    virtual bool PresentPage() { return true; }
     virtual std::uint32_t PixelWidth() const { return 0; }
     /* What is shown beside the picture - overlay, reticle, shape, smoothing, the window's size - as a number: another one,
        and the same picture must be shown again. 0: not known. */

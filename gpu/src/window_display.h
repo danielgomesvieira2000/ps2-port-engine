@@ -15,9 +15,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ps2gpu {
@@ -78,6 +81,7 @@ public:
         {
             std::lock_guard<std::mutex> hold(overlay_lock_);
             add(overlay_generation_), add(reticle_generation_);
+            if (page_.pixels) add(page_.made), add(std::uint64_t(page_.light * 256.0f) << 1 | std::uint64_t(page_.over));
         }
         add(overlay_right_.load() | overlay_centred_.load() << 1), add(std::uint64_t(anti_aliasing_.load()));
         add(std::uint64_t(aspect_.load() * 4096.0f)), add(PixelWidth()), add(PixelHeight());
@@ -110,6 +114,13 @@ public:
             pixels += own;
             labels_.push_back(std::move(l));
         }
+    }
+    bool SetPage(const Page& page) override {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        const bool can = !page.pixels || (!page_failed_ && page.width && page.height &&
+                                          page.pixels->size() >= std::size_t(page.width) * page.height);
+        page_ = can ? page : Page{};
+        return can;
     }
     std::uint32_t PixelWidth() const override {
         int w = 0, h = 0;
@@ -269,6 +280,17 @@ protected:
     std::vector<Label> TakeLabels() {
         std::lock_guard<std::mutex> hold(overlay_lock_);
         return std::exchange(labels_, {});
+    }
+    Page page_;                                 // SetPage's (overlay_lock_)
+    bool page_failed_ = std::getenv("PS2HOST_NO_PAGE") != nullptr;     // it could not be made: no page is taken any more (the switch: a test of that)
+    Page PageNow() {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        return page_;
+    }
+    void PageFailed() {
+        std::lock_guard<std::mutex> hold(overlay_lock_);
+        if (!std::exchange(page_failed_, true)) std::fprintf(stderr, "[display] no page over the picture: put together by the processor\n");
+        page_ = {};
     }
     PanelMouse panel_mouse_;                    // TakePanelMouse's (mouse_lock_)
     std::shared_ptr<VblankWatch> vblank_watch_;     // RefreshTiming's (null: no such thread)

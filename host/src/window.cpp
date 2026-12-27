@@ -1470,10 +1470,27 @@ std::atomic<bool> g_loading_shown{false};
 
 namespace {
 std::mutex g_movie_mutex;
-std::vector<u32> g_movie_picture;              // SetMoviePicture's, letterboxed
-u32 g_movie_width = 0, g_movie_height = 0;
-bool g_page_over = false, g_page_live = false;      // it is SetPagePicture's
+CoverPicture g_cover;                       // SetMoviePicture's, letterboxed, or SetPagePicture's
 u64 g_page_made = 0;
+
+void SetCover(std::vector<u32> pixels, u32 width, u32 height, u32 light, bool over, bool live) {
+    CoverPicture cover{std::make_shared<const std::vector<u32>>(std::move(pixels)), width, height, std::min(light, 256u), 0, over, live};
+    {
+        std::lock_guard<std::mutex> lock(g_movie_mutex);
+        cover.made = ++g_page_made;
+        std::swap(g_cover, cover);
+    }                                       // (the one before let go here, not under the lock)
+}
+
+/* Its pixels as light as they are to be shown. */
+void Lit(const CoverPicture& cover, std::vector<u32>* pixels) {
+    *pixels = *cover.pixels;
+    if (cover.light >= 256) return;
+    for (u32& p : *pixels) {
+        const u32 alpha = cover.over ? (p >> 24) * cover.light >> 8 : 255u;
+        p = alpha << 24 | ((p & 0xFF00FFu) * cover.light >> 8 & 0xFF00FFu) | ((p & 0x00FF00u) * cover.light >> 8 & 0x00FF00u);
+    }
+}
 
 /* Two colours, `part` of 256 of the second. */
 inline u32 Between(u32 a, u32 b, u32 part) {
@@ -1483,30 +1500,39 @@ inline u32 Between(u32 a, u32 b, u32 part) {
 }
 }  // namespace
 
-void SetPagePicture(const std::vector<u32>& pixels, u32 width, u32 height, bool live) {
+void SetPagePicture(const std::vector<u32>& pixels, u32 width, u32 height, bool live, u32 light) {
     if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
+    SetCover(pixels, width, height, light, true, live);
+}
+
+void SetPageLight(u32 light) {
     std::lock_guard<std::mutex> lock(g_movie_mutex);
-    g_movie_picture = pixels;
-    g_movie_width = width;
-    g_movie_height = height;
-    g_page_over = true;
-    g_page_live = live;
-    ++g_page_made;
+    g_cover.light = std::min(light, 256u);
+}
+
+u64 PictureMade() {
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    return g_page_made;
+}
+
+CoverPicture CoverNow() {
+    std::lock_guard<std::mutex> lock(g_movie_mutex);
+    return g_cover;
 }
 
 bool PageShown(u64* made, bool* live) {
     std::lock_guard<std::mutex> lock(g_movie_mutex);
-    if (made) *made = g_page_made;
-    if (live) *live = g_page_live;
-    return g_page_over;
+    if (made) *made = g_page_made << 9 | g_cover.light;
+    if (live) *live = g_cover.live;
+    return g_cover.pixels && g_cover.over;
 }
 
 bool PagePicture(std::vector<u32>* pixels, u32* width, u32* height) {
-    std::lock_guard<std::mutex> lock(g_movie_mutex);
-    if (!g_page_over) return false;
-    *pixels = g_movie_picture;
-    *width = g_movie_width;
-    *height = g_movie_height;
+    const CoverPicture cover = CoverNow();
+    if (!cover.pixels || !cover.over) return false;
+    Lit(cover, pixels);
+    *width = cover.width;
+    *height = cover.height;
     return true;
 }
 
@@ -1543,7 +1569,7 @@ void PageOverPicture(const std::vector<u32>& page, u32 page_w, u32 page_h, const
     }
 }
 
-void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height) {
+void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height, u32 light) {
     if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
     // Letterboxed (or pillarboxed) into the picture's shape: the display
     // stretches what it is given to that shape.
@@ -1562,35 +1588,27 @@ void SetMoviePicture(const std::vector<u32>& pixels, u32 width, u32 height) {
         for (u32 y = 0; y < height; ++y)
             std::memcpy(&canvas[std::size_t(y0 + y) * w + x0], &pixels[std::size_t(y) * width], width * sizeof(u32));
     }
-    std::lock_guard<std::mutex> lock(g_movie_mutex);
-    g_movie_picture = std::move(canvas);
-    g_page_over = false;
-    g_movie_width = w;
-    g_movie_height = h;
+    SetCover(std::move(canvas), w, h, light, false, false);
 }
 
 void SetFittedPicture(const std::vector<u32>& pixels, u32 width, u32 height) {
     if (!width || !height || pixels.size() < std::size_t(width) * height) return ClearMoviePicture();
-    std::lock_guard<std::mutex> lock(g_movie_mutex);
-    g_movie_picture = pixels;
-    g_page_over = false;
-    g_movie_width = width;
-    g_movie_height = height;
+    SetCover(pixels, width, height, 256, false, false);
 }
 
 void ClearMoviePicture() {
+    CoverPicture none;
     std::lock_guard<std::mutex> lock(g_movie_mutex);
-    g_movie_picture.clear();
-    g_movie_width = g_movie_height = 0;
-    g_page_over = false;
+    std::swap(g_cover, none);
+    ++g_page_made;
 }
 
 bool MoviePicture(std::vector<u32>* pixels, u32* width, u32* height) {
-    std::lock_guard<std::mutex> lock(g_movie_mutex);
-    if (g_movie_picture.empty() || g_page_over) return false;
-    *pixels = g_movie_picture;
-    *width = g_movie_width;
-    *height = g_movie_height;
+    const CoverPicture cover = CoverNow();
+    if (!cover.pixels || cover.over) return false;
+    Lit(cover, pixels);
+    *width = cover.width;
+    *height = cover.height;
     return true;
 }
 

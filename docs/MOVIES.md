@@ -16,7 +16,7 @@ player's own videos in place of the game's.
 | `ps2host/mpeg_video.h` - `ProgramStream` | An MPEG program stream (MPEG-1 system layer - Sofdec's .sfd - or MPEG-2's) split into its video and first audio stream; an elementary stream (.m2v) passed through. |
 | `ps2host/mpeg_video.h` - `AudioDecoder` | MPEG audio layers I-III (minimp3) to 16-bit stereo at 48 kHz. |
 | `ps2host/media_file.h` | A modern file: AV1 + Opus in WebM or Matroska decoded by the engine itself on every system (`host/src/webm_file.cpp`: a streaming Matroska reader, dav1d 1.5.1 and libopus 1.5.2 - BSD, pinned, built by `host/av1_opus.cmake`, dav1d's C paths without its assembly: 1080p in real time); else, on Windows, the system's (Media Foundation: MP4, MOV, MKV...; H.264, HEVC, VP9; AAC, MP3). Pictures as BGRA, sound as stereo 48 kHz; `Decoder()` says whose. |
-| `ps2host/run.h` - `SetMoviePicture` | A movie's picture in place of the game's, at its own resolution, letterboxed into the picture's shape; every presenter and the frame dumps show it. |
+| `ps2host/run.h` - `SetMoviePicture` | A movie's picture in place of the game's, at its own resolution, letterboxed into the picture's shape; every presenter and the frame dumps show it. The window's display keeps it as a texture (`Display::SetPage`): sent once a picture, not once a blank; `SetPagePicture` lays one over the game's picture the same way (`PS2HOST_NO_PAGE=1`: by the processor, as where the display cannot). |
 | `ps2host/music.h` - `MovieSound*` | A movie's own sound in place of the game's (muted under it), mixed into the SPU2's output by the emulated clock; `MovieSoundPosition` is the clock the movie's pictures follow. |
 
 ## A port's side (Resident Evil Outbreak File #2: `games/re_outbreak2/port/movies.cpp`)

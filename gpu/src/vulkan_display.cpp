@@ -22,6 +22,7 @@
 #include "SearchTex.h"
 #include "downsample_comp.h"
 #include "labels_comp.h"
+#include "page_comp.h"
 #include "fxaa_comp.h"
 #include "smaa_blend_comp.h"
 #include "smaa_edges_comp.h"
@@ -99,6 +100,35 @@ public:
     /* `source` (TRANSFER_SRC) at the shown size with the labels on it, in labelled_ (left TRANSFER_SRC); false: none. */
     bool RecordLabels(VkImage source, std::uint32_t width, std::uint32_t height, std::uint32_t shown_width,
                       std::uint32_t shown_height);
+    // SetPage's page (under present_lock_): its image, sent when it is another, and page.comp laying it over the picture
+    // in labelled_ (or over black there).
+    VkImage page_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory page_memory_ = VK_NULL_HANDLE, page_staging_memory_ = VK_NULL_HANDLE;
+    VkImageView page_view_ = VK_NULL_HANDLE;
+    VkBuffer page_staging_ = VK_NULL_HANDLE;
+    void* page_mapped_ = nullptr;
+    std::uint32_t page_width_ = 0, page_height_ = 0;
+    std::uint64_t page_sent_ = 0;           // the `made` of what the image holds
+    int page_slot_ = -1;                    // the present that copies from the staging buffer
+    VkSampler page_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout page_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool page_descriptors_ = VK_NULL_HANDLE;
+    VkDescriptorSet page_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout page_layout_ = VK_NULL_HANDLE;
+    VkPipeline page_pipeline_ = VK_NULL_HANDLE;
+    VkImageView page_set_for_[2] = {};      // the views its set was written with
+    Page laid_;                             // the page of the present being recorded
+    bool page_ready_ = false;               // ...taken already (PreparePage)
+    bool EnsurePagePipeline();
+    bool EnsurePageImage(std::uint32_t width, std::uint32_t height);
+    void DestroyPageImage();
+    void DestroyPage();
+    /* The page of this present, sent if it is another: once a present, as early as can be (its copy takes a moment). */
+    void PreparePage();
+    /* As RecordLabels, the page (`source` null: over black). */
+    bool RecordPage(VkImage source, std::uint32_t width, std::uint32_t height, std::uint32_t shown_width,
+                    std::uint32_t shown_height);
+    bool PresentPage() override;
     VkBuffer reticle_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory reticle_memory_ = VK_NULL_HANDLE;
     void* reticle_mapped_ = nullptr;
@@ -806,6 +836,7 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     StampsBegin(cmd_, slot_);
     if (missed >= 30) std::fprintf(stderr, "[display] pictures shown again (%d not)\n", missed);
     missed = 0;
+    page_ready_ = false;
     return true;
 }
 
@@ -946,6 +977,7 @@ void VulkanDisplay::DestroyLabelImage() {
     labelled_ = VK_NULL_HANDLE;
     labelled_memory_ = VK_NULL_HANDLE;
     labelled_width_ = labelled_height_ = 0;
+    page_set_for_[0] = VK_NULL_HANDLE;      // (another may come by the same handle)
 }
 
 void VulkanDisplay::DestroyLabels() {
@@ -1129,6 +1161,219 @@ bool VulkanDisplay::RecordLabels(VkImage source, std::uint32_t width, std::uint3
         vkCmdPushConstants(cmd_, label_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof one, &one);
         vkCmdDispatch(cmd_, (l.width + 8) / 8, (l.height + 8) / 8, 1);
     }
+    Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    return true;
+}
+
+void VulkanDisplay::DestroyPageImage() {
+    if (page_mapped_) vkUnmapMemory(device_, page_staging_memory_);
+    if (page_view_) vkDestroyImageView(device_, page_view_, nullptr);
+    if (page_image_) vkDestroyImage(device_, page_image_, nullptr);
+    if (page_memory_) vkFreeMemory(device_, page_memory_, nullptr);
+    if (page_staging_) vkDestroyBuffer(device_, page_staging_, nullptr);
+    if (page_staging_memory_) vkFreeMemory(device_, page_staging_memory_, nullptr);
+    page_mapped_ = nullptr;
+    page_view_ = VK_NULL_HANDLE;
+    page_image_ = VK_NULL_HANDLE;
+    page_staging_ = VK_NULL_HANDLE;
+    page_memory_ = page_staging_memory_ = VK_NULL_HANDLE;
+    page_width_ = page_height_ = 0;
+    page_sent_ = 0;
+    page_slot_ = -1;
+    page_set_for_[1] = VK_NULL_HANDLE;
+}
+
+void VulkanDisplay::DestroyPage() {
+    if (!device_) return;
+    DestroyPageImage();
+    if (page_pipeline_) vkDestroyPipeline(device_, page_pipeline_, nullptr);
+    if (page_layout_) vkDestroyPipelineLayout(device_, page_layout_, nullptr);
+    if (page_descriptors_) vkDestroyDescriptorPool(device_, page_descriptors_, nullptr);
+    if (page_set_layout_) vkDestroyDescriptorSetLayout(device_, page_set_layout_, nullptr);
+    if (page_sampler_) vkDestroySampler(device_, page_sampler_, nullptr);
+    page_pipeline_ = VK_NULL_HANDLE;
+    page_layout_ = VK_NULL_HANDLE;
+    page_descriptors_ = VK_NULL_HANDLE;
+    page_set_layout_ = VK_NULL_HANDLE;
+    page_set_ = VK_NULL_HANDLE;
+    page_sampler_ = VK_NULL_HANDLE;
+    page_set_for_[0] = page_set_for_[1] = VK_NULL_HANDLE;
+    laid_ = {};
+    page_ready_ = false;
+}
+
+bool VulkanDisplay::EnsurePagePipeline() {
+    if (page_pipeline_) return true;
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (!Check(vkCreateSampler(device_, &sci, nullptr, &page_sampler_), "vkCreateSampler (a page)")) return false;
+    VkDescriptorSetLayoutBinding bindings[2] = {};
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 2;
+    lci.pBindings = bindings;
+    if (!Check(vkCreateDescriptorSetLayout(device_, &lci, nullptr, &page_set_layout_), "a page's set layout")) return false;
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    if (!Check(vkCreateDescriptorPool(device_, &dpi, nullptr, &page_descriptors_), "a page's descriptor pool")) return false;
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = page_descriptors_;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &page_set_layout_;
+    if (!Check(vkAllocateDescriptorSets(device_, &dai, &page_set_), "a page's descriptor set")) return false;
+    const VkPushConstantRange how{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &page_set_layout_;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &how;
+    if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &page_layout_), "a page's pipeline layout")) return false;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof spirv_page_comp;
+    smi.pCode = spirv_page_comp;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (!Check(vkCreateShaderModule(device_, &smi, nullptr, &module), "a page's shader")) return false;
+    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = page_layout_;
+    const VkResult made = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &page_pipeline_);
+    vkDestroyShaderModule(device_, module, nullptr);
+    return Check(made, "a page's pipeline");
+}
+
+bool VulkanDisplay::EnsurePageImage(std::uint32_t width, std::uint32_t height) {
+    if (page_image_ && width == page_width_ && height == page_height_) return true;
+    if (page_image_) {                      // (earlier presents may still read it)
+        std::lock_guard<std::mutex> hold(g_queue_lock);
+        WaitIdle(device_);
+    }
+    DestroyPageImage();
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = VkDeviceSize(width) * height * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (!Check(vkCreateBuffer(device_, &bci, nullptr, &page_staging_), "vkCreateBuffer (a page)")) return false;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device_, page_staging_, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!Check(vkAllocateMemory(device_, &mai, nullptr, &page_staging_memory_), "vkAllocateMemory (a page's staging)")) return false;
+    vkBindBufferMemory(device_, page_staging_, page_staging_memory_, 0);
+    if (!Check(vkMapMemory(device_, page_staging_memory_, 0, bci.size, 0, &page_mapped_), "vkMapMemory (a page)")) return false;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!Check(vkCreateImage(device_, &ici, nullptr, &page_image_), "vkCreateImage (a page)")) return false;
+    vkGetImageMemoryRequirements(device_, page_image_, &req);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!Check(vkAllocateMemory(device_, &mai, nullptr, &page_memory_), "vkAllocateMemory (a page)")) return false;
+    vkBindImageMemory(device_, page_image_, page_memory_, 0);
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = page_image_;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_B8G8R8A8_UNORM;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (!Check(vkCreateImageView(device_, &vci, nullptr, &page_view_), "vkCreateImageView (a page)")) return false;
+    page_width_ = width;
+    page_height_ = height;
+    return true;
+}
+
+void VulkanDisplay::PreparePage() {
+    if (page_ready_) return;
+    page_ready_ = true;
+    laid_ = PageNow();
+    if (!laid_.pixels || (page_image_ && laid_.made == page_sent_)) return;
+    if (!EnsurePagePipeline() || !EnsurePageImage(laid_.width, laid_.height)) {
+        laid_ = {};
+        if (!Lost()) PageFailed();
+        return;
+    }
+    // One staging buffer: the present that last copied from it done first (long ago, but for a page changing all the time).
+    if (page_slot_ >= 0 && page_slot_ != slot_ && WaitForFence(device_, fences_[page_slot_], "a page's copy") != VK_SUCCESS) {
+        laid_ = {};
+        return;
+    }
+    std::memcpy(page_mapped_, laid_.pixels->data(), std::size_t(laid_.width) * laid_.height * 4);
+    Barrier(cmd_, page_image_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {laid_.width, laid_.height, 1};
+    vkCmdCopyBufferToImage(cmd_, page_staging_, page_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    Barrier(cmd_, page_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    page_sent_ = laid_.made;
+    page_slot_ = slot_;
+}
+
+bool VulkanDisplay::RecordPage(VkImage source, std::uint32_t width, std::uint32_t height, std::uint32_t shown_width,
+                               std::uint32_t shown_height) {
+    if (!laid_.pixels) return false;
+    if (!EnsureLabels(shown_width, shown_height, 1)) {
+        if (!Lost()) PageFailed();
+        return false;
+    }
+    if (page_set_for_[0] != labelled_view_ || page_set_for_[1] != page_view_) {
+        // (Either view is another only after the GPU was waited for: no present reads the set.)
+        const VkDescriptorImageInfo to{VK_NULL_HANDLE, labelled_view_, VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo from{page_sampler_, page_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        writes[0].dstSet = writes[1].dstSet = page_set_;
+        writes[0].descriptorCount = writes[1].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[0].pImageInfo = &to;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[1].pImageInfo = &from;
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+        page_set_for_[0] = labelled_view_, page_set_for_[1] = page_view_;
+    }
+    if (source) {
+        Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = region.srcSubresource;
+        region.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
+        region.dstOffsets[1] = {std::int32_t(shown_width), std::int32_t(shown_height), 1};
+        vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, labelled_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                       &region, VK_FILTER_LINEAR);
+        Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    } else {
+        Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, page_pipeline_);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, page_layout_, 0, 1, &page_set_, 0, nullptr);
+    const struct { float light; std::uint32_t over; } how{laid_.light, source ? 1u : 0u};
+    vkCmdPushConstants(cmd_, page_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof how, &how);
+    vkCmdDispatch(cmd_, (shown_width + 7) / 8, (shown_height + 7) / 8, 1);
     Barrier(cmd_, labelled_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     return true;
@@ -1550,6 +1795,8 @@ void VulkanDisplay::RecordSmaa(VkImage source, std::uint32_t width, std::uint32_
 }
 
 bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height) {
+    PreparePage();
+    if (laid_.pixels && !laid_.over) source = VK_NULL_HANDLE;       // (the picture hidden)
     const VkImage target = images_[index];
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1568,7 +1815,7 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_w_.store(std::max(dw, 1));
     shown_h_.store(std::max(dh, 1));
     // Black beside the picture - only where there is a beside: a picture over the whole window is blitted over all of it.
-    if (dw < w || dh < h) {
+    if (dw < w || dh < h || !source) {
         const VkClearColorValue black{};
         const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
@@ -1584,7 +1831,8 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     // larger than shown, averaged down to the shown size (then copied 1:1).
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
     const bool larger = width > std::uint32_t(dw) || height > std::uint32_t(dh);
-    if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
+    if (!source) {
+    } else if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
         RecordPost(source, width, height, fxaa_pipeline_);
         source = post_out_;
     } else if (mode == AntiAliasing::kSmaa && EnsurePost(width, height, width, height) && EnsureSmaa(width, height)) {
@@ -1597,7 +1845,8 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
         width = std::uint32_t(dw);
         height = std::uint32_t(dh);
     }
-    if (dw > 0 && dh > 0 && RecordLabels(source, width, height, std::uint32_t(dw), std::uint32_t(dh))) {
+    if (dw > 0 && dh > 0 && (laid_.pixels ? RecordPage(source, width, height, std::uint32_t(dw), std::uint32_t(dh))
+                                          : source && RecordLabels(source, width, height, std::uint32_t(dw), std::uint32_t(dh)))) {
         source = labelled_;
         width = std::uint32_t(dw);
         height = std::uint32_t(dh);
@@ -1609,8 +1858,9 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {x0, y0, 0};
     blit.dstOffsets[1] = {x0 + dw, y0 + dh, 1};
-    vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    if (source)
+        vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     DrawReticle(target);
     DrawOverlay(target);
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1648,6 +1898,19 @@ bool VulkanDisplay::Present(const std::uint32_t* pixels, std::uint32_t width, st
             VK_PIPELINE_STAGE_TRANSFER_BIT);
     showing_.clear();
     FinishPresent(index, picture_, width, height);
+    return Submit(index);
+}
+
+bool VulkanDisplay::PresentPage() {
+    std::lock_guard<std::mutex> hold(present_lock_);
+    std::uint32_t index = 0;
+    bool ok = true;
+    bounded_ = true;
+    const bool began = BeginPresent(&index, &ok);
+    bounded_ = false;
+    if (!began) return ok;
+    showing_.clear();
+    FinishPresent(index, VK_NULL_HANDLE, 1, 1);
     return Submit(index);
 }
 
@@ -1913,6 +2176,7 @@ void VulkanDisplay::PresentLoop() {
         std::uint32_t index = 0;
         bool ok = true;
         const bool began = BeginPresent(&index, &ok);
+        if (began) PreparePage();
         // In order, each when it is due.
         const Clock::time_point due = std::min(Clock::time_point{std::chrono::nanoseconds(paced_[slot].due_ns)},
                                                Clock::now() + std::chrono::milliseconds(50));
@@ -2211,6 +2475,7 @@ bool VulkanDisplay::ResetDevice() {
     DestroyPostImages();
     DestroySmaa();
     DestroyLabels();
+    DestroyPage();
     smaa_tables_sent_ = smaa_failed_ = false;
     smaa_width_ = smaa_height_ = 0;
     smaa_for_in_ = VK_NULL_HANDLE;
@@ -2293,6 +2558,7 @@ VulkanDisplay::~VulkanDisplay() {
     DestroyPostImages();
     DestroySmaa();
     DestroyLabels();
+    DestroyPage();
     if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
     if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
     if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);

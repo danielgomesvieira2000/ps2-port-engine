@@ -1,0 +1,20 @@
+#version 450
+// A page of the game's port over the picture as the window shows it (Display::SetPage): its colours multiplied by its
+// alpha, all of it as light as `light` says; alone on black where the picture is not to be seen.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform image2D shown;
+layout(set = 0, binding = 1) uniform sampler2D page;
+layout(push_constant) uniform Page {
+    float light;
+    uint over;
+} how;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(shown);
+    if (p.x >= size.x || p.y >= size.y) return;
+    const vec4 c = textureLod(page, (vec2(p) + 0.5) / vec2(size), 0.0) * how.light;
+    if (how.over != 0 && c.a <= 0.0) return;
+    const vec3 under = how.over != 0 ? imageLoad(shown, p).rgb : vec3(0.0);
+    imageStore(shown, p, vec4(c.rgb + under * (1.0 - c.a), 1.0));
+}
