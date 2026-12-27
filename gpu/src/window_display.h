@@ -100,7 +100,13 @@ public:
         for (Label& l : labels) {
             const std::size_t own = std::size_t(l.width) * l.height;
             if (!own || !l.pixels || l.pixels->size() < own || l.alpha <= 0.0f) continue;
-            if (labels_.size() >= kLabels || pixels + own > kLabelPixels) break;
+            if (labels_.size() >= kLabels || pixels + own > kLabelPixels) {
+                static bool told = false;
+                if (!std::exchange(told, true))
+                    std::fprintf(stderr, "[display] a label of %u x %u left out: %zu there, of %zu pixels\n", unsigned(l.width),
+                                 unsigned(l.height), labels_.size(), pixels);
+                break;
+            }
             pixels += own;
             labels_.push_back(std::move(l));
         }

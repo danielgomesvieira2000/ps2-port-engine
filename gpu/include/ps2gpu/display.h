@@ -159,7 +159,7 @@ public:
         std::uint32_t width = 0, height = 0;
         float x = 0, y = 0, alpha = 1;
     };
-    static constexpr std::size_t kLabels = 8, kLabelPixels = 256 * 1024;
+    static constexpr std::size_t kLabels = 8, kLabelPixels = 4096 * 1024;
     virtual void SetLabels(std::vector<Label> labels) { (void)labels; }
     virtual std::uint32_t PixelWidth() const { return 0; }
     /* What is shown beside the picture - overlay, reticle, shape, smoothing, the window's size - as a number: another one,

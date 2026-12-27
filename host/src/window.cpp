@@ -375,7 +375,8 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
     // A scripted run (--virtual-time) takes only its own presses: not those
     // of a controller in use on the PC (PS2HOST_REAL_PADS=1: it reads them).
     ps2gpu::UseControllers(!VirtualClock() || std::getenv("PS2HOST_REAL_PADS") != nullptr);
-    ps2gpu::OpenHidden(bool(g_start_screen));       // (shown by EndStartScreen)
+    // (shown by EndStartScreen; PS2HOST_HIDDEN_WINDOW=1: by whoever tests it, out of the way of who uses the PC)
+    ps2gpu::OpenHidden(bool(g_start_screen) || std::getenv("PS2HOST_HIDDEN_WINDOW") != nullptr);
     std::string error, why_not;
     const char* api = "Vulkan";
     if (want != "d3d11" && want != "sdl") g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
