@@ -687,6 +687,15 @@ void AskGpuSpeed();
 double GpuSpeed();
 /* As the last picture had it (100: whole). Any thread. */
 int WorldScaleNow();
+/* How light the game's shown picture was at the last look (by some of its rows, a few looks a second, nothing waited for): the
+   most of any colour in it and the mean, 0 to 255; `looks` counts them. `frame`: the picture's. Any thread. */
+struct ShownLight {
+    u64 looks = 0, frame = 0;
+    u32 fbp = 0;
+    int most = 0;
+    float mean = 0;
+};
+ShownLight ShownLightNow();
 bool TakePanelMouse(PanelMouseState* state);
 /* The PC settings for a game's own menu (a port's PC SETTINGS screen): each
    one's short name and value in capitals (RESOLUTION, 2X) and a line of help;

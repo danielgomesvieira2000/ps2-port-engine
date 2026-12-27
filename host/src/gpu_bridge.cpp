@@ -55,6 +55,7 @@
 #include <filesystem>
 #include <list>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <set>
@@ -3760,6 +3761,12 @@ void AskGpuSpeed() {
 }
 double GpuSpeed() { return g_speed_found.load(); }
 int WorldScaleNow() { return g_world_now.load(std::memory_order_relaxed); }
+std::mutex g_light_lock;
+ShownLight g_light;
+ShownLight ShownLightNow() {
+    std::lock_guard<std::mutex> hold(g_light_lock);
+    return g_light;
+}
 std::atomic<u32> g_scale_now{1};
 void SetGpuWholeSprites(bool on) { ps2gpu::SetGpuWholeSprites(on); }
 u32 GpuScaleNow() { return g_scale_now.load(std::memory_order_relaxed); }
@@ -4015,6 +4022,26 @@ void SavePageFrame(const std::string& path) {
     PageOverPicture(page, w, h, game, game_w, game_h, &both);
     for (u32& c : both) c = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);     // (WriteBmp's order)
     WriteBmp(path, both, w, w, h);
+}
+
+/* How light the game's shown picture is (ShownLightNow), looked at a few times a second - PS2HOST_LIGHT_LOG=1 (a test): each
+   picture, and said. */
+void LookAtLight(u64 frame) {
+    static const bool each = [] { const char* e = std::getenv("PS2HOST_LIGHT_LOG"); return e && *e != '0'; }();
+    static u64 last = 0;
+    static auto when = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (!each && (VirtualClock() ? frame < last + 15 && frame >= last : now - when < std::chrono::milliseconds(200))) return;
+    last = frame, when = now;
+    u32 fbp = 0, fbw = 0, psm = 0;
+    if (!g_bridge || !gs::TheGs().Displayed(&fbp, &fbw, &psm)) return;
+    g_bridge->renderer->LookAtTarget(fbp, fbw, psm, std::min(gs::TheGs().ShownLines(), 448u), [frame, fbp](std::uint32_t most, float mean) {
+        {
+            std::lock_guard<std::mutex> hold(g_light_lock);
+            ++g_light.looks, g_light.frame = frame, g_light.fbp = fbp, g_light.most = int(most), g_light.mean = mean;
+        }
+        if (each) std::fprintf(stderr, "[light] frame %llu FBP %X: mean %.1f, most %u, the world at %d%%\n", (unsigned long long)frame, unsigned(fbp), mean, unsigned(most), WorldScaleNow());
+    });
 }
 
 /* The displayed target's labels (SendPictureLabels), for the display's next image. */
@@ -4370,6 +4397,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             g_after_effects = false;
             MeasureSpeed();
             LookAtWorldScale();
+            LookAtLight(frame);
             const u32 scale = WantedScale(WindowDisplay());
             if (scale != g_bridge->renderer->Scale()) Rescale(*g_bridge, scale);
             g_scale_now.store(g_bridge->renderer->Scale(), std::memory_order_relaxed);

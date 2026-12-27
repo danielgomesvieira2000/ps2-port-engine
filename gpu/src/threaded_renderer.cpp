@@ -438,6 +438,11 @@ public:
         Drain(10);
         return inner_->DisplayTarget(fbp, fbw, psm, image, layout, width, height);
     }
+    bool LookAtTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t gs_rows,
+                      std::function<void(std::uint32_t, float)> seen) override {
+        Drain(10);
+        return inner_->LookAtTarget(fbp, fbw, psm, gs_rows, std::move(seen));
+    }
     bool ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::vector<std::uint32_t>* pixels,
                     std::uint32_t* width, std::uint32_t* height) override {
         Drain(11);

@@ -785,6 +785,8 @@ public:
                     std::uint32_t* width, std::uint32_t* height) override;
     bool ReadTargetFull(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::vector<std::uint32_t>* pixels,
                         std::uint32_t* width, std::uint32_t* height) override;
+    bool LookAtTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t gs_rows,
+                      std::function<void(std::uint32_t, float)> seen) override;
     bool ReadTexture(std::uint64_t key, std::vector<std::uint32_t>* pixels, std::uint32_t* width,
                      std::uint32_t* height) override;
     bool ReadImage(Image& image, std::vector<std::uint32_t>* pixels);
@@ -4885,6 +4887,49 @@ bool VulkanGsRenderer::ReadTargetFull(std::uint32_t fbp, std::uint32_t fbw, std:
     *width = t.pw();
     *height = t.ph();
     g_.Destroy(buffer);
+    return true;
+}
+
+bool VulkanGsRenderer::LookAtTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t gs_rows,
+                                    std::function<void(std::uint32_t, float)> seen) {
+    constexpr std::uint32_t kRows = 12;
+    auto found = targets_.find(Key{fbp, fbw, psm});
+    if (found == targets_.end() || !found->second.image || found->second.state == gfx::State::kUndefined) return false;
+    Kick();                                 // (what was drawn into it, before the copy)
+    Image& t = found->second;
+    const std::uint32_t width = t.pw(), rows = std::min(std::uint32_t(t.Down(std::int32_t(gs_rows))), t.ph());
+    if (!width || rows < kRows) return false;
+    void* mapped = nullptr;
+    const gfx::Buffer buffer = Buffer(std::uint64_t(width) * kRows * 4, gfx::kUseCopyTo, &mapped);
+    if (!buffer) return false;
+    g_.Record([&](gfx::Commands* cmd) {
+        const gfx::State was = t.state;
+        g_msaa_quiet = true;                // (read alone)
+        Transition(cmd, t, gfx::State::kCopyFrom);
+        for (std::uint32_t i = 0; i < kRows; ++i) {
+            gfx::BufferImageCopy copy{};
+            copy.offset = std::uint64_t(width) * i * 4;
+            copy.y = std::int32_t((2 * i + 1) * rows / (2 * kRows));
+            copy.width = width;
+            copy.height = 1;
+            cmd->CopyToBuffer(t.image, buffer, copy);
+        }
+        Transition(cmd, t, was);
+        g_msaa_quiet = false;
+        g_.Mark(cmd, kProfReadback);
+    });
+    g_.AfterSubmit([this, buffer, mapped, width, seen = std::move(seen)] {
+        const std::uint32_t* from = static_cast<const std::uint32_t*>(mapped);
+        std::uint32_t most = 0;
+        std::uint64_t sum = 0;
+        for (std::uint32_t i = 0; i < width * kRows; ++i)
+            for (int shift = 0; shift < 24; shift += 8) {
+                const std::uint32_t c = from[i] >> shift & 0xFF;
+                most = std::max(most, c), sum += c;
+            }
+        g_.Destroy(buffer);
+        seen(most, float(double(sum) / (3.0 * width * kRows)));
+    });
     return true;
 }
 

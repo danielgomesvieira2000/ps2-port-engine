@@ -23,6 +23,7 @@
 #define PS2GPU_GS_RENDERER_H
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -512,6 +513,14 @@ public:
     virtual bool ReadTargetFull(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm,
                                 std::vector<std::uint32_t>* pixels, std::uint32_t* width, std::uint32_t* height) {
         return ReadTarget(fbp, fbw, psm, pixels, width, height);
+    }
+    /* How light a target is, by a few of its rows across its upper `gs_rows`: copied in the target's turn, and `seen` told once the
+       GPU has done it - the most of any colour there, and the mean, 0 to 255 -, nothing waited for. On the renderer's own
+       thread. False: no such target. */
+    virtual bool LookAtTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t gs_rows,
+                              std::function<void(std::uint32_t most, float mean)> seen) {
+        (void)fbp, (void)fbw, (void)psm, (void)gs_rows, (void)seen;
+        return false;
     }
 };
 std::unique_ptr<GsRenderer> CreateGsRenderer(Gpu& gpu, std::string* error);
