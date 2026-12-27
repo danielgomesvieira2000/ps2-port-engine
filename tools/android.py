@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -204,7 +205,7 @@ def manifest(game, settings: dict) -> str:
             android:screenOrientation="sensorLandscape"
             android:resizeableActivity="false"
             android:preferMinimalPostProcessing="true"
-            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            android:configChanges="mcc|mnc|touchscreen|density|colorMode|layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -256,6 +257,19 @@ def keystore(t) -> tuple:
     return path, password
 
 
+CHANGES, CHANGED_RESOURCES = 0x5000FFFF, 0x80000000      # the manifest's configChanges; ActivityInfo.CONFIG_ASSETS_PATHS
+
+
+def every_change(manifest_binary: bytes) -> bytes:
+    """The finished manifest with the one change aapt2 has no word for: the system's resources replaced (another
+    wallpaper's colours; once shortly after each boot). Not taken on, the activity is made anew for it, and SDL ends the
+    program at a second onCreate: the game would be gone in the middle of play."""
+    old, new = (struct.pack("<I", v) for v in (CHANGES, CHANGES | CHANGED_RESOURCES))
+    if manifest_binary.count(old) != 1:
+        sys.exit("android.py: configChanges is not in the manifest as expected (CHANGES)")
+    return manifest_binary.replace(old, new)
+
+
 def apk(game, libraries: dict, t) -> str:
     settings = port._game_json(game)
     version = settings.get("version", "0.0.0")
@@ -296,8 +310,10 @@ def apk(game, libraries: dict, t) -> str:
     # The dex and the libraries: the libraries stored, not compressed (loaded
     # from the APK where they are: page-aligned by zipalign -P 16).
     unaligned = os.path.join(stage, "unaligned.apk")
-    shutil.copyfile(base, unaligned)
-    with zipfile.ZipFile(unaligned, "a") as z:
+    with zipfile.ZipFile(base) as made, zipfile.ZipFile(unaligned, "w") as z:
+        for entry in made.infolist():
+            data = made.read(entry)
+            z.writestr(entry, every_change(data) if entry.filename == "AndroidManifest.xml" else data)
         z.write(os.path.join(stage, "classes.dex"), "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
         for abi, library in libraries.items():
             z.write(library, "lib/%s/lib%s.so" % (abi, target_name(game)), compress_type=zipfile.ZIP_STORED)
