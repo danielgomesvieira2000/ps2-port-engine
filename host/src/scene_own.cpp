@@ -304,17 +304,14 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     return Declined::kNo;
 }
 
-bool Wanted(std::uint64_t frame) {
+bool Wanted(std::uint64_t mesh) {
     static unsigned from = 0, to = ~0u;
     static const bool some = [] {
         const char* e = std::getenv("PS2HOST_OWN_RENDERER_DRAWS");
         return e && std::sscanf(e, "%u-%u", &from, &to) == 2;
     }();
     if (!some) return true;
-    static std::uint64_t now = ~std::uint64_t(0);
-    static unsigned at = 0;
-    if (frame != now) now = frame, at = 0;
-    const unsigned n = at++;
+    const unsigned n = unsigned((mesh * 0x9E3779B97F4A7C15ull) >> 48);
     return n >= from && n <= to;
 }
 

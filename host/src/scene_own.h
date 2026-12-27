@@ -41,9 +41,9 @@ bool FigureMeshOf(const std::uint32_t* quads, std::size_t quad_count, const std:
 ps2gpu::scene::Declined FigureOf(const ps2gpu::GsDrawState& state, const float* header, std::size_t quads, const MeshFacts& mesh,
                                  ps2gpu::scene::Draw* draw, ps2gpu::scene::FigureLight* light, ps2gpu::scene::Extra* extra);
 
-/* PS2HOST_OWN_RENDERER_DRAWS=<from>-<to>: of a frame's draws only those, the others left to the other renderer - to find the
-   one a difference comes from. */
-bool Wanted(std::uint64_t frame);
+/* PS2HOST_OWN_RENDERER_DRAWS=<from>-<to>: only the meshes whose number - 0 to 65535, made of the key, the same in every run -
+   is of those, the others left to the other renderer: to find, by halving, the one a difference comes from. */
+bool Wanted(std::uint64_t mesh);
 
 /* Counted, and said now and then (PS2HOST_OWN_RENDERER_LOG=1: each kind's first ones too). */
 void Count(ps2gpu::scene::Declined why, const ps2gpu::GsDrawState& state);

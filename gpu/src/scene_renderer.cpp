@@ -17,8 +17,10 @@
 #include "world_noclip_holes_detail_frag.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ps2gpu {
@@ -264,7 +266,12 @@ gfx::Pipeline SceneRenderer::PipelineFor(std::uint32_t key) {
         const auto queued = std::find(queue_.begin(), queue_.end(), key);
         if (queued != queue_.end()) queue_.erase(queued), queue_.push_front(key);
         wake_.notify_all();
+        const auto began = std::chrono::steady_clock::now();
         wake_.wait(hold, [&] { return at->second.done; });
+        static const bool log = std::getenv("PS2HOST_PIPELINE_LOG") != nullptr;
+        if (log)
+            std::fprintf(stderr, "[gpu] the scene's pipeline %03X waited for: %.1f ms\n", key,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
     }
     return known = at->second.pipeline;
 }
@@ -370,7 +377,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     }
     d.flags = (m.textured ? 1u : 0u) | (m.fogged ? 2u : 0u) | (m.clamp_x ? 32u : 0u) |
               (m.clamp_y ? 64u : 0u) | std::uint32_t(m.filter) << 2 | std::uint32_t(std::min<int>(m.anisotropy, 16)) << 8 | std::uint32_t(m.alpha_least) << 16 |
-              std::uint32_t(m.alpha_most) << 24;
+              std::uint32_t(m.alpha_most) << 24 | (m.blend != scene::Blend::kNone && m.blend != scene::Blend::kAlpha ? 128u : 0u);
     d.amount = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? m.amount : 1.0f;
     d.alpha = m.blend == scene::Blend::kNone ? kSharedOpaque / 128.0f : 1.0f / 128.0f;
     for (int l = 0; l < 3; ++l) d.fog_colour[l] = m.fog_colour[l] * 255.0f;

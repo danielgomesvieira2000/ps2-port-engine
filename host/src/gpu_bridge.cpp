@@ -1649,7 +1649,7 @@ void OwnMeshGone(Bridge& s, u64 key) {
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count) {
     ps2gpu::scene::Draw draw;
-    if (!scene_own::Wanted(FrameNumber())) return false;
+    if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
     if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count)) why = scene_own::DrawOf(state, header, mesh->second, &draw);
@@ -1666,7 +1666,7 @@ bool OwnFigure(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float
     ps2gpu::scene::Draw draw;
     ps2gpu::scene::FigureLight light;
     ps2gpu::scene::Extra extra;
-    if (!scene_own::Wanted(FrameNumber())) return false;
+    if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
     if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count))

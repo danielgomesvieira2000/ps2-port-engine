@@ -24,7 +24,7 @@ struct Draw {
     uint light;         // a figure's: the first of its light's rows
     uint bones;         // ...and of its bones'
 };
-const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u;     // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
+const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u, kStepped = 128u;   // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
 const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u, kFilterTaps = 4u;
 
 // A colour as whole 255ths, cut: the console's arithmetic has whole numbers

@@ -36,12 +36,23 @@ vec4 Taps(Draw d, vec2 dx, vec2 dy) {
         [[dont_unroll]] for (int j = 0; j < levels; ++j) {
             const vec2 size = vec2(textureSize(image, n + j));
             const vec2 at = (floor((from * size - 0.5) * 16.0 + 1.0 / 1024.0) / 16.0 + 0.5 + 1.0 / 1024.0) / size;
-            const vec4 b = floor(textureLod(image, at, float(n + j)) * 255.0 + 1.0 / 64.0);
+            const vec4 b = floor(textureLod(image, at, float(n + j)) * 255.0 + 1.0 / 512.0);
             c = j == 0 ? b : mix(c, b, level - float(n));
         }
         sum += c;
     }
     return floor(sum / taps + 0.5);
+}
+
+// The four texels at `at` (which has a 1024th on it) mixed as the console does, each of the three steps cut to a whole number.
+// What a sampler makes instead is up to two levels lighter: seen by nobody in a wall, but glows lie three and four deep.
+vec4 Stepped(vec2 at, vec2 size) {
+    const vec2 f = floor(fract(at * size - 0.5) * 16.0);
+    vec4 c[4];
+    c[0] = textureGather(image, at, 0), c[1] = textureGather(image, at, 1), c[2] = textureGather(image, at, 2), c[3] = textureGather(image, at, 3);
+    const mat4 of = transpose(mat4(round(c[0] * 255.0), round(c[1] * 255.0), round(c[2] * 255.0), round(c[3] * 255.0)));
+    const vec4 top = of[3] + floor((of[2] - of[3]) * f.x / 16.0), bottom = of[0] + floor((of[1] - of[0]) * f.x / 16.0);
+    return top + floor((bottom - top) * f.y / 16.0);
 }
 
 // The texture's colour, 0 to 255.
@@ -50,7 +61,8 @@ vec4 Texel(Draw d) {
     if (filtered == kFilterGame) {
         // (its place held to sixteenths of a texel, and a 1024th on: the sampler's 8 bits of weight are then these)
         const vec2 at = (floor((uv * d.image.xy - 0.5) * 16.0 + 1.0 / 1024.0) / 16.0 + 0.5 + 1.0 / 1024.0) * d.image.zw;
-        return floor(textureLod(image, at, 0.0) * 255.0 + 1.0 / 64.0);
+        if ((d.flags & kStepped) != 0u) return Stepped(at, d.image.xy);
+        return floor(textureLod(image, at, 0.0) * 255.0 + 1.0 / 512.0);
     }
     const vec2 size = vec2(textureSize(image, 0)), dx = dFdx(uv), dy = dFdy(uv);
     if (filtered == kFilterTaps) return Taps(d, dx, dy);
