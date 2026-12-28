@@ -248,6 +248,8 @@ enum class GsEffectId : std::uint32_t {
     kSceneDepth = 5,    /* the scene's depth saved, for soft particles drawn after (tag bit 2) */
     kDepthOfField = 6,  /* a camera's depth of field, focused on the view's middle */
     kReflections = 7,   /* screen-space reflections on what faces up, from the depth */
+    kShadows = 8,       /* the shadows of the figures the own renderer drew (src/scene_shadows.h): params[0] their strength; params[2]
+                           not 0: none yet, the scene whose figures they are begins */
 };
 struct GsEffect {
     GsEffectId id = GsEffectId::kTint;

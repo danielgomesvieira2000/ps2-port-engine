@@ -39,6 +39,7 @@
 
 #include "gfx.h"
 #include "scene_renderer.h"
+#include "scene_shadows.h"
 #include "gpu_shared.h"
 #include "effects.h"
 #include "whole_file.h"
@@ -756,6 +757,7 @@ public:
         if (g_say_targets.exchange(false)) SayTargets();
         g_.Flush();
         ++frame_;
+        if (scene_ && shadows_asked_ && frame_ > shadows_asked_ + 600) scene_->KeepCasters(false), shadows_asked_ = 0;
         EvictReplacements();
         SavePipelineCache();
     }
@@ -1041,6 +1043,8 @@ private:
     /* The own renderer (StartScene): its draws wait in it, all for the picture scene_state_ names, until anything else is
        drawn or asked (Flush, DrawTriangles) - it and pending_ never both hold something. */
     std::unique_ptr<SceneRenderer> scene_;
+    std::unique_ptr<SceneShadows> scene_shadows_;
+    std::uint64_t shadows_asked_ = 0;       // the picture they were asked for last (frame_)
     GsDrawState scene_state_;
     Image* scene_picture_ = nullptr;
     std::vector<gfx::Image> scene_sampled_;     // (a deferred pass's: what they sample)
@@ -2435,6 +2439,10 @@ void VulkanGsRenderer::RecordShuffle() {
 
 void VulkanGsRenderer::RunEffect(const GsEffect& e) {
     if (!effects_.ready()) return;
+    if (e.id == GsEffectId::kShadows && e.params[2] != 0.0f) {      // (a scene begins: its figures are those to come)
+        if (scene_) scene_->KeepCasters(true), scene_->ForgetCasters(), shadows_asked_ = frame_ + 1;
+        return;
+    }
     Flush();                                    // the draws before it, recorded
     // (MSAA: the effect writes the image - its twin filled again from it)
     auto target = targets_.find(Key{e.fbp, e.fbw, e.psm});
@@ -2451,6 +2459,18 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
     view.pw = t.pw();
     view.ph = t.ph();
     view.scale = t.scale;
+    if (e.id == GsEffectId::kShadows) {
+        if (!scene_) return;
+        if (!scene_shadows_) {
+            scene_shadows_ = std::make_unique<SceneShadows>(g_);
+            if (!scene_shadows_->Init(cache_)) std::fprintf(stderr, "[ps2gpu] no shadows of the figures: something of theirs could not be made\n");
+        }
+        // PS2HOST_SHADOWS_LOG=1: what there was to throw one, now and then.
+        static const bool log = std::getenv("PS2HOST_SHADOWS_LOG") != nullptr;
+        static std::uint64_t told = 0;
+        if (log && told++ % 30 == 0) scene_shadows_->Say(scene_->casters(), d != nullptr);
+        if (!d || scene_->casters().meshes.empty()) return;
+    }
     if (t.own_x > 0) view.scale = std::max(1u, std::uint32_t(std::lround(t.own_y))), view.area = t.Pixels(e.x0, e.y0, e.x1, e.y1);
     g_.Record([&](gfx::Commands* cmd) {
         drawn_ = DrawState{};
@@ -2464,7 +2484,19 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kCompute);
         }
         Transition(cmd, t, gfx::State::kStorage);
-        effects_.Record(cmd, e, view);
+        if (e.id == GsEffectId::kShadows) {
+            SceneShadows::Target on;
+            on.colour = t.view, on.depth = view.depth_view;
+            on.viewport[0] = t.own_x > 0 ? float(t.width) * t.own_x : float(t.pw());
+            on.viewport[1] = t.own_y > 0 ? float(t.height) * t.own_y : float(t.ph());
+            on.picture[0] = float(t.width), on.picture[1] = float(t.height);
+            on.area = t.Pixels(e.x0, e.y0, e.x1, e.y1);
+            on.width = t.pw(), on.height = t.ph();
+            g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, e.params[0], e.params[1]);
+            scene_->ForgetCasters();
+        } else {
+            effects_.Record(cmd, e, view);
+        }
         MemoryBarrier(cmd);                     // (what it wrote, to the draws after: the scene's depth)
         ++g_dispatches;
         g_.Mark(cmd, kProfEffects);
@@ -5236,6 +5268,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     while (cache_saving_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     g_.Submit();
     g_.WaitIdle();
+    scene_shadows_.reset();
     scene_.reset();
     for (auto& [key, t] : levelled_) DestroyTexture(t);
     for (auto& [key, t] : targets_) DestroyImage(t);

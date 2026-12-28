@@ -281,6 +281,8 @@ void GsNativeEnd(u32 count);
 /* Whether native draws are drawn: the GPU bridge's renderer draws meshes and
    PS2HOST_NATIVE_DRAW=1 (SetGsNativeDraws, the bridge's). */
 bool GsNativeDraws();
+/* The characters are drawn by the own renderer (it knows them as figures: GsEffectId::kShadows). */
+bool OwnFiguresDrawn();
 void SetGsNativeDraws(bool on);
 /* The player's NATIVE RENDERER (PC SETTINGS; the setting native_renderer, on by default): native draws on where
    the renderer draws meshes, now (PS2HOST_NATIVE_DRAW=0 off whatever it says). */

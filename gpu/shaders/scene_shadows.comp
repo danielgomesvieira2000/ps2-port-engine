@@ -1,0 +1,207 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// The figures' shadows laid on a picture (src/scene_shadows.cpp): each pixel's place in the world from the depth buffer,
+// looked up in each figure's square of the shadows' depth image. Near what throws it a shadow's edge is sharp, farther
+// away soft, as under a lamp of some size.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef D3D11
+// (feature level 11_0 loads no RGBA8 from an unordered-access view: as words)
+layout(set = 0, binding = 0, r32ui) uniform uimage2D target;
+vec4 LoadTarget(ivec2 at) { return unpackUnorm4x8(imageLoad(target, at).x); }
+void StoreTarget(ivec2 at, vec4 c) { imageStore(target, at, uvec4(packUnorm4x8(c))); }
+#else
+layout(set = 0, binding = 0, rgba8) uniform image2D target;
+vec4 LoadTarget(ivec2 at) { return imageLoad(target, at); }
+void StoreTarget(ivec2 at, vec4 c) { imageStore(target, at, c); }
+#endif
+layout(set = 0, binding = 1) uniform sampler2D depth_image;     // the picture's; larger is nearer
+layout(set = 0, binding = 2) uniform sampler2D seen;            // the figures', from their lights; larger is nearer to the light
+
+struct Figure {
+    vec4 across, down, toward;      // a place in the world to its square (0 to 1) and its depth (0 to 1)
+    vec4 light;                     // where the light comes from; w: how much of a shadow it throws
+    vec4 square;                    // its corner in `seen`, its size there (0 to 1); w: that size in texels
+    vec4 size;                      // the world's units its square is wide, its depth is deep; the height it stands at
+};
+layout(set = 0, binding = 3, std430) readonly buffer Figures {
+    ivec4 area;                     // the pixels to look at: x0, y0, x1, y1
+    vec4 eye;                       // the camera; w: how many figures
+    vec4 along_x, along_y, along;   // a pixel's way from it, a unit of distance long; along.w: the farthest seen
+    vec4 depths;                    // the distance of a depth: x / (depth - y); z: how it is to be looked at (a test's)
+    Figure figures[];
+};
+
+const float kFades = 190.0, kGone = 380.0;          // how far below what throws it a shadow fades, is gone
+
+float Distance(float d) { return depths.x / (d - depths.y); }
+vec3 Way(vec2 pixel) { return along_x.xyz * pixel.x + along_y.xyz * pixel.y + along.xyz; }
+vec3 PlaceAt(ivec2 at, out float away) {
+    const float d = texelFetch(depth_image, clamp(at, ivec2(0), textureSize(depth_image, 0) - 1), 0).r;
+    away = d > 0.0 ? Distance(d) : 1e9;
+    return eye.xyz + Way(vec2(at) + 0.5) * away;
+}
+
+// How much of the light reaches a place, from the figure's square: 1 all of it.
+float Reaches(Figure f, vec3 place, vec3 normal, vec2 turn) {
+    const float facing = dot(normal, f.light.xyz);
+    if (facing <= 0.2) return 1.0;                  // (turned away: in its own shade already)
+    // a step out of the surface, more the more it slants, and one to the light: else it shades itself, cloth its next fold
+    const float texel = f.size.x / f.square.w;
+    const vec4 at = vec4(place + normal * texel * (1.0 + 2.0 * sqrt(max(1.0 - facing * facing, 0.0))) + f.light.xyz * (texel + 2.0), 1.0);
+    const vec2 uv = vec2(dot(f.across, at), dot(f.down, at));
+    const float mine = dot(f.toward, at);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || mine >= 1.0) return 1.0;
+    if (mine < -kGone / f.size.y) return 1.0;
+    // What is between here and the light, and how far from here: the wider the edge.
+    const float edge = 1.5 / f.square.w;
+    float far = 0.0, found = 0.0;
+    const float look = 7.0 / f.size.x;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        const float r = sqrt((float(i) + 0.5) / 8.0), a = float(i) * 2.3999632;
+        const vec2 o = vec2(cos(a), sin(a)) * r;
+        const vec2 to = clamp(uv + vec2(o.x * turn.x - o.y * turn.y, o.x * turn.y + o.y * turn.x) * look, vec2(edge), vec2(1.0 - edge));
+        const float there = textureLod(seen, f.square.xy + to * f.square.z, 0.0).r;
+        if (there > mine && there > 0.0) far += there - mine, found += 1.0;
+    }
+    if (found == 0.0) return 1.0;
+    far = far / found * f.size.y;
+    const float wide = clamp(1.2 + far * 0.055, 1.8, 14.0) / f.size.x;
+    float shade = 0.0;
+    [[unroll]] for (int i = 0; i < 16; ++i) {
+        const float r = sqrt((float(i) + 0.5) / 16.0), a = float(i) * 2.3999632;
+        const vec2 o = vec2(cos(a), sin(a)) * r;
+        const vec2 to = clamp(uv + vec2(o.x * turn.x - o.y * turn.y, o.x * turn.y + o.y * turn.x) * wide, vec2(edge), vec2(1.0 - edge));
+        // the four texels around it, each compared, then mixed
+        const vec2 p = (f.square.xy + to * f.square.z) * vec2(textureSize(seen, 0)) - 0.5;
+        const vec2 w = fract(p);
+        const vec4 four = vec4(greaterThan(textureGather(seen, (floor(p) + 1.0) / vec2(textureSize(seen, 0)), 0), vec4(max(mine, 1e-7))));
+        shade += mix(mix(four.w, four.z, w.x), mix(four.x, four.y, w.x), w.y);
+    }
+    shade /= 16.0;
+    // (none from a hand's breadth away: a fold of cloth on the next one, a few triangles that are not that exact)
+    shade *= smoothstep(0.2, 0.7, facing) * (1.0 - smoothstep(kFades, kGone, far)) * smoothstep(2.0, 8.0, far) * f.light.w;
+    return 1.0 - shade;
+}
+
+void main() {
+    const ivec2 at = area.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, area.zw))) return;
+    float away;
+    vec3 place = PlaceAt(at, away);
+    // Is it within any figure's square at all? What has no depth - a wet street, drawn over what it mirrors - lies at the
+    // height that figure stands at.
+    const int n = int(eye.w);
+    const bool none = away >= along.w;
+    const vec3 way = Way(vec2(at) + 0.5);
+    bool any_near = false;
+    float beyond;                                   // (or the place beside it: this one may be a gap's)
+    const vec3 next = PlaceAt(at + ivec2(4, 0), beyond);
+    for (int i = 0; i < 2 * n && !any_near; ++i) {
+        const Figure f = figures[i >> 1];
+        vec3 look = (i & 1) == 0 ? place : next;
+        if (none) {
+            const float to = (f.size.z - eye.y) / min(way.y, -1e-6);
+            if ((i & 1) != 0 || way.y >= 0.0 || to <= 0.0) continue;
+            look = eye.xyz + way * to;
+        }
+        const vec4 p = vec4(look, 1.0);
+        const vec2 uv = vec2(dot(f.across, p), dot(f.down, p));
+        const float mine = dot(f.toward, p);
+        any_near = all(greaterThan(uv, vec2(-0.02))) && all(lessThan(uv, vec2(1.02))) && mine < 1.0 && mine > -kGone / f.size.y;
+        if (any_near && none) place = look;
+    }
+    if (!any_near && depths.z != 3.0) return;
+    // The surface: as it is beside this pixel, on the side that leads on to it best (one over the distance runs straight across
+    // the picture on a plane) - a step or a hair's gap in a floor is no surface of its own.
+    const ivec2 ways[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    vec3 along_side[4];
+    float here[4];                                  // one over the distance here, as each side has it
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        float near_away, far_away;
+        const vec3 near_ = PlaceAt(at + ways[i] * 2, near_away), far_ = PlaceAt(at + ways[i] * 4, far_away);
+        along_side[i] = far_ - near_;
+        here[i] = 2.0 / near_away - 1.0 / far_away;
+    }
+    // (a gap or a sliver: two sides agree, and here is farther, or a little nearer - the place it would be at)
+    float agreed = 0.0, apart = 0.0005;
+    [[unroll]] for (int i = 0; i < 3; ++i)
+        [[unroll]] for (int k = i + 1; k < 4; ++k) {
+            const float by = abs(here[i] / here[k] - 1.0);
+            if (by < apart) apart = by, agreed = 0.5 * (here[i] + here[k]);
+        }
+    const float nearer = 1.0 / (away * max(agreed, 1e-9)) - 1.0;
+    if (!none && agreed > 0.0 && (nearer < -0.0008 || (nearer > 0.0008 && nearer < 0.015))) {
+        away = 1.0 / agreed;
+        place = eye.xyz + Way(vec2(at) + 0.5) * away;
+    }
+    if (away >= along.w && !none) return;
+    const vec4 off = abs(vec4(here[0], here[1], here[2], here[3]) * away - 1.0);
+    const vec3 dx = off.x < off.y ? -along_side[0] : along_side[1], dy = off.z < off.w ? -along_side[2] : along_side[3];
+    vec3 normal = cross(dx, dy);
+    normal *= inversesqrt(max(dot(normal, normal), 1e-30));
+    if (dot(normal, eye.xyz - place) < 0.0) normal = -normal;
+    if (none) {
+        normal = vec3(0.0, 1.0, 0.0);
+    } else {
+        // Rounder than the triangles are: over a hand's breadth to each side, where the surface goes on that far - each triangle
+        // of a leg in or out of the light by itself is what the eye takes for dirt.
+        const float reach = 3.0;                    // (of the world's units)
+        const int wide = clamp(int(reach / max(length(along_x.xyz) * away, 1e-6) + 0.5), 2, 48);
+        vec3 side[4];
+        float over[4];
+        bool goes[4];
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            float there;
+            side[i] = PlaceAt(at + ways[i] * wide, there) - place;
+            over[i] = 1.0 / there;
+            const float flat_by = dot(side[i], normal);
+            goes[i] = there < along.w && abs(flat_by) < reach && dot(side[i], side[i]) < 9.0 * reach * reach;
+        }
+        // (left and right, above and below say the same of here, and here is farther, or a little nearer: a gap, a sliver -
+        // the place it would be at; on a plane that is where it is)
+        const float mid = 0.25 * (over[0] + over[1] + over[2] + over[3]);
+        if (abs(over[0] + over[1] - over[2] - over[3]) < 0.004 * mid && 1.0 / away < mid * 1.02) {
+            const vec3 was = place;
+            away = 1.0 / mid;
+            place = eye.xyz + way * away;
+            [[unroll]] for (int i = 0; i < 4; ++i) side[i] += was - place;
+        }
+        // (both ends as far off, this between them: one surface, whatever the pixels next to it say - a gap in a floor again)
+        const vec3 bent_x = side[0] + side[1], bent_y = side[2] + side[3];
+        const float even = 0.36 * reach * reach;
+        const bool whole = dot(bent_x, bent_x) < even && dot(bent_y, bent_y) < even;
+        if (whole) goes = bool[4](true, true, true, true);
+        const vec3 wx = goes[0] && goes[1] ? side[1] - side[0] : goes[1] ? side[1] : goes[0] ? -side[0] : dx;
+        const vec3 wy = goes[2] && goes[3] ? side[3] - side[2] : goes[3] ? side[3] : goes[2] ? -side[2] : dy;
+        vec3 round_ = cross(wx, wy);
+        round_ *= inversesqrt(max(dot(round_, round_), 1e-30));
+        if (dot(round_, eye.xyz - place) < 0.0) round_ = -round_;
+        if (whole || dot(round_, normal) > 0.3) normal = round_;
+    }
+    // Each pixel's looks turned a little otherwise than its neighbours', the same in each picture: no bands, nothing that crawls.
+    const float spin = 6.2831853 * fract(52.9829189 * fract(0.06711056 * float(at.x) + 0.00583715 * float(at.y)));
+    const vec2 turn = vec2(cos(spin), sin(spin));
+    float lit = 1.0;
+    for (int i = 0; i < n; ++i) lit = min(lit, Reaches(figures[i], place, normal, turn));
+    if (depths.z == 4.0) {                          // (why a place is lit: no depth, no two sides agreed, it faces away)
+        StoreTarget(at, vec4(none ? 1.0 : 0.0, agreed == 0.0 ? 0.5 : 0.0, normal.y < 0.7 ? 0.5 : 0.0, LoadTarget(at).a));
+        return;
+    }
+    if (depths.z == 1.0) {                          // (a test's: the surfaces)
+        StoreTarget(at, vec4(normal * 0.5 + 0.5, LoadTarget(at).a));
+        return;
+    }
+    if (depths.z == 3.0) {                          // (what the lights see, in the picture's corner)
+        const float s = texelFetch(seen, min(at - area.xy, textureSize(seen, 0) - 1), 0).r;
+        StoreTarget(at, vec4(vec3(s) * 0.5, LoadTarget(at).a));
+        return;
+    }
+    if (depths.z >= 2.0) {                          // (the shadows alone; 10 on: one figure's, scene_shadows.cpp)
+        StoreTarget(at, vec4(vec3(lit * 0.5), LoadTarget(at).a));
+        return;
+    }
+    if (lit >= 0.999) return;
+    const vec4 c = LoadTarget(at);
+    StoreTarget(at, vec4(c.rgb * lit, c.a));
+}

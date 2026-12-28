@@ -1,0 +1,426 @@
+#include "scene_shadows.h"
+
+#include "world_shadow_vert.h"
+#include "world_shadow_frag.h"
+#include "scene_shadows_comp.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace ps2gpu {
+
+namespace {
+
+struct V3 {
+    float x = 0, y = 0, z = 0;
+};
+V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+V3 operator*(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V3 Cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+V3 Unit(V3 a) {
+    const float l = std::sqrt(Dot(a, a));
+    return l > 1e-12f ? a * (1.0f / l) : V3{0, 1, 0};
+}
+float Bright(const float c[3]) { return std::max(0.0f, 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]); }
+
+/* One figure: the meshes under one light, near one another. */
+struct Figure {
+    std::vector<std::size_t> meshes;
+    const scene::FigureLight* light;
+    const float* ambient;
+    V3 low, high;
+};
+
+struct FigureRecord {
+    float across[4], down[4], toward[4], light[4], square[4], size[4];
+};
+struct LayRecord {
+    std::int32_t area[4];
+    float eye[4], along_x[4], along_y[4], along[4], depths[4];
+};
+static_assert(sizeof(FigureRecord) == 96 && sizeof(LayRecord) == 96);
+
+/* Where the light on a figure comes from, all three taken together by how bright each is there; and how much of all the
+   light that is. Never from lower than some 45 degrees up: a lamp at the height of a face would throw a shadow through the
+   whole room, and the walls that stop it are not looked at. */
+V3 From(const Figure& f, float* share) {
+    const V3 middle = (f.low + f.high) * 0.5f;
+    V3 sum;
+    float all = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        V3 l{f.light->from[i][0], f.light->from[i][1], f.light->from[i][2]};
+        float bright = Bright(f.light->angle[i]);
+        if (i) {
+            l = l - middle;
+            const float away = std::sqrt(Dot(l, l));
+            bright *= std::min(f.light->reach[i] / std::max(away, 1e-6f), 1.0f);
+        }
+        if (Dot(l, l) < 1e-12f || !(bright > 0.0f)) continue;
+        sum = sum + Unit(l) * bright;
+        all += bright;
+    }
+    const float around = Bright(f.ambient);
+    *share = all > 0.0f ? all / (all + around) : 0.0f;
+    if (all <= 0.0f || Dot(sum, sum) < 1e-8f * all * all) return {0, 1, 0};
+    V3 way = Unit(sum);
+    constexpr float kLeast = 0.72f;
+    if (way.y < kLeast) {
+        const float flat = std::sqrt(way.x * way.x + way.z * way.z), to = std::sqrt(1.0f - kLeast * kLeast);
+        way = flat > 1e-6f ? V3{way.x / flat * to, kLeast, way.z / flat * to} : V3{0, 1, 0};
+    }
+    return way;
+}
+
+}  // namespace
+
+SceneShadows::~SceneShadows() {
+    for (Ring& r : rings_) {
+        for (Chunk& c : r.chunks) g_.Destroy(c.buffer);
+        g_.Destroy(r.pool);
+    }
+    g_.Destroy(rows_pool_);
+    g_.Destroy(draw_), g_.Destroy(lay_);
+    g_.Destroy(draw_layout_), g_.Destroy(lay_pipeline_layout_);
+    g_.Destroy(rows_layout_), g_.Destroy(lay_layout_);
+    g_.Destroy(vertex_), g_.Destroy(pixel_), g_.Destroy(compute_);
+    g_.Destroy(nearest_);
+    g_.Destroy(view_), g_.Destroy(image_);
+}
+
+bool SceneShadows::Init(gfx::PipelineCache cache) {
+    if (ready_ || failed_) return ready_;
+    failed_ = true;
+    gfx::ImageDesc image;
+    image.width = image.height = kSize;
+    image.format = gfx::Format::kDepth32Stencil8;
+    image.use = gfx::kUseDepth | gfx::kUseSampled;
+    image.alone = true;
+    if (g_.MakeImage(image, &image_) != gfx::Made::kYes) return false;
+    if (!(view_ = g_.MakeView(image_, image.format, gfx::kDepth, 1))) return false;
+    vertex_ = g_.MakeShader(spirv_world_shadow_vert, sizeof spirv_world_shadow_vert);
+    pixel_ = g_.MakeShader(spirv_world_shadow_frag, sizeof spirv_world_shadow_frag);
+    compute_ = g_.MakeShader(spirv_scene_shadows_comp, sizeof spirv_scene_shadows_comp);
+    if (!vertex_ || !pixel_ || !compute_) return false;
+    const gfx::SetLayoutEntry rows{0, gfx::Binding::kStorageBuffer, gfx::kVertexStage};
+    const gfx::SetLayoutEntry lay[4] = {{0, gfx::Binding::kStorageImage, gfx::kComputeStage},
+                                        {1, gfx::Binding::kSampledImage, gfx::kComputeStage},
+                                        {2, gfx::Binding::kSampledImage, gfx::kComputeStage},
+                                        {3, gfx::Binding::kStorageBuffer, gfx::kComputeStage}};
+    rows_layout_ = g_.MakeSetLayout(&rows, 1), lay_layout_ = g_.MakeSetLayout(lay, 4);
+    if (!rows_layout_ || !lay_layout_) return false;
+    const gfx::PushRange push{gfx::kVertexStage, 0, 8};
+    draw_layout_ = g_.MakePipelineLayout(&rows_layout_, 1, &push, 1);
+    lay_pipeline_layout_ = g_.MakePipelineLayout(&lay_layout_, 1, nullptr, 0);
+    if (!draw_layout_ || !lay_pipeline_layout_) return false;
+    const gfx::VertexBuffer buffer{0, std::uint32_t(sizeof(scene::FigureVertex))};
+    const gfx::VertexField fields[3] = {{0, 0, gfx::Format::kRgb32Float, 0},
+                                        {1, 0, gfx::Format::kRgba32Float, 32},
+                                        {2, 0, gfx::Format::kR32Uint, 48}};
+    gfx::GraphicsDesc d;
+    d.vertex = vertex_, d.fragment = pixel_, d.layout = draw_layout_;
+    d.vertex_buffers = &buffer, d.vertex_buffer_count = 1;
+    d.vertex_fields = fields, d.vertex_field_count = 3;
+    d.colour = false;
+    d.depth_test = d.depth_write = true, d.depth_compare = gfx::Compare::kGreaterOrEqual;
+    if (!(draw_ = g_.MakeGraphicsPipeline(d, cache))) return false;
+    if (!(lay_ = g_.MakeComputePipeline(compute_, lay_pipeline_layout_, cache))) return false;
+    const gfx::SetPoolSize one{gfx::Binding::kStorageBuffer, 64};
+    if (!(rows_pool_ = g_.MakeSetPool(64, &one, 1, false))) return false;
+    const gfx::SetPoolSize sizes[3] = {{gfx::Binding::kStorageImage, kSets}, {gfx::Binding::kSampledImage, 2 * kSets},
+                                       {gfx::Binding::kStorageBuffer, kSets}};
+    for (Ring& r : rings_)
+        if (!(r.pool = g_.MakeSetPool(kSets, sizes, 3, false))) return false;
+    if (!(nearest_ = g_.MakeSampler({}))) return false;
+    failed_ = false, ready_ = true;
+    return true;
+}
+
+void SceneShadows::Follow(const float at[3], float from[3], float* share) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto seconds = [&](const Followed& f) { return std::chrono::duration<float>(now - f.when).count(); };
+    followed_.erase(std::remove_if(followed_.begin(), followed_.end(), [&](const Followed& f) { return seconds(f) > 0.5f; }),
+                    followed_.end());
+    Followed* mine = nullptr;
+    float nearest = 60.0f * 60.0f;
+    for (Followed& f : followed_) {
+        const float x = f.at[0] - at[0], y = f.at[1] - at[1], z = f.at[2] - at[2], d = x * x + y * y + z * z;
+        if (d < nearest) nearest = d, mine = &f;
+    }
+    if (!mine) {
+        followed_.push_back({{at[0], at[1], at[2]}, {from[0], from[1], from[2]}, *share, now});
+        return;
+    }
+    constexpr float kTime = 0.7f;           // (seconds; a lamp's flicker is some tenths of one)
+    const float part = 1.0f - std::exp(-seconds(*mine) / kTime);
+    const V3 was{mine->from[0], mine->from[1], mine->from[2]}, is{from[0], from[1], from[2]};
+    const V3 to = Unit(was + (is - was) * part);
+    *share = mine->share += (*share - mine->share) * part;
+    from[0] = mine->from[0] = to.x, from[1] = mine->from[1] = to.y, from[2] = mine->from[2] = to.z;
+    std::copy(at, at + 3, mine->at), mine->when = now;
+}
+
+SceneShadows::Chunk* SceneShadows::Room(std::uint32_t bytes, std::uint32_t* at) {
+    Ring& ring = rings_[g_.slot()];
+    if (!ring.reset_pending) {
+        ring.reset_pending = true;
+        g_.AfterSubmit([this, &ring] {
+            ring.chunk = 0, ring.used = 0, ring.sets = 0, ring.reset_pending = false;
+            g_.ResetSetPool(ring.pool);
+        });
+    }
+    bytes = (bytes + 255) & ~255u;
+    if (bytes > kBytes || ring.sets >= kSets) return nullptr;
+    if (ring.chunk < ring.chunks.size() && ring.used + bytes > kBytes) ++ring.chunk, ring.used = 0;
+    if (ring.chunk == ring.chunks.size()) {
+        Chunk c;
+        void* mapped = nullptr;
+        c.buffer = g_.MakeBuffer(kBytes, gfx::kUseStorage, gfx::Memory::kHost, &mapped);
+        c.rows = mapped ? g_.MakeSet(rows_pool_, rows_layout_) : nullptr;
+        if (!c.rows) return g_.Destroy(c.buffer), nullptr;
+        c.mapped = static_cast<std::uint8_t*>(mapped);
+        const gfx::SetWrite write = gfx::SetWrite::Data(0, c.buffer);
+        g_.WriteSet(c.rows, &write, 1);
+        ring.chunks.push_back(c), ring.used = 0;
+    }
+    *at = ring.used;
+    ring.used += bytes;
+    return &ring.chunks[ring.chunk];
+}
+
+void SceneShadows::Say(const SceneRenderer::Casters& casters, bool depth) const {
+    std::fprintf(stderr, "[shadows] %s, depth %d, %zu meshes\n", ready_ ? "ready" : "not ready", int(depth), casters.meshes.size());
+    const scene::FigureLight* last = nullptr;
+    for (const SceneRenderer::Caster& c : casters.meshes) {
+        if (last && !std::memcmp(last, &c.light, sizeof c.light)) continue;
+        last = &c.light;
+        std::fprintf(stderr, "[shadows]  %u triangles, %u balls, %u rows of bones\n", c.count / 3, c.balls, c.rows);
+        Figure f{{}, &c.light, c.ambient, {c.low[0], c.low[1], c.low[2]}, {c.high[0], c.high[1], c.high[2]}};
+        float share = 0.0f;
+        const V3 from = From(f, &share);
+        std::fprintf(stderr, "[shadows]  %g %g %g to %g %g %g, solid %g, ambient %g; light from %g %g %g, %g of all\n", c.low[0], c.low[1], c.low[2],
+                     c.high[0], c.high[1], c.high[2], c.solid, Bright(c.ambient), from.x, from.y, from.z, share);
+        for (int i = 0; i < 3; ++i)
+            std::fprintf(stderr, "[shadows]    %d: %g %g %g reach %g bright %g, around %g\n", i, c.light.from[i][0], c.light.from[i][1], c.light.from[i][2],
+                         c.light.reach[i], Bright(c.light.angle[i]), Bright(c.light.around[i]));
+    }
+}
+
+std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, float strength,
+                                 float look) {
+    if (!ready_ || casters.meshes.empty() || !target.area.extent.width || !target.area.extent.height) return 0;
+    constexpr float kGone = 380.0f;         // (how far below one its shadow ends: scene_shadows.comp's)
+    constexpr std::size_t kBody = 6;        // (the parts a body has at least)
+    constexpr float kThing = 80.0f;         // (the longest thing in a hand)
+    // The figures: a mesh belongs to the one before it under the same light whose place it touches (a hand's thing, hair).
+    std::vector<Figure> figures;
+    for (std::size_t i = 0; i < casters.meshes.size(); ++i) {
+        const SceneRenderer::Caster& c = casters.meshes[i];
+        const V3 low{c.low[0], c.low[1], c.low[2]}, high{c.high[0], c.high[1], c.high[2]}, size = high - low;
+        if (c.balls < kBody && std::max({size.x, size.y, size.z}) > kThing) continue;       // (a crate, a door: see below)
+        Figure* to = nullptr;
+        for (std::size_t k = figures.size(); k-- > 0 && !to;) {
+            Figure& f = figures[k];
+            if (std::memcmp(f.light, &c.light, sizeof c.light) != 0) continue;
+            const float apart = 25.0f;
+            if (low.x < f.high.x + apart && high.x > f.low.x - apart && low.y < f.high.y + apart && high.y > f.low.y - apart &&
+                low.z < f.high.z + apart && high.z > f.low.z - apart)
+                to = &f;
+        }
+        if (!to) figures.push_back({{}, &c.light, c.ambient, low, high}), to = &figures.back();
+        to->meshes.push_back(i);
+        to->low = {std::min(to->low.x, low.x), std::min(to->low.y, low.y), std::min(to->low.z, low.z)};
+        to->high = {std::max(to->high.x, high.x), std::max(to->high.y, high.y), std::max(to->high.z, high.z)};
+    }
+    // Bodies alone throw one, and the small things on them (a gun has its own light): a crate or a door the game draws the same
+    // way stands in a room whose picture has its shadow already.
+    const auto parts = [&](const Figure& f) {
+        std::size_t n = 0;
+        for (const std::size_t i : f.meshes) n += casters.meshes[i].balls;
+        return n;
+    };
+    for (std::size_t k = figures.size(); k-- > 0;) {
+        if (parts(figures[k]) >= kBody) continue;
+        const Figure thing = std::move(figures[k]);
+        figures.erase(figures.begin() + std::ptrdiff_t(k));
+        const V3 at = (thing.low + thing.high) * 0.5f;
+        for (Figure& f : figures) {
+            constexpr float kNear = 12.0f;
+            if (parts(f) < kBody || at.x < f.low.x - kNear || at.x > f.high.x + kNear || at.y < f.low.y - kNear || at.y > f.high.y + kNear ||
+                at.z < f.low.z - kNear || at.z > f.high.z + kNear)
+                continue;
+            f.meshes.insert(f.meshes.end(), thing.meshes.begin(), thing.meshes.end());
+            break;
+        }
+    }
+    if (figures.empty()) return 0;
+    // The camera, from the view all of them were drawn by: x and y in the game's pixels times w, z, w.
+    const float (*m)[4] = casters.view.to_picture;
+    const V3 ax{m[0][0], m[1][0], m[2][0]}, ay{m[0][1], m[1][1], m[2][1]}, az{m[0][2], m[1][2], m[2][2]}, aw{m[0][3], m[1][3], m[2][3]};
+    const V3 c0 = Cross(ay, aw), c1 = Cross(aw, ax), c2 = Cross(ax, ay);        // (the inverse's columns, times det)
+    const double det = double(ax.x) * c0.x + double(ax.y) * c0.y + double(ax.z) * c0.z;
+    const float ww = Dot(aw, aw);
+    if (!(std::fabs(det) > 1e-20) || !(ww > 1e-20f)) return 0;
+    const float over = float(1.0 / det);
+    const V3 ix = c0 * over, iy = c1 * over, iw = c2 * over;
+    const V3 eye = (ix * m[3][0] + iy * m[3][1] + iw * m[3][3]) * -1.0f;
+    const float alpha = Dot(az, aw) / ww;                           // depth = alpha + beta / distance
+    const float beta = m[3][2] - alpha * m[3][3];
+    if (beta == 0.0f) return 0;
+    const float px = target.picture[0] / target.viewport[0], py = target.picture[1] / target.viewport[1];
+    const V3 along_x = ix * px, along_y = iy * py, along = ix * casters.view.corner[0] + iy * casters.view.corner[1] + iw;
+
+    // The nearest first: a square each for as many as there are.
+    const auto away = [&](const Figure& f) { return Dot((f.low + f.high) * 0.5f - eye, (f.low + f.high) * 0.5f - eye); };
+    std::sort(figures.begin(), figures.end(), [&](const Figure& a, const Figure& b) { return away(a) < away(b); });
+    if (figures.size() > kAcross * kAcross) figures.resize(kAcross * kAcross);
+
+    if (look >= 10.0f) {                    // (a test's: one figure's alone)
+        const std::size_t one = std::size_t(look) - 10;
+        if (one >= figures.size()) return 0;
+        figures = {figures[one]};
+        for (const std::size_t i : figures[0].meshes)
+            std::fprintf(stderr, "[shadows] alone: %u triangles, %u balls, %g %g %g to %g %g %g\n", casters.meshes[i].count / 3, casters.meshes[i].balls,
+                         casters.meshes[i].low[0], casters.meshes[i].low[1], casters.meshes[i].low[2], casters.meshes[i].high[0], casters.meshes[i].high[1],
+                         casters.meshes[i].high[2]);
+    }
+    // Their records, and the rows their meshes stand by.
+    std::size_t rows = figures.size() * 3;
+    for (const Figure& f : figures)
+        for (const std::size_t i : f.meshes) rows += casters.meshes[i].rows;
+    const std::uint32_t lay_bytes = std::uint32_t(sizeof(LayRecord) + figures.size() * sizeof(FigureRecord));
+    const std::uint32_t lay_room = (lay_bytes + 255) & ~255u;
+    std::uint32_t at = 0;
+    Chunk* chunk = Room(lay_room + std::uint32_t(rows * 16), &at);
+    if (!chunk) return 0;
+    LayRecord lay{};
+    std::vector<FigureRecord> records(figures.size());
+    float* to_rows = reinterpret_cast<float*>(chunk->mapped + at + lay_room);
+    std::uint32_t row = (at + lay_room) / 16;
+    struct Draw {
+        const SceneRenderer::Caster* caster;
+        std::uint32_t which[2], square;
+    };
+    std::vector<Draw> draws;
+    // (what of the picture the shadows can reach: the corners of each one's box and of where it ends)
+    float left = 1e30f, top = 1e30f, right = -1e30f, bottom = -1e30f;
+    bool whole = false;
+    const auto put = [&](const void* from, std::size_t count) { std::memcpy(to_rows, from, count * 16), to_rows += count * 4, row += std::uint32_t(count); };
+    for (std::size_t k = 0; k < figures.size(); ++k) {
+        const Figure& f = figures[k];
+        float share = 0.0f;
+        V3 light = From(f, &share);
+        const V3 middle = (f.low + f.high) * 0.5f;
+        Follow(&middle.x, &light.x, &share);
+        const V3 side = Unit(std::fabs(light.y) < 0.99f ? Cross({0, 1, 0}, light) : Cross({1, 0, 0}, light)), other = Cross(light, side);
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        float solid = 0.0f, floor = 1e30f;
+        for (const std::size_t i : f.meshes) {
+            const SceneRenderer::Caster& c = casters.meshes[i];
+            solid = std::max(solid, c.solid), floor = std::min(floor, c.floor);
+            for (std::uint32_t s = 0; s < c.balls; ++s) {
+                const float* ball = &casters.balls[(std::size_t(c.first_ball) + s) * 4];
+                const V3 p{ball[0], ball[1], ball[2]};
+                const float on[3] = {Dot(p, side), Dot(p, other), Dot(p, light)};
+                for (int l = 0; l < 3; ++l) lo[l] = std::min(lo[l], on[l] - ball[3]), hi[l] = std::max(hi[l], on[l] + ball[3]);
+            }
+        }
+        const float wide = std::max({hi[0] - lo[0], hi[1] - lo[1], 1.0f}) * 1.02f + 32.0f;      // (room for the soft edge)
+        const float deep = std::max(hi[2] - lo[2], 1.0f) * 1.01f + 1.0f;
+        const float mx = (lo[0] + hi[0]) * 0.5f, my = (lo[1] + hi[1]) * 0.5f;
+        FigureRecord& r = records[k];
+        const auto line = [](float* to, V3 v, float by, float add) { to[0] = v.x * by, to[1] = v.y * by, to[2] = v.z * by, to[3] = add; };
+        line(r.across, side, 1.0f / wide, 0.5f - mx / wide);
+        line(r.down, other, 1.0f / wide, 0.5f - my / wide);
+        line(r.toward, light, 1.0f / deep, (0.5f - lo[2]) / deep);
+        r.light[0] = light.x, r.light[1] = light.y, r.light[2] = light.z;
+        r.light[3] = std::clamp((0.38f + 0.42f * share) * strength * solid, 0.0f, 1.0f);
+        const std::uint32_t square = std::uint32_t(k);
+        r.square[0] = float(square % kAcross) / kAcross, r.square[1] = float(square / kAcross) / kAcross;
+        r.square[2] = 1.0f / kAcross, r.square[3] = float(kSquare);
+        r.size[0] = wide, r.size[1] = deep, r.size[2] = floor;
+        const std::uint32_t light_row = row;
+        put(r.across, 3);
+        for (const std::size_t i : f.meshes) {
+            const SceneRenderer::Caster& c = casters.meshes[i];
+            const std::uint32_t bones = row - c.first_bone;
+            put(&casters.rows[std::size_t(c.first_row) * 4], c.rows);
+            draws.push_back({&c, {light_row, bones}, square});
+        }
+        for (int corner = 0; corner < 8; ++corner) {
+            const V3 p = side * (mx + (corner & 1 ? 0.5f : -0.5f) * wide) + other * (my + (corner & 2 ? 0.5f : -0.5f) * wide) +
+                         light * (corner & 4 ? hi[2] : lo[2] - kGone);
+            const float w = Dot(p, aw) + m[3][3];
+            if (w < 1.0f) {
+                whole = true;
+                break;
+            }
+            const float x = ((Dot(p, ax) + m[3][0]) / w - casters.view.corner[0]) / px, y = ((Dot(p, ay) + m[3][1]) / w - casters.view.corner[1]) / py;
+            left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
+        }
+    }
+    const gfx::Rect& area = target.area;
+    const float ax0 = float(area.offset.x), ay0 = float(area.offset.y), ax1 = ax0 + float(area.extent.width), ay1 = ay0 + float(area.extent.height);
+    if (whole || look == 3.0f) left = ax0, top = ay0, right = ax1, bottom = ay1;
+    lay.area[0] = std::int32_t(std::clamp(std::floor(left) - 1.0f, ax0, ax1)), lay.area[1] = std::int32_t(std::clamp(std::floor(top) - 1.0f, ay0, ay1));
+    lay.area[2] = std::int32_t(std::clamp(std::ceil(right) + 1.0f, ax0, ax1)), lay.area[3] = std::int32_t(std::clamp(std::ceil(bottom) + 1.0f, ay0, ay1));
+    if (lay.area[2] <= lay.area[0] || lay.area[3] <= lay.area[1]) return 0;
+    const auto three = [](float* to, V3 v, float fourth) { to[0] = v.x, to[1] = v.y, to[2] = v.z, to[3] = fourth; };
+    three(lay.eye, eye, float(figures.size()));
+    three(lay.along_x, along_x, 0), three(lay.along_y, along_y, 0), three(lay.along, along, 1e8f);
+    lay.depths[0] = beta, lay.depths[1] = alpha, lay.depths[2] = look;
+    std::memcpy(chunk->mapped + at, &lay, sizeof lay);
+    std::memcpy(chunk->mapped + at + sizeof lay, records.data(), records.size() * sizeof records[0]);
+    g_.HostWrote(chunk->buffer, at, lay_room + rows * 16);
+
+    // As the lights see them.
+    const std::uint32_t aspects = gfx::kDepth | gfx::kStencil;
+    cmd->Move(image_, aspects, 1, state_, gfx::State::kDepthTarget, gfx::kComputeStage);
+    gfx::Attachment depth;
+    depth.view = view_, depth.load = gfx::Load::kClear, depth.store = gfx::Store::kKeep;
+    gfx::Pass pass;
+    pass.area = {{0, 0}, {kSize, kSize}}, pass.whole = {kSize, kSize}, pass.depth = &depth;
+    cmd->BeginPass(pass);
+    cmd->BindPipeline(gfx::Point::kGraphics, draw_);
+    cmd->BindSets(gfx::Point::kGraphics, draw_layout_, 0, 1, &chunk->rows);
+    std::uint32_t square = ~0u;
+    gfx::Buffer meshes = nullptr;
+    for (const Draw& d : draws) {
+        if (d.square != square) {
+            square = d.square;
+            const std::int32_t x = std::int32_t(square % kAcross * kSquare), y = std::int32_t(square / kAcross * kSquare);
+            cmd->SetViewport({float(x), float(y), float(kSquare), float(kSquare), 0, 1});
+            cmd->SetScissor({{x, y}, {kSquare, kSquare}});
+        }
+        if (d.caster->buffer != meshes) {
+            meshes = d.caster->buffer;
+            const std::uint64_t none = 0;
+            cmd->BindVertexBuffers(1, &meshes, &none, nullptr);
+            cmd->BindIndices(meshes, 0);
+        }
+        cmd->Push(draw_layout_, gfx::kVertexStage, 0, 8, d.which);
+        cmd->DrawIndexed(d.caster->count, d.caster->first, d.caster->base);
+    }
+    cmd->EndPass();
+    cmd->Move(image_, aspects, 1, gfx::State::kDepthTarget, state_ = gfx::State::kDepthSampled, gfx::kComputeStage);
+
+    // And on the picture.
+    Ring& ring = rings_[g_.slot()];
+    const gfx::Set set = g_.MakeSet(ring.pool, lay_layout_);
+    if (!set) return 0;
+    ++ring.sets;
+    const gfx::SetWrite writes[4] = {gfx::SetWrite::Storage(0, target.colour),
+                                     gfx::SetWrite::Sampled(1, nearest_, target.depth, gfx::State::kDepthSampled),
+                                     gfx::SetWrite::Sampled(2, nearest_, view_, gfx::State::kDepthSampled),
+                                     gfx::SetWrite::Data(3, chunk->buffer, at, lay_bytes)};
+    g_.WriteSet(set, writes, 4);
+    cmd->BindPipeline(gfx::Point::kCompute, lay_);
+    cmd->BindSets(gfx::Point::kCompute, lay_pipeline_layout_, 0, 1, &set);
+    cmd->Dispatch(std::uint32_t(lay.area[2] - lay.area[0] + 7) / 8, std::uint32_t(lay.area[3] - lay.area[1] + 7) / 8, 1);
+    return figures.size();
+}
+
+}  // namespace ps2gpu

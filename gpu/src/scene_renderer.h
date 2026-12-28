@@ -71,6 +71,32 @@ public:
        draws. `wrote_depth`, `read_depth`: whether any did. */
     std::size_t Record(gfx::Commands* cmd, std::uint32_t samples, bool* read_depth, bool* wrote_depth);
 
+    /* The figures of a picture as they were added, for their shadows (scene_shadows.h): each mesh with its bones' rows, the
+       light on it and what of the world it fills. Kept while they are asked for (KeepCasters), until the next picture or view. */
+    struct Caster {
+        gfx::Buffer buffer = nullptr;
+        std::int32_t base = 0;
+        std::uint32_t first = 0, count = 0;
+        std::uint32_t first_row = 0, rows = 0, first_bone = 0;      // in Casters::rows; what its vertices call the first
+        std::uint32_t first_ball = 0, balls = 0;                    // in Casters::balls: what its vertices are within
+        float floor = 1e30f;                // the lowest of it: what it stands on
+        float solid = 1.0f;                 // (a figure fading away: less)
+        scene::FigureLight light;
+        float ambient[3] = {}, low[3] = {}, high[3] = {};
+    };
+    struct Casters {
+        std::vector<Caster> meshes;
+        std::vector<float> rows, balls;
+        scene::Thing view;                  // the view they were drawn by
+        float picture[2] = {};
+    };
+    void KeepCasters(bool keep) {
+        keep_casters_ = keep;
+        if (!keep) ForgetCasters();
+    }
+    void ForgetCasters() { casters_.meshes.clear(), casters_.rows.clear(), casters_.balls.clear(); }
+    const Casters& casters() const { return casters_; }
+
 private:
     /* The records, as shaders/world.glsl has them. */
     struct ThingRecord {
@@ -97,7 +123,12 @@ private:
         std::uint32_t first = 0, count = 0; // its indices
         std::uint32_t least_alpha = 0;
         bool figure = false;
+        /* A figure's: what of it each bone moves, a ball about it in the mesh's space (its row; x, y, z, how far). */
+        std::vector<std::pair<std::uint32_t, std::array<float, 7>>> parts;
     };
+    void AddCaster(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra, float width, float height);
+    bool keep_casters_ = false;
+    Casters casters_;
     void Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
               std::size_t index_count, std::uint32_t least_alpha, bool figure);
     std::unordered_map<std::uint64_t, Mesh> meshes_;

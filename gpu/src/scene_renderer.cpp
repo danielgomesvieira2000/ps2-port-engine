@@ -293,7 +293,74 @@ void SceneRenderer::UploadMesh(std::uint64_t key, const scene::Vertex* vertices,
 
 void SceneRenderer::UploadMesh(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
                                std::size_t index_count) {
+    const bool fresh = !meshes_.count(key);
     Hold(key, vertices, count, sizeof *vertices, indices, index_count, 1, true);        // (its alpha is the draw's)
+    const auto held = meshes_.find(key);
+    if (!fresh || held == meshes_.end()) return;
+    // What each bone moves: a box, its ball.
+    std::map<std::uint32_t, std::array<float, 6>> boxes;
+    for (std::size_t i = 0; i < index_count; ++i) {
+        const scene::FigureVertex& v = vertices[indices[i]];
+        const bool mixed = v.weights[0] != 0.0f || v.weights[1] != 0.0f || v.weights[2] != 0.0f || v.weights[3] != 0.0f;
+        for (int k = 0; k < (mixed ? 4 : 1); ++k) {
+            if (mixed && v.weights[k] == 0.0f) continue;
+            const auto [at, first] = boxes.try_emplace(v.bones[k]);
+            for (int l = 0; l < 3; ++l) {
+                at->second[l] = first ? v.place[l] : std::min(at->second[l], v.place[l]);
+                at->second[3 + l] = first ? v.place[l] : std::max(at->second[3 + l], v.place[l]);
+            }
+        }
+    }
+    for (const auto& [bone, box] : boxes) {
+        std::array<float, 7> ball{};
+        for (int l = 0; l < 3; ++l) {
+            ball[l] = (box[l] + box[3 + l]) * 0.5f;
+            ball[4 + l] = box[3 + l] - ball[l];
+            ball[3] += ball[4 + l] * ball[4 + l];
+        }
+        ball[3] = std::sqrt(ball[3]);
+        held->second.parts.emplace_back(bone, ball);
+    }
+}
+
+/* A figure's mesh kept for its shadow: a solid one, all its triangles - those turned from the camera throw one too. */
+void SceneRenderer::AddCaster(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra, float width, float height) {
+    const bool solid = draw.material.blend == scene::Blend::kNone || draw.material.blend == scene::Blend::kAlpha;
+    if (!draw.material.depth_write || !solid || casters_.meshes.size() >= 1024) return;
+    if (!casters_.meshes.empty() && (std::memcmp(casters_.view.to_picture, draw.thing.to_picture, sizeof draw.thing.to_picture) != 0 ||
+                                     casters_.picture[0] != width || casters_.picture[1] != height))
+        ForgetCasters();                    // (another view: a menu's figure)
+    if (casters_.meshes.empty()) casters_.view = draw.thing, casters_.picture[0] = width, casters_.picture[1] = height;
+    Caster c;
+    c.buffer = mesh.block->buffer, c.base = mesh.base, c.first = mesh.first, c.count = mesh.count;
+    c.light = *extra.light, c.first_bone = draw.first_bone, c.rows = extra.bone_rows;
+    std::memcpy(c.ambient, draw.thing.ambient, sizeof c.ambient);
+    c.solid = draw.material.blend == scene::Blend::kAlpha ? std::min(draw.thing.tint[3] / 128.0f, 1.0f) : 1.0f;
+    const std::size_t floats = std::size_t(extra.bone_rows) * 4;
+    if (!casters_.meshes.empty() && casters_.meshes.back().rows == c.rows &&
+        !std::memcmp(&casters_.rows[casters_.rows.size() - floats], extra.bones, floats * 4)) {
+        c.first_row = casters_.meshes.back().first_row;
+    } else {
+        c.first_row = std::uint32_t(casters_.rows.size() / 4);
+        casters_.rows.insert(casters_.rows.end(), extra.bones, extra.bones + floats);
+    }
+    c.first_ball = std::uint32_t(casters_.balls.size() / 4);
+    for (int l = 0; l < 3; ++l) c.low[l] = 1e30f, c.high[l] = -1e30f;
+    for (const auto& [bone, ball] : mesh.parts) {
+        if (bone < c.first_bone || bone - c.first_bone + 4 > c.rows) continue;
+        const float* row = extra.bones + std::size_t(bone - c.first_bone) * 4;
+        float at[4] = {}, most = 0.0f;
+        for (int k = 0; k < 3; ++k) most = std::max(most, row[k * 4] * row[k * 4] + row[k * 4 + 1] * row[k * 4 + 1] + row[k * 4 + 2] * row[k * 4 + 2]);
+        at[3] = ball[3] * std::sqrt(most);
+        for (int l = 0; l < 3; ++l) {
+            at[l] = row[l] * ball[0] + row[4 + l] * ball[1] + row[8 + l] * ball[2] + row[12 + l];
+            c.low[l] = std::min(c.low[l], at[l] - at[3]), c.high[l] = std::max(c.high[l], at[l] + at[3]);
+        }
+        c.floor = std::min(c.floor, at[1] - std::fabs(row[1]) * ball[4] - std::fabs(row[5]) * ball[5] - std::fabs(row[9]) * ball[6]);
+        if (!(std::fabs(at[0]) + std::fabs(at[1]) + std::fabs(at[2]) + at[3] < 1e7f)) return;     // (nowhere)
+        casters_.balls.insert(casters_.balls.end(), at, at + 4), ++c.balls;
+    }
+    if (c.balls) casters_.meshes.push_back(c);
 }
 
 void SceneRenderer::Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
@@ -410,6 +477,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
         d.light = rows_begin_, d.bones = rows_begin_ + kLightRows - draw.first_bone;
     }
     records_.push_back(d);
+    if (keep_casters_ && mesh.figure) AddCaster(mesh, draw, extra, picture_width, picture_height);
     const std::uint32_t list = std::uint32_t(lists_.size());
     if (extra.indices) lists_.insert(lists_.end(), extra.indices, extra.indices + extra.index_count);
     std::uint32_t key = std::uint32_t(m.blend) | (holes ? kHoles : 0u) | (images.detail ? kDetail : 0u) | (mesh.figure ? kFigure : 0u);

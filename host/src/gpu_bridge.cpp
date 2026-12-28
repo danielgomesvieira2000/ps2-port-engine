@@ -272,7 +272,7 @@ struct Cached {
     u64 bytes = 0;                  // its image's on the GPU (every level), for the cache's budget
 };
 
-bool g_own_rooms = false, g_own_figures = false;       // the own renderer draws the rooms, the characters (scene_own.h)
+std::atomic<bool> g_own_rooms{false}, g_own_figures{false};       // the own renderer draws the rooms, the characters (scene_own.h)
 
 struct Bridge {
     std::unique_ptr<ps2gpu::Gpu> gpu;
@@ -1703,7 +1703,7 @@ void OwnMeshGone(Bridge& s, u64 key) {
 /* The rooms and characters drawn by the other renderer from here on: why. */
 void NoOwnRenderer(const char* why) {
     if (g_own_rooms || g_own_figures) std::fprintf(stderr, "[own renderer] off: %s - the other one draws\n", why);
-    g_own_rooms = g_own_figures = false;
+    g_own_rooms = false, g_own_figures = false;
 }
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count) {
@@ -4882,6 +4882,8 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
 }
 
 #endif
+
+bool OwnFiguresDrawn() { return g_own_figures && !ps2gpu::SceneBroken(); }
 
 void ApplyNativeRendererSetting() {
     const char* native = std::getenv("PS2HOST_NATIVE_DRAW");
