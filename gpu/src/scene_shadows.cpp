@@ -392,7 +392,9 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     std::vector<Draw> draws;
     // (what of the picture the shadows can reach: the corners of each one's box and of where it ends)
     float left = 1e30f, top = 1e30f, right = -1e30f, bottom = -1e30f;
-    bool whole = false;
+    std::uint32_t seen = 0;                 // (those whose shadow can be in it)
+    const gfx::Rect& area = target.area;
+    const float ax0 = float(area.offset.x), ay0 = float(area.offset.y), ax1 = ax0 + float(area.extent.width), ay1 = ay0 + float(area.extent.height);
     const auto put = [&](const void* from, std::size_t count) { std::memcpy(to_rows, from, count * 16), to_rows += count * 4, row += std::uint32_t(count); };
     for (std::size_t k = 0; k < figures.size(); ++k) {
         const Figure& f = figures[k];
@@ -419,14 +421,37 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         const float wide = std::max({hi[0] - lo[0], hi[1] - lo[1], 1.0f}) * 1.02f + 32.0f;      // (room for the soft edge)
         const float deep = std::max(hi[2] - lo[2], 1.0f) * 1.01f + 1.0f;
         const float mx = (lo[0] + hi[0]) * 0.5f, my = (lo[1] + hi[1]) * 0.5f;
-        FigureRecord& r = records[k];
+        // What of the picture its square and all below it can be in, cut off before the camera; none of it: it is passed over.
+        float within[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+        const auto corner = [&](int c) {
+            return side * (mx + (c & 1 ? 0.5f : -0.5f) * wide) + other * (my + (c & 2 ? 0.5f : -0.5f) * wide) + light * (c & 4 ? hi[2] : lo[2] - kGone);
+        };
+        const auto reaches = [&](V3 p, float w) {
+            const float x = ((Dot(p, ax) + m[3][0]) / w - casters.view.corner[0]) / px, y = ((Dot(p, ay) + m[3][1]) / w - casters.view.corner[1]) / py;
+            within[0] = std::min(within[0], x), within[1] = std::min(within[1], y), within[2] = std::max(within[2], x), within[3] = std::max(within[3], y);
+        };
+        for (int c = 0; c < 8; ++c) {
+            constexpr float kBefore = 1.0f;
+            const V3 p = corner(c);
+            const float w = Dot(p, aw) + m[3][3];
+            if (w >= kBefore) reaches(p, w);
+            for (int bit = 1; bit < 8; bit <<= 1) {
+                if (c & bit) continue;
+                const V3 q = corner(c | bit);
+                const float v = Dot(q, aw) + m[3][3];
+                if ((w < kBefore) != (v < kBefore)) reaches(p + (q - p) * ((kBefore - w) / (v - w)), kBefore);
+            }
+        }
+        if (!(within[0] < ax1 && within[2] > ax0 && within[1] < ay1 && within[3] > ay0) && look != 3.0f) continue;
+        left = std::min(left, within[0]), top = std::min(top, within[1]), right = std::max(right, within[2]), bottom = std::max(bottom, within[3]);
+        FigureRecord& r = records[seen];
         const auto line = [](float* to, V3 v, float by, float add) { to[0] = v.x * by, to[1] = v.y * by, to[2] = v.z * by, to[3] = add; };
         line(r.across, side, 1.0f / wide, 0.5f - mx / wide);
         line(r.down, other, 1.0f / wide, 0.5f - my / wide);
         line(r.toward, light, 1.0f / deep, (0.5f - lo[2]) / deep);
         r.light[0] = light.x, r.light[1] = light.y, r.light[2] = light.z;
         r.light[3] = std::clamp((0.38f + 0.42f * share) * strength * solid, 0.0f, 1.0f);
-        const std::uint32_t square = std::uint32_t(k);
+        const std::uint32_t square = seen++;
         r.square[0] = float(square % kAcross) / kAcross, r.square[1] = float(square / kAcross) / kAcross;
         r.square[2] = 1.0f / kAcross, r.square[3] = float(kSquare);
         r.size[0] = wide, r.size[1] = deep, r.size[2] = floor;
@@ -438,26 +463,14 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
             put(f.thing ? things[i - first_thing].rows : &casters.rows[std::size_t(c.first_row) * 4], c.rows);
             draws.push_back({&c, {light_row, bones}, square, f.thing});
         }
-        for (int corner = 0; corner < 8; ++corner) {
-            const V3 p = side * (mx + (corner & 1 ? 0.5f : -0.5f) * wide) + other * (my + (corner & 2 ? 0.5f : -0.5f) * wide) +
-                         light * (corner & 4 ? hi[2] : lo[2] - kGone);
-            const float w = Dot(p, aw) + m[3][3];
-            if (w < 1.0f) {
-                whole = true;
-                break;
-            }
-            const float x = ((Dot(p, ax) + m[3][0]) / w - casters.view.corner[0]) / px, y = ((Dot(p, ay) + m[3][1]) / w - casters.view.corner[1]) / py;
-            left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
-        }
     }
-    const gfx::Rect& area = target.area;
-    const float ax0 = float(area.offset.x), ay0 = float(area.offset.y), ax1 = ax0 + float(area.extent.width), ay1 = ay0 + float(area.extent.height);
-    if (whole || look == 3.0f) left = ax0, top = ay0, right = ax1, bottom = ay1;
+    if (!seen) return 0;
+    if (look == 3.0f) left = ax0, top = ay0, right = ax1, bottom = ay1;
     lay.area[0] = std::int32_t(std::clamp(std::floor(left) - 1.0f, ax0, ax1)), lay.area[1] = std::int32_t(std::clamp(std::floor(top) - 1.0f, ay0, ay1));
     lay.area[2] = std::int32_t(std::clamp(std::ceil(right) + 1.0f, ax0, ax1)), lay.area[3] = std::int32_t(std::clamp(std::ceil(bottom) + 1.0f, ay0, ay1));
     if (lay.area[2] <= lay.area[0] || lay.area[3] <= lay.area[1]) return 0;
     const auto three = [](float* to, V3 v, float fourth) { to[0] = v.x, to[1] = v.y, to[2] = v.z, to[3] = fourth; };
-    three(lay.eye, eye, float(figures.size()));
+    three(lay.eye, eye, float(seen));
     three(lay.along_x, along_x, 0), three(lay.along_y, along_y, 0), three(lay.along, along, 1e8f);
     lay.depths[0] = beta, lay.depths[1] = alpha, lay.depths[2] = look;
     three(lay.up, up, 0);
@@ -472,7 +485,7 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     depth.view = view_, depth.load = gfx::Load::kClear, depth.store = gfx::Store::kKeep;
     gfx::Pass pass;
     // (the squares in use alone: the rest is not looked at)
-    const std::uint32_t used = std::uint32_t(figures.size()), rows_used = (used + kAcross - 1) / kAcross;
+    const std::uint32_t used = seen, rows_used = (used + kAcross - 1) / kAcross;
     pass.area = {{0, 0}, {std::min(used, kAcross) * kSquare, rows_used * kSquare}}, pass.whole = {kSize, kSize}, pass.depth = &depth;
     cmd->BeginPass(pass);
     cmd->BindPipeline(gfx::Point::kGraphics, draw_);
@@ -514,7 +527,7 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     cmd->BindSets(gfx::Point::kCompute, lay_pipeline_layout_, 0, 1, &set);
     const std::uint32_t group = how.light ? 16 : 8;     // (pixels across: the light one takes four at once)
     cmd->Dispatch((std::uint32_t(lay.area[2] - lay.area[0]) + group - 1) / group, (std::uint32_t(lay.area[3] - lay.area[1]) + group - 1) / group, 1);
-    return figures.size();
+    return seen;
 }
 
 }  // namespace ps2gpu
