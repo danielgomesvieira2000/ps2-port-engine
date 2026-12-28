@@ -75,6 +75,7 @@
 #include "swizzle_depth_comp.h"
 #include "decode_comp.h"
 #include "decode_image_comp.h"
+#include "mipgen_comp.h"
 #include "patch_comp.h"
 #include "d3d_gs_vert_dxbc.h"
 #include "world_vert.h"
@@ -151,6 +152,7 @@
 #include "d3d_swizzle_depth_dxbc.h"
 #include "d3d_decode_dxbc.h"
 #include "d3d_decode_image_dxbc.h"
+#include "d3d_mipgen_dxbc.h"
 #include "d3d_patch_dxbc.h"
 #include "shuffle_comp.h"
 #include "d3d_shuffle_dxbc.h"
@@ -481,15 +483,16 @@ bool ProbeFused() {
     return fused;
 }
 /* (Asked as the renderer's shaders are made: on its thread, before anything is drawn.) */
+int g_fused = -1;                           // (-1: not asked of this device yet)
 bool Fused() {
-    static const bool fused = [] {
-        std::lock_guard<std::mutex> hold(g_gpu->context_lock);
+    std::lock_guard<std::mutex> hold(g_gpu->context_lock);
+    if (g_fused < 0) {
         const char* e = std::getenv("PS2HOST_D3D11_FUSED");             // (0, 1: to compare)
         const bool found = ProbeFused();
         std::fprintf(stderr, "[d3d11] a vertex shader's multiply-add is %s%s\n", found ? "fused" : "not fused", e ? " (PS2HOST_D3D11_FUSED set)" : "");
-        return e && *e ? *e == '1' : found;
-    }();
-    return fused;
+        g_fused = e && *e ? *e == '1' : found;
+    }
+    return g_fused == 1;
 }
 
 /* A shader's resources by register, from its reflection. */
@@ -818,6 +821,7 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_swizzle_depth_comp, dxbc_d3d_swizzle_depth),
     PS2GPU_SHADER(spirv_decode_comp, dxbc_d3d_decode),
     PS2GPU_SHADER(spirv_decode_image_comp, dxbc_d3d_decode_image),
+    PS2GPU_SHADER(spirv_mipgen_comp, dxbc_d3d_mipgen),
     PS2GPU_SHADER(spirv_patch_comp, dxbc_d3d_patch),
     PS2GPU_SHADER(spirv_shuffle_comp, dxbc_d3d_shuffle),
     PS2GPU_SHADER(spirv_effects_0, dxbc_d3d_effects_0),
@@ -932,15 +936,16 @@ ID3D11DepthStencilView* DsvOf(View* v) {
    as it ends - what draws outside it the Vulkan pass's area leaves out too. Kept by format and size. A multisampled
    target has none (Direct3D 11 copies such an image only whole). */
 void LetGo(Image* image, View* view);       // (their Direct3D objects, below)
+struct Kept {
+    Image image;
+    View view;
+    std::uint64_t used = 0;
+};
+std::map<std::tuple<gfx::Format, std::uint32_t, std::uint32_t>, std::unique_ptr<Kept>> g_stand_ins;
 View* StandIn(View* colour, std::uint32_t width, std::uint32_t height) {
-    struct Kept {
-        Image image;
-        View view;
-        std::uint64_t used = 0;
-    };
+    auto& kept = g_stand_ins;
     constexpr std::size_t kMost = 8;            // (each a screen's size: a changed resolution's went on lying there)
     static std::uint64_t uses = 0;
-    static std::map<std::tuple<gfx::Format, std::uint32_t, std::uint32_t>, std::unique_ptr<Kept>> kept;
     D3D11_TEXTURE2D_DESC d{};
     colour->image->texture->GetDesc(&d);
     if (d.SampleDesc.Count > 1) return nullptr;
@@ -1824,12 +1829,9 @@ std::mutex g_objects_lock;              // the descriptor pools' sets (made from
 /* PS2HOST_D3D11_DEBUG=1 (the device made with the SDK's debug layer): its
    messages to the log at each submission, each once. */
 void SayDebugMessages() {
-    static ID3D11InfoQueue* queue = [] {
-        ID3D11InfoQueue* q = nullptr;
-        if (FAILED(g_gpu->device->QueryInterface(__uuidof(ID3D11InfoQueue), reinterpret_cast<void**>(&q)))) return q;
-        return q;
-    }();
-    if (!queue) return;
+    Held<ID3D11InfoQueue> queue_of;
+    if (FAILED(g_gpu->device->QueryInterface(__uuidof(ID3D11InfoQueue), reinterpret_cast<void**>(&queue_of.p)))) return;
+    ID3D11InfoQueue* const queue = queue_of.p;
     static std::set<std::string> said;
     const UINT64 count = queue->GetNumStoredMessages();
     for (UINT64 i = 0; i < count; ++i) {
@@ -2506,6 +2508,49 @@ void DestroyPipelineObjects(Pipeline* p) {
 
 // --------------------------------------------------------------- the device
 
+/* What the functions above keep from one use to the next is the device's it was made on: let go with it, and as at the
+   start, so that the next device (one made after another was let go) makes its own. Kept, the next one's push constants
+   went to the last one's context: every dispatch and draw of it did nothing. */
+void ForgetDevice() {
+    Release(g_fence);
+    Release(g_context4);
+    g_fence_value = 0;
+    g_fence_tried = false;
+    Release(g_upload_ring);
+    g_upload_at = kUploadRing;
+    g_upload_ring_failed = false;
+    Release(g_push_buffer);
+    Release(g_push_ring);
+    Release(g_context1);
+    g_push_at = kPushRing;
+    ++g_push_generation;
+    g_push_ring_tried = false;
+    Release(g_dynamic_table);
+    g_dynamic_table_bytes = 0;
+    for (auto& [key, state] : g_depth_states) Release(state);
+    g_depth_states.clear();
+    for (auto& [key, copy] : g_copies) {
+        Release(copy.second);
+        Release(copy.first);
+    }
+    g_copies.clear();
+    Release(g_buffer_to_image);
+    Release(g_copy_params);
+    g_buffer_to_image_failed = false;
+    Release(g_depth_upload.vs);
+    Release(g_depth_upload.ps);
+    Release(g_depth_upload.write);
+    Release(g_depth_upload.none);
+    g_depth_upload.failed = false;
+    for (auto& [key, kept] : g_stand_ins)
+        if (kept) LetGo(&kept->image, &kept->view);
+    g_stand_ins.clear();
+    g_fused = -1;
+    std::lock_guard<std::mutex> whole(g_whole_shaders_lock);
+    for (auto& [code, made] : g_whole_shaders) Release(made.shader);
+    g_whole_shaders.clear();
+}
+
 /* gfx's device on a D3D11Gpu. The command lists of the ring are the CPU's until they are submitted; each slot's
    Fence says when the GPU is past it. (Of one device at a time: what the functions above share is the process's.) */
 class D3D11Device final : public gfx::Device {
@@ -2539,9 +2584,7 @@ public:
         }
         for (QueryPool* p : {&timestamps_, &profile_})
             for (ID3D11Query*& q : p->queries) Release(q);
-        std::lock_guard<std::mutex> whole(g_whole_shaders_lock);
-        for (auto& [code, made] : g_whole_shaders) Release(made.shader);
-        g_whole_shaders.clear();
+        ForgetDevice();
     }
 
     gfx::Made MakeImage(const gfx::ImageDesc& desc, gfx::Image* made) override {

@@ -10,7 +10,17 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#ifdef D3D11
+// (Direct3D 11's: the RGBA8 image viewed as 32-bit words - feature level 11_0
+// loads no RGBA8 from an unordered-access view.)
+layout(set = 1, binding = 0, r32ui) uniform uimage2D texels;
+vec4 LoadTexel(ivec2 at) { return unpackUnorm4x8(imageLoad(texels, at).x); }
+void StoreTexel(ivec2 at, vec4 c) { imageStore(texels, at, uvec4(packUnorm4x8(c))); }
+#else
 layout(set = 1, binding = 0, rgba8) uniform image2D texels;
+vec4 LoadTexel(ivec2 at) { return imageLoad(texels, at); }
+void StoreTexel(ivec2 at, vec4 c) { imageStore(texels, at, c); }
+#endif
 
 layout(push_constant) uniform Params {
     uint w, h;              // this level's size
@@ -26,11 +36,11 @@ void main() {
     for (uint dy = 0u; dy < 2u; ++dy)
         for (uint dx = 0u; dx < 2u; ++dx) {
             const ivec2 q = ivec2(int(min(at.x * 2u + dx, p.src_w - 1u)), int(p.src_row + min(at.y * 2u + dy, p.src_h - 1u)));
-            const vec4 c = imageLoad(texels, q);
+            const vec4 c = LoadTexel(q);
             weighted += c.rgb * c.a;
             plain += c.rgb;
             alpha += c.a;
         }
     const vec3 rgb = alpha > 0.0 ? weighted / alpha : plain * 0.25;
-    imageStore(texels, ivec2(int(at.x), int(p.dst_row + at.y)), vec4(rgb, alpha * 0.25));
+    StoreTexel(ivec2(int(at.x), int(p.dst_row + at.y)), vec4(rgb, alpha * 0.25));
 }

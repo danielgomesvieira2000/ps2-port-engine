@@ -3928,6 +3928,13 @@ u32 WantedScale(const ps2gpu::Display* display) {
     return std::min(8u, std::max(ResolutionScale(display), g_least_scale.load(std::memory_order_relaxed)) * SupersamplingFactor());
 }
 
+/* The device of a run without a window: PS2HOST_RENDERER=d3d11 a Direct3D 11 one (a scripted run's regressions on that
+   backend), else Vulkan's. */
+std::unique_ptr<ps2gpu::Gpu> DeviceOfItsOwn(std::string* error) {
+    const char* api = std::getenv("PS2HOST_RENDERER");
+    return api && std::strcmp(api, "d3d11") == 0 ? ps2gpu::CreateD3D11Gpu(error) : ps2gpu::CreateGpu(error);
+}
+
 /* A new internal resolution: what the GPU drew goes to its local memory
    first, the renderer drops its targets and depth buffers, and every image
    comes back from memory at the new size as it is next used. */
@@ -3980,7 +3987,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
         } else {
             b.gpu.reset();
             ps2gpu::DeviceMadeAgain();
-            b.gpu = ps2gpu::CreateGpu(&error);
+            b.gpu = DeviceOfItsOwn(&error);
             if (!b.gpu) ps2gpu::LoseDevice();       // (none: lost still)
             device = b.gpu.get();
         }
@@ -4422,10 +4429,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         return false;
     }
     if (!device) {
-        // (Without a window, PS2HOST_RENDERER=d3d11 draws on a Direct3D 11
-        // device of its own: a scripted run's regressions on that backend.)
-        const char* api = std::getenv("PS2HOST_RENDERER");
-        bridge.gpu = api && std::strcmp(api, "d3d11") == 0 ? ps2gpu::CreateD3D11Gpu(error) : ps2gpu::CreateGpu(error);
+        bridge.gpu = DeviceOfItsOwn(error);
         if (!bridge.gpu) return false;
         device = bridge.gpu.get();
     }
