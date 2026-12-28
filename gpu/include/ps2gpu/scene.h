@@ -71,6 +71,7 @@ struct Material {
     std::uint8_t anisotropy = 1;
     float fog_colour[3] = {};
     Where where = Where::kAll;
+    float soft = 0.0f;              // it fades within this distance of what is behind it (smoke, by a wall); 0: it does not
 };
 /* Whether it is drawn by what the picture has already. */
 inline bool Reads(const Material& m) { return m.blend >= Blend::kPictures || m.where != Where::kAll; }

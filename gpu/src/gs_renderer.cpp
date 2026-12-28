@@ -4397,6 +4397,7 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
         images.under = SampledSet(*copy);
         under_[0] = 0, under_[1] = 0, under_[2] = int(scene_picture_->width) - 1, under_[3] = int(scene_picture_->height) - 1;
     }
+    if (m.soft > 0.0f) images.behind = SceneDepthSet();
     flat_before_ = false;
     scene_->Add(draw, extra, images, float(scene_picture_->width), float(scene_picture_->height));
     if (std::FILE* list = DrawList())

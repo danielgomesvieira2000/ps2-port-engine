@@ -16,6 +16,8 @@
 #include "flat_under_frag.h"
 #include "world_under_frag.h"
 #include "world_noclip_under_frag.h"
+#include "world_soft_frag.h"
+#include "world_noclip_soft_frag.h"
 #include "world_noclip_vert.h"
 #include "world_noclip_frag.h"
 #include "world_noclip_holes_frag.h"
@@ -120,8 +122,10 @@ bool SceneRenderer::Init(gfx::PipelineCache cache, gfx::Set blank) {
     flat_pixel_[1] = shader(spirv_flat_holes_frag, sizeof spirv_flat_holes_frag);
     under_[0] = g_.caps().clip_distance ? shader(spirv_world_under_frag, sizeof spirv_world_under_frag)
                                         : shader(spirv_world_noclip_under_frag, sizeof spirv_world_noclip_under_frag);
+    soft_ = g_.caps().clip_distance ? shader(spirv_world_soft_frag, sizeof spirv_world_soft_frag)
+                                    : shader(spirv_world_noclip_soft_frag, sizeof spirv_world_noclip_soft_frag);
     under_[1] = shader(spirv_flat_under_frag, sizeof spirv_flat_under_frag);
-    if (!flat_vertex_ || !flat_pixel_[0] || !flat_pixel_[1] || !under_[0] || !under_[1]) return false;
+    if (!flat_vertex_ || !flat_pixel_[0] || !flat_pixel_[1] || !under_[0] || !under_[1] || !soft_) return false;
     if (!figure_vertex_ || !figure_pixel_[0] || !figure_pixel_[1] || !figure_pixel_[2] || !figure_pixel_[3]) return false;
     if (!vertex_ || !pixel_[0] || !pixel_[1] || !pixel_[2] || !pixel_[3]) return false;
     const gfx::SetLayoutEntry entries[3] = {
@@ -165,6 +169,7 @@ SceneRenderer::~SceneRenderer() {
     g_.Destroy(flat_vertex_);
     for (gfx::Shader s : flat_pixel_) g_.Destroy(s);
     for (gfx::Shader s : under_) g_.Destroy(s);
+    g_.Destroy(soft_);
 }
 
 // -------------------------------------------------------------- pipelines
@@ -196,6 +201,7 @@ gfx::Pipeline SceneRenderer::Make(std::uint32_t key, std::uint32_t samples) {
     d.vertex_fields = figure ? figure_fields : fields, d.vertex_field_count = figure ? 6 : 5;
     if (flat) d.vertex = flat_vertex_, d.fragment = flat_pixel_[key & kHoles ? 1 : 0], d.vertex_fields = flat_fields, d.vertex_field_count = 5;
     if (key & kUnder) d.fragment = under_[flat ? 1 : 0];
+    if (key & kSoft) d.fragment = soft_;
     d.samples = samples;
     d.blend = BlendOf(scene::Blend(key & 7));
     d.depth_test = true, d.depth_write = true, d.depth_compare = gfx::Compare::kGreaterOrEqual;
@@ -258,6 +264,10 @@ void SceneRenderer::AskAll() {
                             Ask(key | std::uint32_t(figure == kFlat && !write ? scene::DepthTest::kAlways : scene::DepthTest::kNearerOrEqual) << kDepthShift | write, !detail);
                 }
           }
+        for (const scene::Blend blend : {scene::Blend::kAlpha, scene::Blend::kAddAlpha, scene::Blend::kAdd}) {
+            const std::uint32_t key = std::uint32_t(blend) | kSoft | (samples_ > 1 ? kSamples : 0u);
+            Ask(g_.caps().states_in_pipelines ? key | std::uint32_t(scene::DepthTest::kNearerOrEqual) << kDepthShift : key, true);
+        }
         for (const std::uint32_t flat : {0u, kFlat}) {          // (those that read the picture, whose pass has one sample)
             const std::uint32_t key = kUnder | flat;
             if (!g_.caps().states_in_pipelines) Ask(key, true);
@@ -541,7 +551,14 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     const std::uint32_t list = std::uint32_t(lists_.size());
     if (extra.indices) lists_.insert(lists_.end(), extra.indices, extra.indices + extra.index_count);
     std::uint32_t key = reads ? kUnder : std::uint32_t(m.blend) | (holes ? kHoles : 0u) | (images.detail ? kDetail : 0u) | (mesh.figure ? kFigure : 0u);
-    const gfx::Set second = reads ? images.under : images.detail;
+    const bool soft = !reads && !mesh.figure && m.soft > 0.0f && images.behind;
+    if (soft) {
+        key = std::uint32_t(m.blend) | kSoft;
+        DrawRecord& r = records_.back();
+        std::memcpy(&r.light, &m.soft, 4);
+        r.bones = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? 1 : 0;
+    }
+    const gfx::Set second = reads ? images.under : soft ? images.behind : images.detail;
     draws_.push_back({&mesh, images.image ? images.image : blank_, second ? second : blank_, key, m.depth, m.depth_write,
                       rows_begin_, std::uint32_t(rows_.size() / 4), list, std::uint32_t(lists_.size()),
                       std::uint32_t(flats_.size()), std::uint32_t(flats_.size())});

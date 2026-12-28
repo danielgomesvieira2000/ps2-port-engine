@@ -57,6 +57,7 @@ public:
     struct Images {
         gfx::Set image = nullptr, detail = nullptr;
         gfx::Set under = nullptr;           // the picture as it is before the draw, for one that reads it (scene::Reads)
+        gfx::Set behind = nullptr;          // the scene's distances, for one that is soft (Material::soft)
         float width = 1, height = 1;
         float opaque = 1.0f;
         std::uint32_t least_alpha = 0;      // no texel's is less, in 128ths
@@ -165,7 +166,7 @@ private:
     // ---------------------------------------------------------- pipelines
     /* A pipeline's number: the blend, kHoles, kDetail, kSamples; with Caps::states_in_pipelines the depth's test and write. */
     static constexpr std::uint32_t kHoles = 8, kDetail = 16, kSamples = 32, kDepthShift = 6, kDepthWrites = 1u << 8,
-                                   kFigure = 1u << 9, kFlat = 1u << 10, kUnder = 1u << 11;
+                                   kFigure = 1u << 9, kFlat = 1u << 10, kUnder = 1u << 11, kSoft = 1u << 12;
     gfx::Pipeline Make(std::uint32_t key, std::uint32_t samples);
     gfx::Pipeline PipelineFor(std::uint32_t key);
     void Ask(std::uint32_t key, bool waited);
@@ -183,7 +184,7 @@ private:
     std::mutex lock_;
     std::condition_variable wake_;
     std::vector<std::thread> workers_;
-    std::array<gfx::Pipeline, 4096> known_{};        // (the renderer's thread's: PipelineFor's answers)
+    std::array<gfx::Pipeline, 8192> known_{};        // (the renderer's thread's: PipelineFor's answers)
 
     // ------------------------------------------------------------ records
     /* A slot's buffers of records, free again once its commands have run. */
@@ -233,7 +234,7 @@ private:
     gfx::Set blank_ = nullptr;
     gfx::Shader vertex_ = nullptr, pixel_[4] = {};  // (HOLES 1, DETAIL 2)
     gfx::Shader figure_vertex_ = nullptr, figure_pixel_[4] = {};
-    gfx::Shader flat_vertex_ = nullptr, flat_pixel_[2] = {}, under_[2] = {};       // (under_: a mesh's, a flat piece's)
+    gfx::Shader flat_vertex_ = nullptr, flat_pixel_[2] = {}, under_[2] = {}, soft_ = nullptr;       // (under_: a mesh's, a flat piece's)
     gfx::Buffer numbers_ = nullptr;                 // 0, 1, 2...: an instance's number, whatever it is the first of; the flat pieces' indices
 };
 

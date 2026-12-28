@@ -25,6 +25,18 @@ layout(location = 0) out vec4 result;
 #ifdef UNDER
 #include "under.glsl"
 #endif
+#ifdef SOFT
+// The scene before anything soft was drawn: the distance, what makes a depth one (a / 1024 and b), whether there is any.
+layout(set = 1, binding = 0) uniform sampler2D scene_behind;
+
+// How much is left of a pixel so near what is behind it.
+float Soft(float within) {
+    const vec4 behind = texelFetch(scene_behind, ivec2(gl_FragCoord.xy), 0);
+    const float z = gl_FragCoord.z * 8589934592.0;
+    if (behind.a <= 0.5 || z <= behind.b + 0.5) return 1.0;
+    return smoothstep(0.0, 1.0, (behind.r - behind.g * 1024.0 / (z - behind.b)) / within);
+}
+#endif
 
 // The four texels at `at` (which has a 1024th on it) mixed as the console does, each of the three steps cut to a whole number.
 // What a sampler makes instead is up to two levels lighter: seen by nobody in a wall, but glows lie three and four deep.
@@ -144,5 +156,10 @@ void main() {
     result = Under(d, c);
 #else
     result = vec4(c.rgb * d.amount / 255.0, c.a * d.alpha);
+#ifdef SOFT
+    const float left = Soft(uintBitsToFloat(d.light));
+    if ((d.bones & 1u) != 0u) result.rgb *= left;       // (added whole, not by its alpha)
+    else result.a *= left;
+#endif
 #endif
 }

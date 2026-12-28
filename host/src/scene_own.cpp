@@ -21,8 +21,7 @@ bool Asked(Part part) {
         const char* e = std::getenv("PS2HOST_OWN_RENDERER");
         const std::string s = e ? e : "";
         if (s.empty() || s == "0") return 0u;
-        if (s == "1") return std::uint32_t(kRooms | kFigures);
-        if (s == "all") return ~0u;
+        if (s == "1") return ~0u;
         return (s.find("rooms") != std::string::npos ? std::uint32_t(kRooms) : 0u) |
                (s.find("figures") != std::string::npos ? std::uint32_t(kFigures) : 0u) |
                (s.find("flat") != std::string::npos ? std::uint32_t(kFlat) : 0u);
@@ -151,7 +150,8 @@ Declined Away(const float* view, const float* guard) {
 
 Declined MaterialOf(const GsDrawState& s, Material* material) {
     Material& m = *material;
-    if (s.psm != 0 || s.sprite || (s.tag & (1u | 4u | 8u))) return Declined::kTarget;
+    if (s.psm != 0 || s.sprite || (s.tag & (1u | 8u)) || ((s.tag & 4u) && !(s.tag >> 16))) return Declined::kTarget;
+    if (s.tag & 4u) m.soft = float(s.tag >> 16) / 4.0f;
     // (a channel's lowest bit alone kept - a habit of the console's programs for a frame's red - is a 255th nobody sees)
     if (s.fbmsk & 0xFEFEFEFEu) return Declined::kChannels;
     if (!BlendOf(s, &m)) return Declined::kBlend;
@@ -363,7 +363,7 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
             xx += x * x, xw += x * w, vv += w * w, gx += g * x, gw += g * w, gg += g * g;
         }
         const double d = xx * vv - xw * xw, m = d != 0 ? (gx * vv - gw * xw) / d : 0, n = d != 0 ? (gw * xx - gx * xw) / d : 0;
-        if (m == 0 || !(gg - m * gx - n * gw <= 1e-6 * gg)) return Away(row(3), row(7));
+        if (m == 0 || !(gg - m * gx - n * gw <= 1e-4 * gg)) return Away(row(3), row(7));
         const double one = (-1 - n) / m, other = (1 - n) / m;
         t.bounds[l] = float(std::min(one, other)), t.bounds[2 + l] = float(std::max(one, other));
     }
