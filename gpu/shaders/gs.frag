@@ -65,6 +65,7 @@ layout(push_constant) uniform Params {
                         // 19 the paint's Fresnel term; 20 modern filtering, 22-24 log2 of its most taps;
                         // 21 a soft particle; 25-26 the player's filter (1 nearest, 2 bilinear,
                         // 3 trilinear or anisotropic: a replacement's too)
+    uint soft;          // a soft particle's distance, in quarters of a unit (0: Burnout 3's, in metres)
 } p;
 
 // What a draw may use, from its parameters (gs_renderer.cpp's Features): a
@@ -699,6 +700,7 @@ void main() {
         c.rgb = min(c.rgb * (0.7 + 3.0 * fresnel) * glint, vec3(255.0));
     }
 
+    float there = 1.0;              // of a soft particle: how much of it
 #ifndef SHADER_BLEND
     if (Told(21u)) {
         // A soft particle (a game's tag): faded as it nears what is behind
@@ -707,8 +709,17 @@ void main() {
         const float z = ZOfDepthF(gl_FragCoord.z);
         if (scene.a > 0.5 && z > scene.b + 0.5) {
             const float mine = scene.g * 1024.0 / (z - scene.b);
-            const float soft = 0.35 + 0.025 * mine;
-            c.a = floor(c.a * clamp((scene.r - mine) / soft, 0.0, 1.0) + 0.5);
+            if (p.soft == 0u) {
+                const float soft = 0.35 + 0.025 * mine;
+                c.a = floor(c.a * clamp((scene.r - mine) / soft, 0.0, 1.0) + 0.5);
+            } else {
+                there = smoothstep(0.0, 1.0, (scene.r - mine) * 4.0 / float(p.soft));
+#ifdef SINGLE_OUTPUT
+                // (its blend's factor is the alpha, or there is none: a glow laid on by a fixed one)
+                if (((p.blend_ops >> 4) & 3u) == 0u) c.a = floor(c.a * there + 0.5);
+                else c.rgb = floor(c.rgb * there + 0.5);
+#endif
+            }
         }
     }
 #endif
@@ -763,7 +774,8 @@ void main() {
     colour_bits = uvec4(round(colour * 255.0));
 #endif
 #ifndef SINGLE_OUTPUT
-    float k = p.fix_factor != 0u ? float(p.fix) : c.a;
+    // (a soft particle's share: of the blend's factor, whether the alpha's or a fixed one)
+    float k = (p.fix_factor != 0u ? float(p.fix) : c.a) * there;
     factor = vec4(way != 0u ? 1.0 : k / 128.0);
 #endif
 }

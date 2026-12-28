@@ -73,9 +73,18 @@ struct Material {
     std::uint64_t blend = 0;        // ALPHA: (A - B) * C + D, FIX
     std::uint64_t test = 0;         // TEST: the alpha test, the depth test
     std::uint32_t fog_colour = 0;   // R, G, B in bytes 0-2
-    std::uint32_t depth_write = 0;
+    std::uint32_t depth_write = 0;  // bit 0; from bit 8 on (SoftMaterial): it fades over so much before the scene behind it
     std::uint32_t log2_width = 0, log2_height = 0;
 };
+/* A picture standing in the scene (smoke, a flame): gone where it meets what stands behind it, all there `distance` before
+   that, in the scene's own units (to a quarter, up to 16383) - if the scene's depth was saved for it in this picture
+   (GsEffectId::kSceneDepth, before it), else drawn as it is. */
+constexpr std::uint32_t kSoftShift = 8;
+inline void SoftMaterial(Material* m, float distance) {
+    const float quarters = distance * 4.0f;
+    const std::uint32_t q = quarters >= 65535.0f ? 65535u : quarters >= 1.0f ? std::uint32_t(quarters) : 0u;
+    m->depth_write = (m->depth_write & 1u) | q << kSoftShift;
+}
 /* Bits 24-31 of a payload's flags: a model's kind, for the renderer's census alone (render_census.h; 0 without it). */
 inline std::uint32_t PayloadPart(std::uint32_t kind) {
     static const bool census = [] { const char* e = std::getenv("PS2HOST_RENDER_CENSUS"); return e && *e && *e != '0'; }();
