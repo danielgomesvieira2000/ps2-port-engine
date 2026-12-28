@@ -2493,7 +2493,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             on.picture[0] = float(t.width), on.picture[1] = float(t.height);
             on.area = t.Pixels(e.x0, e.y0, e.x1, e.y1);
             on.width = t.pw(), on.height = t.ph();
-            g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, e.params[0], e.params[1]);
+            g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, e.params[0], e.params[1], e.params[3]);
             scene_->ForgetCasters();
         } else {
             effects_.Record(cmd, e, view);

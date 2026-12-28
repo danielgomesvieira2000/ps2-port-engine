@@ -8,7 +8,6 @@
 #include "gfx.h"
 #include "scene_renderer.h"
 
-#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -28,7 +27,7 @@ public:
         std::uint32_t width = 0, height = 0;    // the images'
     };
     /* `strength`: 1 as the light says. `look`: a test's (scene_shadows.comp's depths.z). How many figures threw one. */
-    std::size_t Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, float strength, float look);
+    std::size_t Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, float strength, float look, float now);
     void Say(const SceneRenderer::Casters& casters, bool depth) const;      // (a log's)
 
 private:
@@ -51,8 +50,10 @@ private:
     /* Where the light on a figure came from a moment ago, that a flickering lamp does not swing the shadow about: it follows. */
     struct Followed {
         float at[3], from[3], share;
-        std::chrono::steady_clock::time_point when;
+        float when;
     };
+    static constexpr float kTimeRound = 4096.0f;
+    float now_ = 0;                 // seconds, going round
     std::vector<Followed> followed_;
     void Follow(const float at[3], float from[3], float* share);
     Chunk* Room(std::uint32_t bytes, std::uint32_t* at);

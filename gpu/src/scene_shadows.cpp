@@ -5,6 +5,7 @@
 #include "scene_shadows_comp.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -140,8 +141,9 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
 }
 
 void SceneShadows::Follow(const float at[3], float from[3], float* share) {
-    const auto now = std::chrono::steady_clock::now();
-    const auto seconds = [&](const Followed& f) { return std::chrono::duration<float>(now - f.when).count(); };
+    const float now = now_;
+    // (the time goes round at kTimeRound: two looks at one place are never that far apart)
+    const auto seconds = [&](const Followed& f) { return now < f.when ? now - f.when + kTimeRound : now - f.when; };
     followed_.erase(std::remove_if(followed_.begin(), followed_.end(), [&](const Followed& f) { return seconds(f) > 0.5f; }),
                     followed_.end());
     Followed* mine = nullptr;
@@ -210,8 +212,10 @@ void SceneShadows::Say(const SceneRenderer::Casters& casters, bool depth) const 
 }
 
 std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, float strength,
-                                 float look) {
+                                 float look, float now) {
     if (!ready_ || casters.meshes.empty() || !target.area.extent.width || !target.area.extent.height) return 0;
+    now_ = now > 0.0f ? now
+                      : float(std::fmod(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), double(kTimeRound)));
     constexpr float kGone = 380.0f;         // (how far below one its shadow ends: scene_shadows.comp's)
     constexpr std::size_t kBody = 6;        // (the parts a body has at least)
     constexpr float kThing = 80.0f;         // (the longest thing in a hand)
