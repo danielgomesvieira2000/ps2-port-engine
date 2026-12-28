@@ -53,7 +53,8 @@ constexpr float kSharedOpaque = 128.0f / 255.0f;
 gfx::Blend BlendOf(scene::Blend blend) {
     gfx::Blend b;
     b.channels = 0xF;
-    if (blend == scene::Blend::kNone) return b;
+    if (blend == scene::Blend::kDepthAlone) b.channels = 0;
+    if (blend == scene::Blend::kNone || blend == scene::Blend::kDepthAlone) return b;
     b.on = true;
     const bool by_alpha = blend == scene::Blend::kAlpha || blend == scene::Blend::kAddAlpha || blend == scene::Blend::kSubtractAlpha;
     b.source = by_alpha ? gfx::Factor::kSourceAlpha : gfx::Factor::kOne;
@@ -515,7 +516,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     if (reads) d.alpha = float(std::uint32_t(m.blend) + 16 * std::uint32_t(m.where)), reads_ = true;
     for (int l = 0; l < 3; ++l) d.fog_colour[l] = m.fog_colour[l] * 255.0f;
     d.fog_colour[3] = images.opaque;
-    d.image[0] = float(images.width), d.image[1] = float(images.height);
+    d.image[0] = images.width, d.image[1] = images.height;
     d.image[2] = 1.0f / d.image[0], d.image[3] = 1.0f / d.image[1];
     d.unit[0] = 255.0f * draw.colour_unit, d.unit[1] = 255.0f * draw.alpha_unit;
     if (mesh.figure) {
@@ -559,14 +560,14 @@ std::size_t SceneRenderer::AddFlat(const scene::Flat& flat, const scene::FlatVer
     DrawRecord d{};
     d.thing = std::uint32_t(things_.size() - 1);
     d.flags = (m.textured ? 1u : 0u) | std::uint32_t(m.filter) << 2 | (m.clamp_x ? 32u : 0u) | (m.clamp_y ? 64u : 0u) |
-              std::uint32_t(std::min<int>(m.anisotropy, 16)) << 8 | (kept ? 1u << 13 : 0u) | (finer ? 1u << 14 : 0u) |
+              std::uint32_t(std::min<int>(m.anisotropy, 16)) << 8 | (kept ? 1u << 13 : 0u) | (finer ? 1u << 14 : 0u) | (flat.fives ? 1u << 15 : 0u) |
               std::uint32_t(m.alpha_least) << 16 | std::uint32_t(m.alpha_most) << 24;
     d.amount = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? m.amount : 1.0f;
     d.alpha = m.blend == scene::Blend::kNone ? kSharedOpaque / 128.0f : 1.0f / 128.0f;
     const bool reads = scene::Reads(m);
     if (reads) d.alpha = float(std::uint32_t(m.blend) + 16 * std::uint32_t(m.where)), reads_ = true;
     d.fog_colour[0] = picture_width, d.fog_colour[1] = picture_height, d.fog_colour[3] = images.opaque;
-    d.image[0] = float(images.width), d.image[1] = float(images.height);
+    d.image[0] = images.width, d.image[1] = images.height;
     d.image[2] = 1.0f / d.image[0], d.image[3] = 1.0f / d.image[1];
     d.light = std::uint32_t(flat.low[0]) | std::uint32_t(flat.high[0]) << 16;
     d.bones = std::uint32_t(flat.low[1]) | std::uint32_t(flat.high[1]) << 16;
@@ -678,6 +679,7 @@ std::size_t SceneRenderer::Record(gfx::Commands* cmd, std::uint32_t samples, boo
         cmd->BindSets(gfx::Point::kGraphics, layout_, 2, 1, &chunk->set);
         for (std::size_t i = 0; i < n; ++i) {
             const Waiting_& d = draws_[at + i];
+            if (!d.mesh && d.flat == d.flat_end) continue;
             std::uint32_t key = d.pipeline | (samples > 1 ? kSamples : 0u);
             const bool always = d.depth == scene::DepthTest::kAlways;
             if (baked) {

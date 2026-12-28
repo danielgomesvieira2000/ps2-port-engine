@@ -2348,7 +2348,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         u64 last_draw = ~0ull;      // g_draws after the last draw of this state
         u64 generation = ~0ull;     // the GS's register writes then (DrawCall::generation)
         ps2gpu::scene::Flat flat;   // the own renderer's, if it draws them (flat_own)
-        bool flat_own = false;
+        bool flat_own = false, flat_by_vertices = false;
     };
     static Fast fast;
     // No register written since the fast state's (a strip's primitives, most
@@ -2390,9 +2390,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             }
             if (!NativeMesh(s, st, 0, fast.y_offset, c)) return;
             g_native->drawn = true;
-        } else if (g_flat_now && fast.flat_own) {
+        } else if (g_flat_now && fast.flat_own &&
+                   (!fast.flat_by_vertices || scene_own::FlatOf(st, v, n, &fast.flat, &fast.flat_by_vertices) == ps2gpu::scene::Declined::kNo)) {
             ++g_draws;
-            s.renderer->DrawSceneFlat(st, fast.flat, v, n);
+            if (!fast.flat.nothing) s.renderer->DrawSceneFlat(st, fast.flat, v, n);
         } else if (fast.last_draw == g_draws) {
             ++g_draws;
             s.renderer->DrawTrianglesAgain(st, v, n);
@@ -2752,13 +2753,13 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             NoOwnRenderer("a pipeline of its could not be made");
             g_flat_now = false;
         } else if (g_flat_now && !z_as_colour) {
-            const auto why = scene_own::FlatOf(state, &fast.flat);
+            const auto why = scene_own::FlatOf(state, v, n, &fast.flat, &fast.flat_by_vertices);
             scene_own::Count(why, state);
             fast.flat_own = why == ps2gpu::scene::Declined::kNo;
         }
         if (fast.flat_own) {
             ++g_draws;
-            s.renderer->DrawSceneFlat(state, fast.flat, v, n);
+            if (!fast.flat.nothing) s.renderer->DrawSceneFlat(state, fast.flat, v, n);
         } else {
             DrawOn(s, state, v, n);
         }
@@ -3519,6 +3520,10 @@ bool DrawPass(const gs::Gs::NativeCall& call) {
         explicit Own(u32 word) { if (word) g_own_buffer = word - 1, ++g_mutations; }
         ~Own() { if (g_own_buffer != ~0u) g_own_buffer = ~0u, ++g_mutations; }
     } own(call.words[1]);
+    struct Flat {                       // (what it draws is flat; an image of its own of another kind is the other renderer's)
+        Flat() { g_flat_now = g_own_flat; }
+        ~Flat() { g_flat_now = false; }
+    } flat;
     static u64 generation = 0;
     static gs::Context context;
     for (u32 d = 0; d < call.words[5]; ++d) {

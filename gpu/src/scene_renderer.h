@@ -57,7 +57,7 @@ public:
     struct Images {
         gfx::Set image = nullptr, detail = nullptr;
         gfx::Set under = nullptr;           // the picture as it is before the draw, for one that reads it (scene::Reads)
-        std::uint32_t width = 1, height = 1;
+        float width = 1, height = 1;
         float opaque = 1.0f;
         std::uint32_t least_alpha = 0;      // no texel's is less, in 128ths
         std::uint8_t kind = 0;              // with `detail`, a figure's: 1 skin, 2 hair
@@ -76,6 +76,8 @@ public:
     std::size_t Waiting() const { return draws_.size(); }
     /* What was added and not recorded, forgotten. */
     void Drop() { things_.clear(), records_.clear(), draws_.clear(), rows_.clear(), lists_.clear(), flats_.clear(), rows_begin_ = 0, reads_ = false; }
+    /* The first of what waits is done some other way (a pass's clear): not drawn. */
+    void Skip() { if (!draws_.empty()) draws_[0].flat_end = draws_[0].flat; }
     /* Whether what waits reads the picture: it is alone then. */
     bool Reading() const { return reads_; }
     /* All that was added, into the open pass: viewport and scissor are set already, everything else is set here. How many

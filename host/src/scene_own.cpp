@@ -203,8 +203,9 @@ void PlaceOf(const float* view, const float* offset, std::uint32_t enhancements,
 
 }  // namespace
 
-Declined FlatOf(const GsDrawState& state, Flat* flat) {
+Declined FlatOf(const GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t count, Flat* flat, bool* by_them) {
     *flat = Flat();
+    *by_them = false;
     GsDrawState s = state;
     s.sprite = false;                   // (how far it reads into its image is worked out where it is drawn: flat_edges.h)
     if (s.textured && s.tw && s.th) {
@@ -215,7 +216,46 @@ Declined FlatOf(const GsDrawState& state, Flat* flat) {
         s.wms = x, s.wmt = y;
     }
     if (s.fog) return Declined::kThing;
-    return MaterialOf(s, &flat->material);
+    bool depth_alone = false;
+    if (!s.textured && s.alpha_test && s.atst != 1) {
+        // (one alpha all over: it is drawn or it is not - a clear asks for more than 0 and brings it)
+        *by_them = true;
+        for (std::size_t i = 1; i < count; ++i)
+            if (v[i].a != v[0].a) return Declined::kTest;
+        Material asked;
+        GsDrawState test = s;
+        test.afail = 0, test.date = false;
+        if (!TestOf(test, &asked)) return Declined::kTest;
+        if (v[0].a < asked.alpha_least || v[0].a > asked.alpha_most) {
+            if (s.afail != 0 && s.afail != 2) return Declined::kTest;
+            if (s.afail == 0 || !s.depth || !s.depth_write) return flat->nothing = true, Declined::kNo;
+            depth_alone = true, s.blend = false;
+        }
+        s.alpha_test = false;
+    }
+    const bool sixteen = s.psm == 0x02 || s.psm == 0x0A;
+    if (sixteen) {
+        // (a picture of five bits a colour: whole colours put into it, added or taken away)
+        *by_them = true;
+        if (s.textured || (s.fbmsk & 0x80F8F8F8u)) return Declined::kTarget;
+        for (std::size_t i = 1; i < count; ++i)
+            if (v[i].r != v[0].r || v[i].g != v[0].g || v[i].b != v[0].b) return Declined::kTarget;
+        s.psm = 0, s.fbmsk = 0;
+    }
+    if (s.textured && s.texture_target) {
+        // (a picture drawn before)
+        if ((s.tex_format != 0 && s.tex_format != 2) || s.mip || (s.tex_fbp == s.fbp && s.tex_fbw == s.fbw)) return Declined::kImage;
+        if (s.tex_format == 2 && (s.ta0 != 0 || s.ta1 != 128)) return Declined::kImage;
+        flat->fives = s.tex_format == 2;
+        s.texture_target = false, s.texture = 1;
+    }
+    if (s.textured && int(s.tfx) == 1 && s.tcc) flat->plain = true, s.tfx = ps2gpu::TextureFunction::Modulate;
+    if (const Declined why = MaterialOf(s, &flat->material); why != Declined::kNo) return why;
+    if (depth_alone) flat->material.blend = Blend::kDepthAlone;
+    if (sixteen && flat->material.blend != Blend::kNone &&
+        !((flat->material.blend == Blend::kAdd || flat->material.blend == Blend::kSubtract) && flat->material.amount == 1.0f))
+        return Declined::kBlend;
+    return Declined::kNo;
 }
 
 bool Drawable(const MeshFacts& mesh, const std::uint32_t* indices, std::size_t count) {

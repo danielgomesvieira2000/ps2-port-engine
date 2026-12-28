@@ -28,7 +28,10 @@ ivec2 Wrapped(Draw d, ivec2 at) {
     at.y = (d.flags & 64u) != 0u ? clamp(at.y, held.z, held.w) : at.y & (size.y - 1);
     return min(at, textureSize(image, 0) - 1);
 }
-vec4 Fetch(Draw d, ivec2 at) { return round(texelFetch(image, Wrapped(d, at), 0) * 255.0); }
+vec4 Fetch(Draw d, ivec2 at) {
+    const vec4 c = round(texelFetch(image, Wrapped(d, at), 0) * 255.0);
+    return (d.flags & kFives) != 0u ? vec4(floor(c.rgb / 8.0) * 8.0, c.a >= 128.0 ? 128.0 : 0.0) : c;
+}
 
 // The four texels around `at`, in texels, mixed as the game does: in sixteenths, each step cut to a whole number. (By hand:
 // a letter is on whole pixels, and what lies beside it on its page is another.)

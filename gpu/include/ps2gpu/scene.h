@@ -40,6 +40,7 @@ enum class Blend : std::uint8_t {
     kAlpha,                         // over it, by its alpha
     kAddAlpha, kAdd,                // added, by its alpha or by `amount`
     kSubtractAlpha, kSubtract,      // taken away, likewise
+    kDepthAlone,                    // no colour of it, its depth alone
     kCount,
     /* By the alpha the picture has there, which a pixel of these reads (Reads). */
     kPictures = 8,                  // over it, by the picture's alpha
@@ -116,6 +117,9 @@ static_assert(sizeof(FlatVertex) == 44);
 struct Flat {
     Material material;
     std::uint16_t low[2] = {}, high[2] = {};    // where clamp_x, clamp_y: the texels of the image it is held to
+    bool plain = false;             // the image's own colour and alpha, its vertices' left out
+    bool nothing = false;           // no pixel of it is drawn
+    bool fives = false;             // of the image five bits a colour count, and one of its alpha
 };
 
 /* What a draw brings of its own, read while it is handed over. */

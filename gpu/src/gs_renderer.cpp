@@ -990,7 +990,7 @@ private:
     }
     void LetGo(Image& image);
     void DropImages();
-    bool ClearsAll(const Image& t, gfx::Rect* area, gfx::ClearValue* colour, gfx::ClearValue* z);
+    bool ClearsAll(const PackedVertex* v, std::size_t count, const Image& t, gfx::Rect* area, gfx::ClearValue* colour, gfx::ClearValue* z);
     bool open_cut_ = false;                 // (the open pass's area a clear's: pass_limit_, less than its images)
     Image* open_target_ = nullptr;
     Image* open_depth_ = nullptr;
@@ -1035,6 +1035,11 @@ private:
     bool SceneImage(const GsDrawState& state, bool lit, scene::Material* material, SceneRenderer::Images* given, bool* finer);
     FlatEdges flat_edges_;                  // (edges_, of the flat pieces waiting in it)
     GsDrawState flat_state_;
+    /* The first of what waits in it, where it only covers all with one colour and one depth: OpenPass's (scene_clears_:
+       while it opens the pass for that). */
+    std::vector<PackedVertex> scene_clear_;
+    bool scene_clears_ = false, scene_clear_depth_ = false, scene_clear_colour_ = false;
+    Image* scene_source_ = nullptr;         // another picture what waits is sampled from, alone then
     bool flat_before_ = false;              // the last draw it was given is one
     std::unordered_map<std::uint64_t, Texture> levelled_;       // (UploadTextureLevels', by the texture's key)
     void LetGoLevels(std::uint64_t key);
@@ -4153,15 +4158,13 @@ void VulkanGsRenderer::Append(const GsDrawState& state, const GsVertex* v, std::
 /* The batch, one of a clear's state (Flush), is one colour and one Z over all its scissor lets it reach - `area`, in the
    target's own pixels: what it writes, as a pass's clear. Its triangles: rectangles of two, as sprites come (each three corners of the same box), laid side by side or
    one, that cover the area by its size - none over another. */
-bool VulkanGsRenderer::ClearsAll(const Image& t, gfx::Rect* area, gfx::ClearValue* colour, gfx::ClearValue* z) {
-    const std::size_t count = pending_.size();
+bool VulkanGsRenderer::ClearsAll(const PackedVertex* v, std::size_t count, const Image& t, gfx::Rect* area, gfx::ClearValue* colour, gfx::ClearValue* z) {
     if (!count || count % 6 || count > 6 * 64) return false;
     const std::int32_t left = std::max(0, state_.scissor_x0), top = std::max(0, state_.scissor_y0);
     const std::int32_t right = std::min(std::int32_t(t.width), state_.scissor_x1 + 1), bottom = std::min(std::int32_t(t.height), state_.scissor_y1 + 1);
     if (left >= right || top >= bottom) return false;
     const std::int32_t k = std::int32_t(t.scale);
     *area = t.Pixels(left, top, right, bottom);
-    const PackedVertex* v = pending_.data();
     float reached = float(left);            // (the area covered from the left by whole columns, or all by one)
     for (std::size_t i = 0; i < count; i += 6) {
         float x0 = v[i].x, x1 = x0, y0 = v[i].y, y1 = y0;
@@ -4233,7 +4236,8 @@ void VulkanGsRenderer::OpenPass(gfx::Commands* cmd, Image* t, Image* depth, bool
     gfx::Rect area{};
     gfx::ClearValue clear_colour{}, clear_z{};
     open_cut_ = false;
-    if ((clears_colour || clears_depth) && !msaa && ClearsAll(*t, &area, &clear_colour, &clear_z)) {
+    if ((clears_colour || clears_depth) && !msaa && (scene_clears_ ? ClearsAll(scene_clear_.data(), scene_clear_.size(), *t, &area, &clear_colour, &clear_z)
+                                                                   : ClearsAll(pending_.data(), pending_.size(), *t, &area, &clear_colour, &clear_z))) {
         // (where a pass clears its images whole, as on Direct3D 11: a pass's own buffer, of use only where it is cleared, or all of one)
         area = Clip(area, pass.area);
         const bool all = std::memcmp(&area, &pass.area, sizeof area) == 0;
@@ -4307,7 +4311,7 @@ bool VulkanGsRenderer::SceneInto(const GsDrawState& state, bool reads) {
                state.width != scene_state_.width || state.height != scene_state_.height || state.depth != scene_state_.depth ||
                state.zbp != scene_state_.zbp || state.scissor_x0 != scene_state_.scissor_x0 ||
                state.scissor_x1 != scene_state_.scissor_x1 || state.scissor_y0 != scene_state_.scissor_y0 ||
-               state.scissor_y1 != scene_state_.scissor_y1 || scene_->Waiting() >= 1024 || reads || scene_->Reading()) {
+               state.scissor_y1 != scene_state_.scissor_y1 || scene_->Waiting() >= 1024 || reads || scene_->Reading() || scene_source_) {
         FlushScene();
     }
     if (scene_->Empty()) {
@@ -4405,8 +4409,8 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
 void VulkanGsRenderer::DrawSceneFlat(const GsDrawState& state, const scene::Flat& given, const GsVertex* v, std::size_t count) {
     if (!scene_ || count < 3) return;
     const bool waiting = !scene_->Empty();
-    const bool reads = scene::Reads(given.material);
-    if (!SceneInto(state, reads)) return;
+    const bool reads = scene::Reads(given.material), other = given.material.textured && state.texture_target;
+    if (!SceneInto(state, reads || other)) return;
     const render_census::Timed timed(render_census::kRenderer, state.part);
     // (its neighbours are those drawn with it: the same image the same way, nothing between)
     if (!waiting || scene_->Empty() || !flat_before_ || !SameBatch(state, flat_state_)) flat_edges_.Clear();
@@ -4414,7 +4418,24 @@ void VulkanGsRenderer::DrawSceneFlat(const GsDrawState& state, const scene::Flat
     scene::Flat flat = given;
     SceneRenderer::Images images;
     bool finer = false;
-    if (!SceneImage(state, false, &flat.material, &images, &finer)) return;
+    Image* source = nullptr;
+    if (flat.material.textured && state.texture_target) {
+        // (a picture drawn before, in its own pixels)
+        const auto found = targets_.find(Key{state.tex_fbp, state.tex_fbw, state.tex_target_psm});
+        if (found == targets_.end() || &found->second == scene_picture_) return;
+        source = &found->second;
+        images.image = SampledSet(*source);
+        images.opaque = 128.0f / 255.0f;
+        const float x = float(source->pw()) / float(source->width), y = float(source->ph()) / float(source->height);
+        images.width = float(state.tw) * x, images.height = float(state.th) * y;
+        flat.material.filter = state.bilinear ? scene::Filter::kGame : scene::Filter::kNearest;
+        flat.material.clamp_x = flat.material.clamp_y = true;
+        flat.low[0] = flat.low[1] = 0;
+        flat.high[0] = std::uint16_t(source->pw() - 1), flat.high[1] = std::uint16_t(source->ph() - 1);
+        if (defer_passes_) scene_sampled_.push_back(source->image);
+    } else if (!SceneImage(state, false, &flat.material, &images, &finer)) {
+        return;
+    }
     if (reads) {
         Image* copy = FeedbackFor(*scene_picture_);
         if (!copy) return;
@@ -4432,13 +4453,32 @@ void VulkanGsRenderer::DrawSceneFlat(const GsDrawState& state, const scene::Flat
     for (std::size_t at = 0; at + 2 < count; at += 6) {
         const std::size_t n = std::min<std::size_t>(count - at, 6) / 3 * 3;
         for (std::size_t i = 0; i < n; ++i) {
-            const GsVertex &p = v[at + i], &c = state.gouraud ? p : v[at + i / 3 * 3 + 2];
+            const GsVertex& p = v[at + i];
+            GsVertex c = state.gouraud ? p : v[at + i / 3 * 3 + 2];
+            if (flat.plain) c.r = c.g = c.b = c.a = 128;
+            if (Is16Bit(state.psm))             // (what a picture of five bits a colour takes: less is cut off, and cut the other way taken away)
+                for (std::uint8_t* k : {&c.r, &c.g, &c.b})
+                    *k = std::uint8_t(flat.material.blend == scene::Blend::kSubtract ? std::min(255, (*k + 7) / 8 * 8) : *k & 0xF8);
             made[i] = {{p.x, p.y, DepthOfZ(p.z)}, {c.r, c.g, c.b, c.a}, {p.s, p.t, p.q}, {range[0], range[1], range[2], range[3]}};
         }
-        const bool larger = scene_picture_->scale > 1;
+        const bool larger = scene_picture_->scale > 1, first = scene_->Empty();
         scene_->AddFlat(flat, made, n, images, finer, larger, larger && GpuEdgeReach() ? 0.5f : 0.0f, float(scene_picture_->width),
                         float(scene_picture_->height));
+        // (the first of a pass: perhaps its clear)
+        const scene::Material& m = flat.material;
+        const bool covers = PassClears() && !m.textured && (m.blend == scene::Blend::kNone || m.blend == scene::Blend::kDepthAlone) && m.depth == scene::DepthTest::kAlways && !reads &&
+                            !m.alpha_least && m.alpha_most == 255 && !paint_mask_;
+        if (covers && (first || (!scene_clear_.empty() && scene_->Waiting() == 1))) {
+            scene_clear_depth_ = m.depth_write, scene_clear_colour_ = m.blend == scene::Blend::kNone;
+            for (std::size_t i = 0; i < n; ++i) {
+                const GsVertex &p = v[at + i], &c = state.gouraud ? p : v[at + i / 3 * 3 + 2];
+                PackedVertex k{};
+                k.x = p.x, k.y = p.y, k.r = c.r, k.g = c.g, k.b = c.b, k.a = c.a, k.z = p.z;
+                scene_clear_.push_back(k);
+            }
+        }
     }
+    scene_source_ = source;
 }
 
 /* `t` as it is, over the game's pixels from x0, y0 to x1, y1 and one around, into `copy`, to be sampled. */
@@ -4477,9 +4517,16 @@ void VulkanGsRenderer::FlushScene() {
             ++g_feedback, ++g_feedback_blend;
             CopyUnder(cmd, *t, *copy, under_[0], under_[1], under_[2], under_[3]);
         }
+        if (scene_source_ && scene_source_->state != gfx::State::kSampled) {
+            EndPass(cmd, kEndSource);
+            Transition(cmd, *scene_source_, gfx::State::kSampled);
+        }
         if (!open_target_) {
             bool colour = false, z = false;
-            OpenPass(cmd, t, depth, msaa, false, false, &colour, &z);
+            scene_clears_ = !scene_clear_.empty();
+            OpenPass(cmd, t, depth, msaa, scene_clears_ && scene_clear_colour_, scene_clears_ && scene_clear_depth_, &colour, &z);
+            scene_clears_ = false;
+            if (colour || z) scene_->Skip();
         }
         gfx::Commands* into = pass_cmd_ ? pass_cmd_ : cmd;
         into->SetViewport({0, 0, t->own_x > 0 ? float(t->width) * t->own_x : float(t->pw()),
@@ -4508,6 +4555,8 @@ void VulkanGsRenderer::FlushScene() {
     });
     scene_->Drop();
     scene_sampled_.clear();
+    scene_clear_.clear();
+    scene_source_ = nullptr;
     flat_before_ = false;
 }
 

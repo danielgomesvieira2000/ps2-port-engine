@@ -25,7 +25,7 @@ struct Draw {
     uint bones;         // ...and of its bones'
 };
 const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u, kStepped = 128u;   // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
-const uint kKept = 1u << 13, kFiner = 1u << 14;  // a flat piece's: it reads no further than it says; its image is a finer one
+const uint kKept = 1u << 13, kFiner = 1u << 14, kFives = 1u << 15;  // a flat piece's: it reads no further than it says; its image is a finer one
 const uint kSkin = 1u << 13, kHair = 1u << 14;     // DETAIL's, on a figure: what its surface is
 const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u, kFilterTaps = 4u;
 
