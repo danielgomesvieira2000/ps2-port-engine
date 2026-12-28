@@ -86,9 +86,10 @@ say whether it draws the same.
 ## Known limits
 
 - One Direct3D 11 device at a time: what its functions share is the process's (as
-  it was in the layer this came from).
+  it was in the layer this came from). A device made after another was let go
+  starts with none of it (`ForgetDevice`: what a function keeps goes there too).
 - On Direct3D 11 a compute shader's specialisation constants are left to their
-  defaults, and one shader (the mip levels made on the GPU) has no HLSL.
+  defaults.
 - A pass's formats are fixed (RGBA8 and D32S8), and there is one colour target.
   A renderer with targets of its own will want them in `GraphicsDesc` and `Pass`.
 - No indirect draws, no bindless images, no instances: nothing asks for them yet.

@@ -133,7 +133,8 @@ python -m unittest discover -s engine/tests       # from a game repository
 python -m unittest discover -s tests              # from this repository
 ```
 
-The host's own tests build with every port (`ps2host_tests`). A change to the
+The host's own tests build with every port (`ps2host_tests`), the GPU's among
+them on Vulkan and on Direct3D 11, where the PC has them. A change to the
 engine is checked against every game's scripted runs
 (`engine/tools/regress.py`) before it is tagged: those need the games' discs,
 so they run on a developer's machine, not in CI.

@@ -832,19 +832,26 @@ void GsFillsTopLeft() {
 }
 
 #if PS2HOST_VULKAN
+// The two devices the GS renderer draws on, each checked below; a check's name says which one failed it.
+struct GpuApi {
+    const char* name;
+    std::unique_ptr<ps2gpu::Gpu> (*create)(std::string* error);
+};
+void CheckOn(const GpuApi& api, bool ok, const std::string& what) { Check(ok, (std::string(api.name) + ": " + what).c_str()); }
+
 // GS local memory on the GPU (--gpu): targets and depth buffers swizzled into it
 // and out of it by a compute shader must land where the GS model puts them,
 // byte for byte, in every format a target or depth buffer takes.
-void GpuMemorySwizzlesAsTheGs() {
+void GpuMemorySwizzlesAsTheGs(const GpuApi& api) {
     using namespace ps2host::gs;
     std::string error;
-    auto gpu = ps2gpu::CreateGpu(&error);
+    auto gpu = api.create(&error);
     if (!gpu) {
-        std::printf("  (no Vulkan device, GPU local memory unchecked: %s)\n", error.c_str());
+        std::printf("  (no %s device, the GPU's work on it unchecked: %s)\n", api.name, error.c_str());
         return;
     }
     auto renderer = ps2gpu::CreateGsRenderer(*gpu, &error);
-    Check(renderer != nullptr, "the GPU renderer starts");
+    CheckOn(api, renderer != nullptr, "the GPU renderer starts");
     if (!renderer) return;
     const u32 w = 128, h = 64, fbw = 2;
     u32 seed = 12345;
@@ -873,10 +880,10 @@ void GpuMemorySwizzlesAsTheGs() {
         for (u32& p : pixels) p = f.depth ? next() & (sixteen ? 0xFFFFu : 0xFFFFFFu) : next();
         if (f.depth) {
             renderer->UploadDepth(base, w, h, pixels.data());
-            Check(renderer->DepthToMemory(base, w, h, fbw, f.psm, w, h), "a depth buffer goes to GPU memory");
+            CheckOn(api, renderer->DepthToMemory(base, w, h, fbw, f.psm, w, h), "a depth buffer goes to GPU memory");
         } else {
             renderer->UploadTarget(base, fbw, f.psm, pixels.data(), w, h);
-            Check(renderer->TargetToMemory(base, fbw, f.psm, w, h), "a target goes to GPU memory");
+            CheckOn(api, renderer->TargetToMemory(base, fbw, f.psm, w, h), "a target goes to GPU memory");
         }
         for (u32 y = 0; y < h; ++y)
             for (u32 x = 0; x < w; ++x) {
@@ -884,7 +891,7 @@ void GpuMemorySwizzlesAsTheGs() {
                 reference.Write(base * 32, fbw, x, y, f.psm, !f.depth && sixteen ? to16(c) : c);
             }
         std::string what = std::string(f.name) + ": an image swizzled on the GPU as the GS lays it out";
-        Check(same_memory(), what.c_str());
+        CheckOn(api, same_memory(), what);
         // Memory to image: other bytes there, from the CPU.
         const u32 blocks = fbw * (sixteen ? 1 : 2) * 32;   // the 64 rows' pages
         for (u32 i = base * 32 * 256; i < (base * 32 + blocks) * 256; ++i) reference.data()[i] = u8(next() >> 24);
@@ -893,10 +900,10 @@ void GpuMemorySwizzlesAsTheGs() {
         u32 bw_ = 0, bh = 0;
         if (f.depth) {
             renderer->DepthFromMemory(base, w, h, fbw, f.psm);
-            Check(renderer->ReadDepth(base, w, h, &back), "a depth buffer reads back");
+            CheckOn(api, renderer->ReadDepth(base, w, h, &back), "a depth buffer reads back");
         } else {
             renderer->TargetFromMemory(base, fbw, f.psm, w, h);
-            Check(renderer->ReadTarget(base, fbw, f.psm, &back, &bw_, &bh) && bw_ == w, "a target reads back");
+            CheckOn(api, renderer->ReadTarget(base, fbw, f.psm, &back, &bw_, &bh) && bw_ == w, "a target reads back");
         }
         u32 wrong = 0;
         for (u32 y = 0; y < h && back.size() == w * h; ++y)
@@ -909,20 +916,20 @@ void GpuMemorySwizzlesAsTheGs() {
                 if (back[y * w + x] != want) ++wrong;
             }
         what = std::string(f.name) + ": memory unswizzled on the GPU as the GS reads it";
-        Check(back.size() == w * h && wrong == 0, what.c_str());
+        CheckOn(api, back.size() == w * h && wrong == 0, what);
         base += 8;
     }
 }
 
 // A target drawn at 2x-4x taken to memory and back (swizzle.comp, its
 // specialised pipelines): GS memory and every pixel as the scalar GS has them.
-void GpuScaledColourTransfersAsTheGs() {
+void GpuScaledColourTransfersAsTheGs(const GpuApi& api) {
     using namespace ps2host::gs;
     std::string error;
-    auto gpu = ps2gpu::CreateGpu(&error);
+    auto gpu = api.create(&error);
     if (!gpu) return;
     auto renderer = ps2gpu::CreateGsRenderer(*gpu, &error);
-    Check(renderer != nullptr, "scaled transfer renderer starts");
+    CheckOn(api, renderer != nullptr, "scaled transfer renderer starts");
     if (!renderer) return;
     Memory reference;
     renderer->MemoryWrite(0, 16384, reference.data());
@@ -946,7 +953,7 @@ void GpuScaledColourTransfersAsTheGs() {
                 {float(w), float(h), 0, 16, 32, 64, 128, 0, 0, 1},
                 {0, float(h), 0, 16, 32, 64, 128, 0, 0, 1}};
             renderer->DrawTriangles(state, vertices, 6);
-            Check(renderer->TargetToMemory(base, fbw, psm, w, h), "scaled target swizzles to memory");
+            CheckOn(api, renderer->TargetToMemory(base, fbw, psm, w, h), "scaled target swizzles to memory");
             for (u32 y = 0; y < h; ++y)
                 for (u32 x = 0; x < w; ++x) {
                     u32 c = 0x80402010u;
@@ -956,7 +963,7 @@ void GpuScaledColourTransfersAsTheGs() {
                 }
             std::vector<u8> bytes(4u << 20);
             renderer->MemoryRead(0, 16384, bytes.data());
-            Check(std::memcmp(bytes.data(), reference.data(), bytes.size()) == 0,
+            CheckOn(api, std::memcmp(bytes.data(), reference.data(), bytes.size()) == 0,
                   "2x/3x/4x color transfer matches scalar GS memory");
             const u32 begin = base * 32, end = begin + fbw * (sixteen ? 1 : 2) * 32;
             for (u32 i = begin * 256; i < end * 256; ++i) reference.data()[i] = u8(next() >> 24);
@@ -964,7 +971,7 @@ void GpuScaledColourTransfersAsTheGs() {
             renderer->TargetFromMemory(base, fbw, psm, w, h);
             std::vector<u32> back;
             u32 width = 0, height = 0;
-            Check(renderer->ReadTarget(base, fbw, psm, &back, &width, &height) && width == w && height == h,
+            CheckOn(api, renderer->ReadTarget(base, fbw, psm, &back, &width, &height) && width == w && height == h,
                   "scaled reloaded image reads at native dimensions");
             u32 wrong = 0;
             if (back.size() == w * h)
@@ -975,7 +982,7 @@ void GpuScaledColourTransfersAsTheGs() {
                             (((raw >> 10) & 31) << 19) | ((raw & 0x8000) ? 0x80000000u : 0) : raw;
                         if (back[y * w + x] != want) ++wrong;
                     }
-            Check(back.size() == w * h && wrong == 0, "scaled reload preserves every native color pixel");
+            CheckOn(api, back.size() == w * h && wrong == 0, "scaled reload preserves every native color pixel");
             base += 16;
         }
     }
@@ -984,10 +991,10 @@ void GpuScaledColourTransfersAsTheGs() {
 // Textures decoded on the GPU from its copy of local memory (--gpu, when the
 // GPU holds their blocks) must come out texel for texel as the GS model
 // decodes them: every format, CLUTs (CSA for 4-bit ones), TEXA, region modes.
-void GpuDecodesTexturesAsTheGs() {
+void GpuDecodesTexturesAsTheGs(const GpuApi& api) {
     using namespace ps2host::gs;
     std::string error;
-    auto gpu = ps2gpu::CreateGpu(&error);
+    auto gpu = api.create(&error);
     if (!gpu) return;                               // reported by GpuMemorySwizzlesAsTheGs
     auto renderer = ps2gpu::CreateGsRenderer(*gpu, &error);
     if (!renderer) return;
@@ -1048,7 +1055,7 @@ void GpuDecodesTexturesAsTheGs() {
         u32 wrong = 0;
         for (std::size_t i = 0; i < back.size() && i < decoded.size(); ++i) wrong += back[i] != decoded[i];
         const std::string what = std::string(k.name) + ": decoded on the GPU as the GS model decodes it";
-        Check(read && back.size() == decoded.size() && decoded.size() == 64 * 64 && wrong == 0, what.c_str());
+        CheckOn(api, read && back.size() == decoded.size() && decoded.size() == 64 * 64 && wrong == 0, what);
         ++key;
         if (k.psm != PSMT8 && k.psm != PSMT4 && k.psm != PSMT8H && k.psm != PSMT4HL && k.psm != PSMT4HH) continue;
         // The same through a CLUT the GPU loads from its own copy of memory
@@ -1074,9 +1081,62 @@ void GpuDecodesTexturesAsTheGs() {
         wrong = 0;
         for (std::size_t i = 0; i < back.size() && i < decoded.size(); ++i) wrong += back[i] != decoded[i];
         const std::string loaded = std::string(k.name) + ": through a CLUT loaded on the GPU";
-        Check(again && back.size() == decoded.size() && wrong == 0, loaded.c_str());
+        CheckOn(api, again && back.size() == decoded.size() && wrong == 0, loaded);
         ++key;
     }
+}
+
+// The levels made for a texture with none of its own (TEXTURE FILTER's trilinear and anisotropic: mipgen.comp), below
+// it in its image: each texel the four above it averaged, the colour by its alpha.
+void GpuMakesTextureLevels(const GpuApi& api) {
+    std::string error;
+    auto gpu = api.create(&error);
+    if (!gpu) return;                               // reported by GpuMemorySwizzlesAsTheGs
+    auto renderer = ps2gpu::CreateGsRenderer(*gpu, &error);
+    if (!renderer) return;
+    CheckOn(api, renderer->MakesTextureLevels(), "the renderer makes a texture's levels");
+    if (!renderer->MakesTextureLevels()) return;
+    const u32 size = 64, levels = 7;                // 64 x 64 down to 1 x 1
+    std::vector<u8> memory(size * size * 4);
+    u32 seed = 4242;
+    for (std::size_t i = 0; i < memory.size(); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        memory[i] = i % 4 == 3 && (seed >> 8 & 3) == 0 ? 0 : u8(seed >> 24);      // (a quarter of them transparent)
+    }
+    renderer->MemoryWrite(0, u32(memory.size() / 256), memory.data());
+    ps2gpu::GsTextureDecode d;
+    d.tbp = 0;
+    d.tbw = 1;
+    d.psm = ps2host::gs::PSMCT32;
+    d.tw = d.th = size;
+    d.auto_levels = levels;
+    renderer->TextureFromMemory(1, d);
+    std::vector<u32> image;
+    u32 w = 0, h = 0;
+    const bool read = renderer->ReadTexture(1, &image, &w, &h);
+    CheckOn(api, read && w == size && h == 2 * size - 1, "a texture's image holds its levels");
+    if (!read || w != size || h != 2 * size - 1) return;
+    float farthest = 0;
+    for (u32 n = 1, above = 0; n < levels; ++n) {
+        const u32 from = size >> (n - 1), to = size >> n, row = above + from;
+        for (u32 y = 0; y < to; ++y)
+            for (u32 x = 0; x < to; ++x) {
+                float sum[3] = {}, plain[3] = {}, alpha = 0;
+                for (u32 k = 0; k < 4; ++k) {
+                    const u32 c = image[(above + 2 * y + k / 2) * w + 2 * x + k % 2];
+                    const float a = float(c >> 24);
+                    for (u32 i = 0; i < 3; ++i) sum[i] += float(c >> 8 * i & 255) * a, plain[i] += float(c >> 8 * i & 255);
+                    alpha += a;
+                }
+                const u32 c = image[(row + y) * w + x];
+                farthest = std::max(farthest, std::abs(float(c >> 24) - alpha / 4));
+                for (u32 i = 0; i < 3; ++i)
+                    farthest = std::max(farthest, std::abs(float(c >> 8 * i & 255) - (alpha > 0 ? sum[i] / alpha : plain[i] / 4)));
+            }
+        above = row;
+    }
+    // (A store into an RGBA8 image may round 0.6 of a step off, by Direct3D's rules; NVIDIA's Vulkan was seen at 0.561.)
+    CheckOn(api, farthest <= 0.6f, "a texture's levels are averages of the ones above");
 }
 #endif
 
@@ -3113,9 +3173,13 @@ int main(int argc, char** argv) {
     GsTakesRegisterPacketsInBlocks();
     TexturePackNamesAsPcsx2();
 #if PS2HOST_VULKAN
-    GpuMemorySwizzlesAsTheGs();
-    GpuScaledColourTransfersAsTheGs();
-    GpuDecodesTexturesAsTheGs();
+    // (Each check makes its own device: the second and third are also a device made after another was let go.)
+    for (const GpuApi& api : {GpuApi{"Vulkan", ps2gpu::CreateGpu}, GpuApi{"Direct3D 11", ps2gpu::CreateD3D11Gpu}}) {
+        GpuMemorySwizzlesAsTheGs(api);
+        GpuScaledColourTransfersAsTheGs(api);
+        GpuDecodesTexturesAsTheGs(api);
+        GpuMakesTextureLevels(api);
+    }
 #endif
     VifRunsMicroprogramsOnAVu();
     MemoryCardKeepsSaves();
