@@ -339,8 +339,9 @@ public:
        LitShade) where the replacement is drawn. 0: none. */
     virtual void UseMaterial(std::uint64_t id, std::uint64_t material) { (void)id, (void)material; }
     /* The same for a texture that is no pack's: the one under `key` lit by replacement `id`'s normals and shine, by the
-       own renderer (DrawScene) alone. Until the key is released. */
-    virtual void UseSurface(std::uint64_t key, std::uint64_t id) { (void)key, (void)id; }
+       own renderer (DrawScene) alone. `kind`: 1 a figure's skin, 2 its hair (world.frag), 0 neither.
+       Until the key is released. */
+    virtual void UseSurface(std::uint64_t key, std::uint64_t id, std::uint8_t kind) { (void)key, (void)id, (void)kind; }
     /* Whether block-compressed replacements can be uploaded as they are. */
     virtual bool BlockCompression() const { return false; }
     /* A depth buffer's contents, one Z per pixel, rows top-down: what local

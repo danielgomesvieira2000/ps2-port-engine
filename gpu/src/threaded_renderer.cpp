@@ -258,10 +258,12 @@ public:
         Put(&material, 8);
         End();
     }
-    void UseSurface(std::uint64_t key, std::uint64_t id) override {
-        Op(kUseSurface, 16);
+    void UseSurface(std::uint64_t key, std::uint64_t id, std::uint8_t kind) override {
+        const std::uint64_t what = kind;
+        Op(kUseSurface, 24);
         Put(&key, 8);
         Put(&id, 8);
+        Put(&what, 8);
         End();
     }
     void UploadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, const std::uint32_t* z) override {
@@ -722,7 +724,8 @@ private:
                 }
                 case kUseSurface: {
                     const auto key = Take<std::uint64_t>(at);
-                    r.UseSurface(key, Take<std::uint64_t>(at));
+                    const auto id = Take<std::uint64_t>(at);
+                    r.UseSurface(key, id, std::uint8_t(Take<std::uint64_t>(at)));
                     break;
                 }
                 case kUploadDepth: {

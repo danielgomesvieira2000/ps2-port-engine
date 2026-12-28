@@ -363,6 +363,7 @@ struct Bridge {
         bool replaced = false, pack_pending = false, surfaced = false;
         texture_pack::Name pack_name;
         std::shared_ptr<const scene::Image> finer, surface;
+        std::uint8_t kind = 0;
         u64 replacement = 0, pack_generation = 0;
     };
     std::unordered_map<u64, SceneTexture> scene_textures;
@@ -1396,13 +1397,13 @@ void KeepSurface(Bridge& b, Bridge::SceneTexture& t) {
     if (there && t.surfaced) return;
     if (!there && !UploadLevels(b, id, t.surface->rgba, t.surface->width, t.surface->height, t.surface->levels)) return;
     ++g_mutations;
-    b.renderer->UseSurface(t.renderer_key, id);
+    b.renderer->UseSurface(t.renderer_key, id, t.kind);
     t.surfaced = true;
 }
 
 /* A scene image drawn from the finer one it came with, on the GPU while it is drawn. */
 void DrawFiner(Bridge& b, Bridge::SceneTexture& t) {
-    const u64 id = t.finer->key ^ 0x46494E4552000000ull;        // (a replacement's id, apart from the packs' and the movies')
+    const u64 id = (t.finer->pixels ? t.finer->pixels : t.finer->key) ^ 0x46494E4552000000ull;        // (a replacement's id, apart from the packs' and the movies')
     if (t.replaced && t.replacement == id && b.renderer->HasReplacement(id)) return;
     const u32 levels = t.finer->levelled ? LevelsFor(t.finer->width, t.finer->height) : 1;
     if (!b.renderer->HasReplacement(id) &&
@@ -1493,7 +1494,7 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     t.lru = b.scene_lru.begin();
     t.pack_name = image->pack;
     t.finer = pixels == &small_one ? image : image->finer;
-    t.surface = image->surface;
+    t.surface = image->surface, t.kind = image->kind;
     if (t.finer) t.pack_generation = ~u64(0);       // (looked at now, pack or none)
     ReplaceScene(b, t);
     KeepSurface(b, t);

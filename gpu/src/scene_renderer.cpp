@@ -383,7 +383,8 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     }
     d.flags = (m.textured ? 1u : 0u) | (m.fogged ? 2u : 0u) | (m.clamp_x ? 32u : 0u) |
               (m.clamp_y ? 64u : 0u) | std::uint32_t(m.filter) << 2 | std::uint32_t(std::min<int>(m.anisotropy, 16)) << 8 | std::uint32_t(m.alpha_least) << 16 |
-              std::uint32_t(m.alpha_most) << 24 | (m.blend != scene::Blend::kNone && m.blend != scene::Blend::kAlpha ? 128u : 0u);
+              std::uint32_t(m.alpha_most) << 24 | (m.blend != scene::Blend::kNone && m.blend != scene::Blend::kAlpha ? 128u : 0u) |
+              (images.detail && mesh.figure && images.kind < 3 ? std::uint32_t(images.kind) << 13 : 0u);
     d.amount = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? m.amount : 1.0f;
     d.alpha = m.blend == scene::Blend::kNone ? kSharedOpaque / 128.0f : 1.0f / 128.0f;
     for (int l = 0; l < 3; ++l) d.fog_colour[l] = m.fog_colour[l] * 255.0f;

@@ -40,6 +40,8 @@ struct Image {
     /* The surface's normals and shine, as a pack's _n file has them (texture_pack.h), with the `levels` it brings. Used by
        the own renderer where the light is worked out at each pixel. An image with another one needs another key. */
     std::shared_ptr<const Image> surface;
+    std::uint8_t kind = 0;          // ...a figure's: 1 skin, 2 hair, lit as such (world.frag)
+    std::uint64_t pixels = 0;       // the same for images of one picture under several keys (kinds): it is on the GPU once. 0: `key`
 };
 /* Whether images should have their pack names: a pack is there, on or off, or something else to replace them. */
 bool ImagesWantNames();

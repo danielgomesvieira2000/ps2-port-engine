@@ -59,6 +59,7 @@ public:
         std::uint32_t width = 1, height = 1;
         float opaque = 1.0f;
         std::uint32_t least_alpha = 0;      // no texel's is less, in 128ths
+        std::uint8_t kind = 0;              // with `detail`, a figure's: 1 skin, 2 hair
     };
     /* A draw after those before it, in a picture of this size. */
     void Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height);

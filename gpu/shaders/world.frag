@@ -81,7 +81,7 @@ vec4 Texel(Draw d) {
     return floor(textureGrad(image, uv, dx, dy) * 255.0 + 0.5);
 }
 
-vec3 Lit(Thing t, uint light) {
+vec3 Lit(Thing t, uint light, uint flags) {
     vec3 n = normal.xyz;
     const float size = length(n);
     if (size > 0.0) n *= normal.w / size;       // (as long as its vertices' are, between them too)
@@ -101,6 +101,13 @@ vec3 Lit(Thing t, uint light) {
 #ifdef FIGURE
         vec3 c = t.ambient.rgb;
         const vec3 view = normalize(t.eye.xyz - place);
+        // Light goes into skin and out again beside it, red the farthest: past the edge of its shadow, and small relief is
+        // softer in it. (Each colour is 1 straight under the light, as without.)
+        const vec3 around = vec3(0.21, 0.10, 0.06), soft = mix(un, bent, 0.5) * normal.w;
+        // Hair shines in bands across its strands (Kajiya, Kay), which run along the picture's v: a narrow one, and a
+        // wide one nearer the tips.
+        const vec3 strand = ty * inversesqrt(max(dot(ty, ty), 1e-30));
+        const vec3 upper = normalize(strand + bent * 0.10), lower = normalize(strand - bent * 0.12);
         for (uint i = 0u; i < 3u; ++i) {
             const vec4 from = rows[light + i * 3u];
             vec3 l = from.xyz;
@@ -111,8 +118,18 @@ vec3 Lit(Thing t, uint light) {
                 l *= nearness, fall = min(from.w * nearness, 1.0);
             }
             const vec3 by_angle = rows[light + i * 3u + 1u].rgb;
-            c += (by_angle * max(dot(l, n), 0.0) + rows[light + i * 3u + 2u].rgb) * fall;
-            if (shine > 0.0)
+            if ((flags & kSkin) != 0u) {
+                const float straight = dot(l, n);
+                c += (by_angle * max((vec3(dot(l, soft), straight, straight) + around) / (1.0 + around), 0.0) + rows[light + i * 3u + 2u].rgb) * fall;
+            } else {
+                c += (by_angle * max(dot(l, n), 0.0) + rows[light + i * 3u + 2u].rgb) * fall;
+            }
+            if ((flags & kHair) != 0u) {
+                const vec3 h = normalize(normalize(l) + view);
+                const float a = dot(upper, h), b = dot(lower, h);
+                const float band = 0.6 * pow(max(1.0 - a * a, 0.0), 40.0) + 0.4 * pow(max(1.0 - b * b, 0.0), 8.0);
+                c += by_angle * (5.0 * shine * band * clamp(dot(l, un) + 0.25, 0.0, 1.0)) * fall;
+            } else if (shine > 0.0)
                 c += by_angle * (shine * pow(max(dot(bent, normalize(normalize(l) + view)), 0.0), 8.0 + 56.0 * shine)) * fall;
         }
 #else
@@ -142,7 +159,7 @@ void main() {
     if (far_away < t.uv_x.w || far_away > t.uv_y.w) discard;
 #endif
     const vec4 at_vertices = round(t.light_place.w < 0.0 ? shade * gl_FragCoord.w : shade);
-    vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t, d.light) : at_vertices.rgb, at_vertices.a);
+    vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t, d.light, d.flags) : at_vertices.rgb, at_vertices.a);
     if ((d.flags & kTextured) != 0u) {
         const vec4 texel = Texel(d);
         c.rgb = min(Whole(texel.rgb * c.rgb / 128.0), vec3(255.0));
