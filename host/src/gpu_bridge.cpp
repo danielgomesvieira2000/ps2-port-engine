@@ -360,9 +360,9 @@ struct Bridge {
         u64 renderer_key = 0, bytes = 0;
         std::list<u64>::iterator lru;
         // A texture pack's replacement for it, as Cached's.
-        bool replaced = false, pack_pending = false;
+        bool replaced = false, pack_pending = false, surfaced = false;
         texture_pack::Name pack_name;
-        std::shared_ptr<const scene::Image> finer;
+        std::shared_ptr<const scene::Image> finer, surface;
         u64 replacement = 0, pack_generation = 0;
     };
     std::unordered_map<u64, SceneTexture> scene_textures;
@@ -1329,13 +1329,84 @@ bool SceneImageKnown(const Bridge& b, u64 image_key) {
     return scene::FindImage(image_key) != nullptr;
 }
 
+/* `image` with levels made from it below it, up to `levels` (mipgen.comp's: the four texels above averaged, the colour
+   weighted by alpha). */
+std::vector<u32> WithLevels(const scene::Image& image, u32 levels) {
+    std::vector<u32> made = image.rgba;
+    u32 w = image.width, h = image.height;
+    std::size_t from = 0;                   // (the level above's first row)
+    for (u32 n = 1; n < levels; ++n) {
+        const u32 lw = std::max(1u, w >> 1), lh = std::max(1u, h >> 1);
+        const std::size_t to = made.size() / image.width;
+        made.resize(made.size() + std::size_t(lh) * image.width, 0);
+        for (u32 y = 0; y < lh; ++y)
+            for (u32 x = 0; x < lw; ++x) {
+                u32 weighted[3] = {}, plain[3] = {}, alpha = 0;
+                for (u32 k = 0; k < 4; ++k) {
+                    const u32 sx = std::min(x * 2 + (k & 1), w - 1), sy = std::min(y * 2 + (k >> 1), h - 1);
+                    const u32 c = made[(from + sy) * image.width + sx], a = c >> 24;
+                    for (int l = 0; l < 3; ++l) {
+                        const u32 v = (c >> (8 * l)) & 0xFF;
+                        weighted[l] += v * a, plain[l] += v;
+                    }
+                    alpha += a;
+                }
+                u32 out = ((alpha + 2) / 4) << 24;
+                for (int l = 0; l < 3; ++l)
+                    out |= (alpha ? (weighted[l] + alpha / 2) / alpha : (plain[l] + 2) / 4) << (8 * l);
+                made[(to + y) * image.width + x] = out;
+            }
+        from = to;
+        w = lw, h = lh;
+    }
+    return made;
+}
+
+/* Levels one below another in rows of the first one's width, as the renderer takes an image with levels: each by itself,
+   from level `first` on. */
+std::vector<u32> LevelsApart(const std::vector<u32>& rgba, u32 width, u32 height, u32 levels, u32 first = 0) {
+    std::vector<u32> apart;
+    std::size_t row = 0;
+    for (u32 n = 0; n < levels; ++n) {
+        const u32 w = std::max(1u, width >> n), h = std::max(1u, height >> n);
+        for (u32 y = 0; y < h; ++y, ++row)
+            if (n >= first && (row + 1) * width <= rgba.size())
+                apart.insert(apart.end(), rgba.begin() + std::ptrdiff_t(row * width), rgba.begin() + std::ptrdiff_t(row * width + w));
+    }
+    return apart;
+}
+
+bool UploadLevels(Bridge& b, u64 id, const std::vector<u32>& rgba, u32 width, u32 height, u32 levels) {
+    const std::vector<u32> apart = LevelsApart(rgba, width, height, levels);
+    return b.renderer->UploadReplacement(id, 0, width, height, levels, reinterpret_cast<const std::uint8_t*>(apart.data()), apart.size() * 4);
+}
+
+/* How many levels a picture of this size is given (a replacement's most: 8). */
+u32 LevelsFor(u32 width, u32 height) {
+    u32 n = 0;
+    while ((2u << n) <= std::min(width, height)) ++n;
+    return std::min(8u, n + 1);
+}
+
+/* A scene image's own normals and shine, on the GPU while it is drawn. */
+void KeepSurface(Bridge& b, Bridge::SceneTexture& t) {
+    if (!t.surface || !t.surface->width) return;
+    const u64 id = t.surface->key ^ 0x5355524641434500ull;      // (a replacement's id, apart from the others')
+    const bool there = b.renderer->HasReplacement(id);
+    if (there && t.surfaced) return;
+    if (!there && !UploadLevels(b, id, t.surface->rgba, t.surface->width, t.surface->height, t.surface->levels)) return;
+    ++g_mutations;
+    b.renderer->UseSurface(t.renderer_key, id);
+    t.surfaced = true;
+}
+
 /* A scene image drawn from the finer one it came with, on the GPU while it is drawn. */
 void DrawFiner(Bridge& b, Bridge::SceneTexture& t) {
     const u64 id = t.finer->key ^ 0x46494E4552000000ull;        // (a replacement's id, apart from the packs' and the movies')
     if (t.replaced && t.replacement == id && b.renderer->HasReplacement(id)) return;
+    const u32 levels = t.finer->levelled ? LevelsFor(t.finer->width, t.finer->height) : 1;
     if (!b.renderer->HasReplacement(id) &&
-        !b.renderer->UploadReplacement(id, 0, t.finer->width, t.finer->height, 1, reinterpret_cast<const std::uint8_t*>(t.finer->rgba.data()),
-                                       t.finer->rgba.size() * 4))
+        !UploadLevels(b, id, levels > 1 ? WithLevels(*t.finer, levels) : t.finer->rgba, t.finer->width, t.finer->height, levels))
         return;
     ++g_mutations;
     b.renderer->UseReplacement(t.renderer_key, id);
@@ -1362,14 +1433,14 @@ void ReplaceScene(Bridge& b, Bridge::SceneTexture& t) {
 
 /* The renderer's texture for an image of the game's own (a scene::Material's),
    uploaded the first time it is drawn - with `auto_levels` levels made from it
-   where it has none (mipgen.comp's: the four texels above averaged, the colour
-   weighted by alpha). 0: the image not known. */
+   where it has none. 0: the image not known. */
 u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     const u64 key = image_key ^ (auto_levels > 1 ? u64(auto_levels) * 0xD6E8FEB86659FD93ull : 0);
     auto found = b.scene_textures.find(key);
     if (found != b.scene_textures.end()) {
         b.scene_lru.splice(b.scene_lru.begin(), b.scene_lru, found->second.lru);
         ReplaceScene(b, found->second);
+        KeepSurface(b, found->second);
         return found->second.renderer_key;
     }
     for (const auto& [moving, renderer_key] : b.scene_moving)
@@ -1380,34 +1451,20 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     std::vector<u32> made;
     const std::vector<u32>* pixels = &image->rgba;
     if (auto_levels > 1 && image->levels == 1) {
-        made = image->rgba;
-        u32 w = image->width, h = image->height;
-        std::size_t from = 0;                   // (the level above's first row)
-        for (u32 n = 1; n < auto_levels; ++n) {
-            const u32 lw = std::max(1u, w >> 1), lh = std::max(1u, h >> 1);
-            const std::size_t to = made.size() / image->width;
-            made.resize(made.size() + std::size_t(lh) * image->width, 0);
-            for (u32 y = 0; y < lh; ++y)
-                for (u32 x = 0; x < lw; ++x) {
-                    u32 weighted[3] = {}, plain[3] = {}, alpha = 0;
-                    for (u32 k = 0; k < 4; ++k) {
-                        const u32 sx = std::min(x * 2 + (k & 1), w - 1), sy = std::min(y * 2 + (k >> 1), h - 1);
-                        const u32 c = made[(from + sy) * image->width + sx], a = c >> 24;
-                        for (int l = 0; l < 3; ++l) {
-                            const u32 v = (c >> (8 * l)) & 0xFF;
-                            weighted[l] += v * a, plain[l] += v;
-                        }
-                        alpha += a;
-                    }
-                    u32 out = ((alpha + 2) / 4) << 24;
-                    for (int l = 0; l < 3; ++l)
-                        out |= (alpha ? (weighted[l] + alpha / 2) / alpha : (plain[l] + 2) / 4) << (8 * l);
-                    made[(to + y) * image->width + x] = out;
-                }
-            from = to;
-            w = lw, h = lh;
-        }
+        made = WithLevels(*image, auto_levels);
         pixels = &made;
+    }
+    // One with levels of its own is drawn from them, as a finer image is: its texture is a small one of them, seen only
+    // while the GPU has no room for those.
+    std::vector<u32> small_one;
+    u32 small_width = image->width;
+    if (image->levelled && auto_levels <= 1 && image->levels == 1 && !image->finer) {
+        const u32 levels = LevelsFor(image->width, image->height);
+        u32 n = 0;
+        while (n + 1 < levels && std::max(image->width, image->height) >> n > 256) ++n;
+        small_width = std::max(1u, image->width >> n);
+        small_one = LevelsApart(WithLevels(*image, n + 1), image->width, image->height, n + 1, n);
+        pixels = &small_one;
     }
     // Past its share of the renderer's budget: the least recently drawn go.
     const u64 bytes = u64(pixels->size()) * 4;
@@ -1423,16 +1480,10 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     Bridge::SceneTexture t;
     t.renderer_key = b.next_texture++;
     t.bytes = bytes;
-    b.renderer->UploadTexture(t.renderer_key, pixels->data(), image->width, u32(pixels->size() / image->width));
+    b.renderer->UploadTexture(t.renderer_key, pixels->data(), small_width, u32(pixels->size() / small_width));
     if ((g_own_rooms || g_own_figures) && pixels == &made) {
         // (the own renderer's: each level by itself, not one under another in one image)
-        std::vector<u32> apart;
-        std::size_t row = 0;
-        for (u32 n = 0; n < auto_levels; ++n) {
-            const u32 w = std::max(1u, image->width >> n), h = std::max(1u, u32(image->rgba.size() / image->width) >> n);
-            for (u32 y = 0; y < h; ++y, ++row)
-                apart.insert(apart.end(), made.begin() + std::ptrdiff_t(row * image->width), made.begin() + std::ptrdiff_t(row * image->width + w));
-        }
+        const std::vector<u32> apart = LevelsApart(made, image->width, u32(image->rgba.size() / image->width), auto_levels);
         b.renderer->UploadTextureLevels(t.renderer_key, image->width, u32(image->rgba.size() / image->width), auto_levels,
                                         reinterpret_cast<const std::uint8_t*>(apart.data()), apart.size() * 4);
     }
@@ -1441,9 +1492,11 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     b.scene_lru.push_front(key);
     t.lru = b.scene_lru.begin();
     t.pack_name = image->pack;
-    t.finer = image->finer;
+    t.finer = pixels == &small_one ? image : image->finer;
+    t.surface = image->surface;
     if (t.finer) t.pack_generation = ~u64(0);       // (looked at now, pack or none)
     ReplaceScene(b, t);
+    KeepSurface(b, t);
     b.scene_textures[key] = t;
     return t.renderer_key;
 }

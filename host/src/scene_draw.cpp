@@ -29,6 +29,7 @@ std::unordered_map<std::uint64_t, Held> g_images;
 std::uint64_t g_uses = 0, g_bytes = 0;
 std::deque<std::shared_ptr<const Image>> g_moving;      // (a moving picture's last: kMoving)
 constexpr std::uint64_t kIdleBytes = std::uint64_t(128) << 20;
+std::uint64_t BytesOf(const Image& image) { return (image.rgba.size() + (image.surface ? image.surface->rgba.size() : 0)) * 4; }
 
 /* The images nothing but this table holds, the least recently used first,
    until the table is back under its share. */
@@ -39,7 +40,7 @@ void Trim() {
             if (it->second.image.use_count() == 1 && (oldest == g_images.end() || it->second.used < oldest->second.used))
                 oldest = it;
         if (oldest == g_images.end()) return;
-        g_bytes -= oldest->second.image->rgba.size() * 4;
+        g_bytes -= BytesOf(*oldest->second.image);
         g_images.erase(oldest);
     }
 }
@@ -66,7 +67,7 @@ void PutImage(std::shared_ptr<const Image> image) {
     Held& h = g_images[image->key];
     h.used = ++g_uses;
     if (h.image) return;                    // (the same key: the same pixels)
-    g_bytes += image->rgba.size() * 4;
+    g_bytes += BytesOf(*image);
     h.image = std::move(image);
     Trim();
 }

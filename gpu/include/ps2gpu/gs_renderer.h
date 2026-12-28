@@ -338,6 +338,9 @@ public:
        texture's space, its alpha the shine: texture_pack.h), lighting a native mesh's pixels (gs.frag's
        LitShade) where the replacement is drawn. 0: none. */
     virtual void UseMaterial(std::uint64_t id, std::uint64_t material) { (void)id, (void)material; }
+    /* The same for a texture that is no pack's: the one under `key` lit by replacement `id`'s normals and shine, by the
+       own renderer (DrawScene) alone. Until the key is released. */
+    virtual void UseSurface(std::uint64_t key, std::uint64_t id) { (void)key, (void)id; }
     /* Whether block-compressed replacements can be uploaded as they are. */
     virtual bool BlockCompression() const { return false; }
     /* A depth buffer's contents, one Z per pixel, rows top-down: what local

@@ -34,6 +34,12 @@ struct Image {
     texture_pack::Name pack;
     /* The same picture with more texels (one level), drawn instead of it where a pack has none for it. */
     std::shared_ptr<const Image> finer;
+    /* Drawn with smaller levels made from it whatever the player's filter is (one level given, a figure's or a room's):
+       a picture finer than the game's glitters without. */
+    bool levelled = false;
+    /* The surface's normals and shine, as a pack's _n file has them (texture_pack.h), with the `levels` it brings. Used by
+       the own renderer where the light is worked out at each pixel. An image with another one needs another key. */
+    std::shared_ptr<const Image> surface;
 };
 /* Whether images should have their pack names: a pack is there, on or off, or something else to replace them. */
 bool ImagesWantNames();

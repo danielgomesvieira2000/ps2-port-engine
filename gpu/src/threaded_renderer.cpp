@@ -258,6 +258,12 @@ public:
         Put(&material, 8);
         End();
     }
+    void UseSurface(std::uint64_t key, std::uint64_t id) override {
+        Op(kUseSurface, 16);
+        Put(&key, 8);
+        Put(&id, 8);
+        End();
+    }
     void UploadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, const std::uint32_t* z) override {
         depths_.insert(DepthKey(zbp, width, height));
         const std::size_t bytes = std::size_t(width) * height * 4;
@@ -544,7 +550,7 @@ private:
         kClutFromMemory, kClutRows, kCopyTarget, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kBeginWorld, kEndWorld, kUploadReplacement,
         kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial, kUploadSceneMesh,
-        kReleaseSceneMesh, kDrawScene, kUploadTextureLevels, kUploadSceneFigure,
+        kReleaseSceneMesh, kDrawScene, kUploadTextureLevels, kUploadSceneFigure, kUseSurface,
     };
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
     // depth buffer as large as the target was made.
@@ -712,6 +718,11 @@ private:
                 case kUseMaterial: {
                     const auto id = Take<std::uint64_t>(at);
                     r.UseMaterial(id, Take<std::uint64_t>(at));
+                    break;
+                }
+                case kUseSurface: {
+                    const auto key = Take<std::uint64_t>(at);
+                    r.UseSurface(key, Take<std::uint64_t>(at));
                     break;
                 }
                 case kUploadDepth: {

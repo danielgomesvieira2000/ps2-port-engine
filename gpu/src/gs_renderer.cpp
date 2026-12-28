@@ -690,6 +690,7 @@ public:
         if (material) materials_[id] = material;
         else materials_.erase(id);
     }
+    void UseSurface(std::uint64_t key, std::uint64_t id) override { surfaces_[key] = id; }
     bool BlockCompression() const override { return g_.caps().bc; }
     void UploadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, const std::uint32_t* z) override;
     void UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, const std::uint32_t* pixels,
@@ -1264,6 +1265,7 @@ private:
        drawn for the longest go when they come to over kReplacementBudget. */
     std::unordered_map<std::uint64_t, Texture> replacements_;
     std::unordered_map<std::uint64_t, std::uint64_t> materials_;     // a replacement's surface detail (UseMaterial)
+    std::unordered_map<std::uint64_t, std::uint64_t> surfaces_;      // a texture's own (UseSurface)
     std::uint64_t replacement_bytes_ = 0;
     // Their ids, for HasReplacement from another thread.
     mutable std::mutex resident_lock_;
@@ -3643,6 +3645,7 @@ void VulkanGsRenderer::UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::u
 
 void VulkanGsRenderer::ReleaseTexture(std::uint64_t key) {
     LetGoLevels(key);
+    surfaces_.erase(key);
     auto found = textures_.find(key);
     if (found == textures_.end()) return;
     Flush();
@@ -4468,6 +4471,11 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
                 if (with != replacements_.end()) detail = &with->second, detail->last_used = frame_;
             }
         }
+        if (const auto surface = detail ? surfaces_.end() : surfaces_.find(state.texture); surface != surfaces_.end())
+            if (const auto with = replacements_.find(surface->second); with != replacements_.end()) {
+                with->second.last_used = frame_;
+                if (draw.thing.lit == scene::Thing::kPixels) detail = &with->second;
+            }
         if (state.mip && texture && !(texture->replaced & 0x100u))
             if (const auto levels = levelled_.find(state.texture); levels != levelled_.end()) {
                 images.least_alpha = texture->solid ? 128 : 0;
