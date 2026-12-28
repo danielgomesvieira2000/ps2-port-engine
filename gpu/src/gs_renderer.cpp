@@ -173,7 +173,9 @@ struct FragmentParams {
     std::uint32_t scale;        // the texture's pixels to a GS texel (a target drawn larger: the internal resolution)
     std::uint32_t blend_ops;    // bits 0-7: blending in the shader, ALPHA's A, B, C, D, two bits each;
                                 // 8-15: a sprite on a target drawn larger, the target's scale (0: none)
+    std::uint32_t soft;         // a soft particle's distance, in quarters of a unit (0: the shader's own)
 };
+static_assert(sizeof(FragmentParams) + 16 == 128, "push constants");
 constexpr std::uint32_t kFragmentOffset = 16;
 
 /* gs.frag's kFeatures: what a draw with these parameters may use (each bit
@@ -1420,19 +1422,18 @@ private:
     /* The scene's depth GsEffects saved, as gs.frag's set 2 (soft
        particles): made again when its view changes; null for none. */
     gfx::Set scene_set_ = nullptr;
-    gfx::View scene_view_ = nullptr;
+    std::uint32_t scene_made_ = 0;
     gfx::Set SceneDepthSet() {
         const gfx::View view = effects_.SceneDepth();
         if (!view) return nullptr;
-        if (view == scene_view_ && scene_set_) return scene_set_;
-        if (!scene_set_) {
-            if (!(scene_set_ = g_.MakeSet(pool_, set_layout_))) return nullptr;
-        }
-        // (once the GPU is done with the set as it was: a scale's change, idle)
+        if (scene_made_ == effects_.SceneDepthMade() && scene_set_) return scene_set_;
+        // (another one, not the old written over: draws before this may still be on their way with it)
+        if (scene_set_) g_.AfterSubmit([this, old = scene_set_] { g_.FreeSet(pool_, old); });
+        if (!(scene_set_ = g_.MakeSet(pool_, set_layout_))) return nullptr;
         const gfx::SetWrite writes[2] = {gfx::SetWrite::Sampled(0, samplers_[3], view, gfx::State::kStorage),
                                          gfx::SetWrite::Sampled(1, samplers_[3], blank_.image.words)};
         g_.WriteSet(scene_set_, writes, blank_.image.words ? 2 : 1);
-        scene_view_ = view;
+        scene_made_ = effects_.SceneDepthMade();
         return scene_set_;
     }
 };
@@ -4802,8 +4803,10 @@ void VulkanGsRenderer::Flush() {
     if (state_.tag & 2u) params.blend_ops |= 1u << 20;          // gs.frag: modern texture filtering
     params.blend_ops |= ((state_.tag >> 8) & 7u) << 22 |       // ...its taps, and the player's filter
                         ((state_.tag >> 11) & 3u) << 25;
-    if ((state_.tag & 4u) && !ShaderBlend(state_) && SceneDepthSet())
+    if ((state_.tag & 4u) && !ShaderBlend(state_) && SceneDepthSet()) {
         params.blend_ops |= 1u << 21;                           // gs.frag: a soft particle
+        params.soft = state_.tag >> 16;
+    }
     params.blend_ops |= std::uint32_t(Blender16(state_)) << 17;     // gs.frag: S for the blender
     if (material_set) params.blend_ops |= 1u << 27;                 // gs.frag: the surface detail in set 2
     const std::uint32_t count = !mesh ? std::uint32_t(pending_.size())

@@ -138,6 +138,7 @@ std::string GpuName() { return g_gpu_name; }
 // frame's view has had its effects (the soft particles' depth saved).
 std::atomic<u32> g_soft_tbp[4] = {};
 bool g_after_effects = false;
+bool g_scene_saved = false;     // this picture's (kSceneDepth): what a port's soft draws need
 void SetGpuSoftParticles(const u32* tbps, std::size_t count) {
     for (std::size_t i = 0; i < 4; ++i) g_soft_tbp[i] = i < count ? tbps[i] : 0u;
 }
@@ -2223,6 +2224,7 @@ void OnEffect(u64 run, const u64* p) {
     // The view's scene depth saved (and AO before the fog): what follows its
     // glow, grade or blur may be a soft particle.
     if (e.id == ps2gpu::GsEffectId::kSceneDepth || e.id == ps2gpu::GsEffectId::kOcclusion) g_after_effects = false;
+    if (e.id == ps2gpu::GsEffectId::kSceneDepth) g_scene_saved = e.depth;
     if (e.id == ps2gpu::GsEffectId::kBloom || e.id == ps2gpu::GsEffectId::kGrade ||
         e.id == ps2gpu::GsEffectId::kMotionBlur)
         g_after_effects = true;
@@ -2422,6 +2424,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         for (const auto& soft : g_soft_tbp)
             if (tbp && soft.load(std::memory_order_relaxed) == tbp) state.tag |= 4u;
     }
+    // ...or a port's own (scene::SoftMaterial), its distance in the tag.
+    if (const scene::Material* own = g_native ? g_native->material : g_declined_material;
+        own && own->depth_write >> scene::kSoftShift && g_scene_saved)
+        state.tag |= 4u | std::min(own->depth_write >> scene::kSoftShift, 0xFFFFu) << 16;
     state.sprite = type == 6 && (s.renderer->Scale() > 1 || !g_own_pixels.empty());     // (at 1x it would only split batches)
     state.sprite_prim = type == 6;
     if (s.primary && s.Dumping()) {
@@ -3118,7 +3124,7 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
     }
     if (blended) note(3, m.blend, c.alpha);
     note(4, m.test, c.test);
-    note(5, m.depth_write, Bits(c.zbuf, 32, 1) ? 0 : 1);
+    note(5, m.depth_write & 1u, Bits(c.zbuf, 32, 1) ? 0 : 1);
     if (fogged) note(6, m.fog_colour, call.fogcol & 0xFFFFFF);
     // (and again every 61st draw: local memory changes under a texture - other images, the pictures themselves)
     // (PS2HOST_SCENE_CHECK_IMAGE=<its key>, or =all: at every draw, each time it is another in local memory, or itself again)
@@ -3203,10 +3209,10 @@ void OwnContext(const gs::Context& registers, const scene::Material& material, b
         own->clamp = material.wrap;
         own->alpha = material.blend;
         own->test = material.test;
-        own->zbuf = (own->zbuf & ~(1ull << 32)) | (material.depth_write ? 0 : 1ull << 32);
+        own->zbuf = (own->zbuf & ~(1ull << 32)) | ((material.depth_write & 1u) ? 0 : 1ull << 32);
     }
     own->miptbp1 = material.image;
-    own->miptbp2 = 0;
+    own->miptbp2 = material.depth_write >> scene::kSoftShift;       // (OnDraw's soft draws: no register's meaning, a change seen)
 }
 
 /* A 2D packet's vertex, as GifDecode's Register makes one (gs_decode.h). */
@@ -4574,7 +4580,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             if (g_between) MakeBetween();
             GpuShadowFrame(frame, std::string());
             // The internal resolution, between frames (the GS thread's).
-            g_after_effects = false;
+            g_after_effects = g_scene_saved = false;
             MeasureSpeed();
             LookAtWorldScale();
             LookAtLight(frame);

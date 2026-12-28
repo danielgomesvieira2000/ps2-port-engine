@@ -367,9 +367,16 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
         }
         case GsEffectId::kSceneDepth:
             if (!t.depth_view) return;
-            if (scene_.w != t.pw || scene_.h != t.ph) {
-                DestroyScratch(scene_);
-                MakeScratch(scene_, t.pw, t.ph, cmd);
+            if (scene_.w < t.pw || scene_.h < t.ph) {
+                // (it only grows: the world's part of a picture has a size of its own, another every few seconds)
+                const std::uint32_t wide = std::max(scene_.w, t.pw), high = std::max(scene_.h, t.ph);
+                if (scene_.view) {
+                    ForgetView(scene_.view);
+                    g_.AfterSubmit([this, old = scene_]() mutable { DestroyScratch(old); });
+                }
+                scene_ = Scratch{};
+                ++scene_made_;
+                if (!MakeScratch(scene_, wide, high, cmd)) return;
             }
             Dispatch(cmd, kSceneDepth, Descriptors(t, scene_.view, nullptr, nullptr), push, w, h);
             break;

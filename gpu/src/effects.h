@@ -49,9 +49,10 @@ public:
     void Forget();
     /* An image view going: the descriptor sets naming it with it. */
     void ForgetView(gfx::View view);
-    /* The scene's depth the last kSceneDepth saved (kStorage, the target's
-       size), or null. */
+    /* The scene's depth the last kSceneDepth saved (kStorage, pixel for pixel the
+       target's, or larger), or null; and which one it is, counted: another count, another image. */
     gfx::View SceneDepth() const { return scene_.view; }
+    std::uint32_t SceneDepthMade() const { return scene_made_; }
 
 private:
     struct Scratch {
@@ -95,6 +96,7 @@ private:
     Scratch dummy_;                         // what a pass does not use is bound to
     Scratch dummy_mask_;                    // ...the stencil's binding, without one (R8_UINT)
     Scratch scene_;                         // the scene's depth (SceneDepth)
+    std::uint32_t scene_made_ = 0;
     std::map<std::uint64_t, Set> sets_;     // by w << 32 | h
     std::map<std::array<gfx::View, 6>, gfx::Set> descriptors_;
     std::uint32_t made_ = 0;                // descriptor sets of the pool's 1024
