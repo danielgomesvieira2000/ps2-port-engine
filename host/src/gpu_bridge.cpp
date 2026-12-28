@@ -273,7 +273,7 @@ struct Cached {
     u64 bytes = 0;                  // its image's on the GPU (every level), for the cache's budget
 };
 
-std::atomic<bool> g_own_rooms{false}, g_own_figures{false};       // the own renderer draws the rooms, the characters (scene_own.h)
+std::atomic<bool> g_own_rooms{false}, g_own_figures{false}, g_own_flat{false};     // the own renderer draws the rooms, the characters, what is flat (scene_own.h)
 
 struct Bridge {
     std::unique_ptr<ps2gpu::Gpu> gpu;
@@ -1483,7 +1483,7 @@ u64 SceneTextureFor(Bridge& b, u64 image_key, u32 auto_levels) {
     t.renderer_key = b.next_texture++;
     t.bytes = bytes;
     b.renderer->UploadTexture(t.renderer_key, pixels->data(), small_width, u32(pixels->size() / small_width));
-    if ((g_own_rooms || g_own_figures) && pixels == &made) {
+    if ((g_own_rooms || g_own_figures || g_own_flat) && pixels == &made) {
         // (the own renderer's: each level by itself, not one under another in one image)
         const std::vector<u32> apart = LevelsApart(made, image->width, u32(image->rgba.size() / image->width), auto_levels);
         b.renderer->UploadTextureLevels(t.renderer_key, image->width, u32(image->rgba.size() / image->width), auto_levels,
@@ -1676,6 +1676,7 @@ NativeDraw* g_native = nullptr;
 u32 g_part = 0;                         // who draws (OnNative's), for the census alone (render_census.h)
 const scene::Material* g_declined_material = nullptr;   // a native draw's, its triangles made on the CPU (OnNative)
 const scene::Material* g_2d_material = nullptr;     // a 2D packet's own (Draw2D), its primitives through OnDraw as they are
+bool g_flat_now = false;                 // a 2D packet's primitives are coming (Draw2D), the own renderer to draw them
 bool g_meshes_drawn = false;            // the renderer draws meshes (the bridge's start)
 bool g_enhanced_drawn = false;          // ...and their enhanced draws (DrawsEnhancedMeshes)
 std::unordered_set<u64> g_meshes;       // the meshes the renderer holds (UploadMesh), by key
@@ -1703,8 +1704,8 @@ void OwnMeshGone(Bridge& s, u64 key) {
 }
 /* The rooms and characters drawn by the other renderer from here on: why. */
 void NoOwnRenderer(const char* why) {
-    if (g_own_rooms || g_own_figures) std::fprintf(stderr, "[own renderer] off: %s - the other one draws\n", why);
-    g_own_rooms = false, g_own_figures = false;
+    if (g_own_rooms || g_own_figures || g_own_flat) std::fprintf(stderr, "[own renderer] off: %s - the other one draws\n", why);
+    g_own_rooms = false, g_own_figures = false, g_own_flat = false;
 }
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count, float casts = 0.0f, bool unseen = false) {
@@ -2346,6 +2347,8 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         u32 y_offset = 0, t_offset = 0, th = 1;     // Containing's: the target's rows, the texture's
         u64 last_draw = ~0ull;      // g_draws after the last draw of this state
         u64 generation = ~0ull;     // the GS's register writes then (DrawCall::generation)
+        ps2gpu::scene::Flat flat;   // the own renderer's, if it draws them (flat_own)
+        bool flat_own = false;
     };
     static Fast fast;
     // No register written since the fast state's (a strip's primitives, most
@@ -2387,6 +2390,9 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             }
             if (!NativeMesh(s, st, 0, fast.y_offset, c)) return;
             g_native->drawn = true;
+        } else if (g_flat_now && fast.flat_own) {
+            ++g_draws;
+            s.renderer->DrawSceneFlat(st, fast.flat, v, n);
         } else if (fast.last_draw == g_draws) {
             ++g_draws;
             s.renderer->DrawTrianglesAgain(st, v, n);
@@ -2741,7 +2747,21 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         for (std::size_t i = 0; i < n; ++i) v[i].z = std::min(v[i].z, zmax);
         // Not timed apart: tens of millions of primitives a race, and a timer's
         // two clock reads each cost as much as recording one.
-        DrawOn(s, state, v, n);
+        fast.flat_own = false;
+        if (g_flat_now && !z_as_colour && ps2gpu::SceneBroken()) {
+            NoOwnRenderer("a pipeline of its could not be made");
+            g_flat_now = false;
+        } else if (g_flat_now && !z_as_colour) {
+            const auto why = scene_own::FlatOf(state, &fast.flat);
+            scene_own::Count(why, state);
+            fast.flat_own = why == ps2gpu::scene::Declined::kNo;
+        }
+        if (fast.flat_own) {
+            ++g_draws;
+            s.renderer->DrawSceneFlat(state, fast.flat, v, n);
+        } else {
+            DrawOn(s, state, v, n);
+        }
     }
     if (s.primary) {
         // FBMSK over every bit the format stores: the colour is not written.
@@ -3415,6 +3435,7 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
     static u64 generation = 0;
     ++generation;
     g_2d_material = own && textured ? &material : nullptr;
+    g_flat_now = g_own_flat && s.primary;
     for (u32 i = 0; i + each <= n; i += step) {
         gs::Vertex v[3];
         for (u32 k = 0; k < each; ++k)
@@ -3422,7 +3443,7 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
         OnDraw(gs::Gs::DrawCall{call.prim, own ? &context : call.context, call.texa, v, each, call.fogcol, call.pabe,
                                 ~0ull - (u64(1) << 62) - generation});
     }
-    g_2d_material = nullptr;
+    g_2d_material = nullptr, g_flat_now = false;
     return true;
 }
 
@@ -4048,7 +4069,7 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     // and the native meshes again, from the CPU's copies (TheVerify's, kept for a declined draw).
     g_meshes.clear();
     g_own_meshes.clear();
-    if ((g_own_rooms || g_own_figures) && !b.renderer->StartScene()) NoOwnRenderer("not made again after the lost device");
+    if ((g_own_rooms || g_own_figures || g_own_flat) && !b.renderer->StartScene()) NoOwnRenderer("not made again after the lost device");
     std::size_t meshes = 0;
     for (const auto& [key, m] : TheVerify().meshes) {
         if (key >> 63) {                // the characters': their vertices, four words a quadword, and the triangles of their own
@@ -4511,9 +4532,11 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         g_meshes_drawn = bridge.renderer->DrawsMeshes();
         g_enhanced_drawn = bridge.renderer->DrawsEnhancedMeshes();
         g_own_rooms = scene_own::Asked(scene_own::kRooms), g_own_figures = scene_own::Asked(scene_own::kFigures);
-        if ((g_own_rooms || g_own_figures) && !bridge.renderer->StartScene()) NoOwnRenderer("it could not be started");
-        else if (g_own_rooms || g_own_figures)
-            std::fprintf(stderr, "[own renderer] on:%s%s\n", g_own_rooms ? " rooms and props" : "", g_own_figures ? " figures" : "");
+        g_own_flat = scene_own::Asked(scene_own::kFlat);
+        if ((g_own_rooms || g_own_figures || g_own_flat) && !bridge.renderer->StartScene()) NoOwnRenderer("it could not be started");
+        else if (g_own_rooms || g_own_figures || g_own_flat)
+            std::fprintf(stderr, "[own renderer] on:%s%s%s\n", g_own_rooms ? " rooms and props" : "", g_own_figures ? " figures" : "",
+                         g_own_flat ? " what is flat" : "");
         else
             std::fprintf(stderr, "[own renderer] not asked for: the other one draws\n");
         ApplyNativeRendererSetting();

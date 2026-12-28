@@ -81,6 +81,7 @@
 #include "patch_comp.h"
 #include "shuffle_comp.h"
 #include "ps2gpu/render_census.h"
+#include "flat_edges.h"
 
 namespace ps2gpu {
 
@@ -739,6 +740,7 @@ public:
         if (scene_) scene_->UploadMesh(key, vertices, count, indices, index_count);
     }
     void DrawScene(const GsDrawState& state, const scene::Draw& draw, const scene::Extra& extra) override;
+    void DrawSceneFlat(const GsDrawState& state, const scene::Flat& flat, const GsVertex* vertices, std::size_t count) override;
     bool HasTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm) const override {
         return targets_.count(Key{fbp, fbw, psm}) != 0;
     }
@@ -897,33 +899,9 @@ private:
        picture before them - a fainter blur). */
     bool drawn_any_ = false;
     int drawn_x0_ = 0, drawn_y0_ = 0, drawn_x1_ = 0, drawn_y1_ = 0;     /* pixels, inclusive */
-    /* The batch's sprites (DrawTriangles: those meeting another edge to edge
-       reach that edge): where on the screen and in the texture, and their
-       first vertex in pending_. */
-    struct SpriteSpan {
-        float x0, x1, y0, y1, s0, s1, t0, t1;
-        std::size_t vertex;
-    };
-    std::vector<SpriteSpan> sprites_;
-    /* A flat triangle (one Z, one Q: text, a HUD) on a target drawn larger,
-       the last one (a quad is two, sharing a diagonal), and the batch's
-       quads: each kept half a texel inside its texels (a letter of a font
-       page off its neighbour's: dark lines along italic letters' edges),
-       but for an edge it shares with another (a mesh of one picture). */
-    struct FlatTriangle {
-        GsVertex v[3];
-        std::size_t vertex;
-    };
-    FlatTriangle last_flat_{};
-    bool last_flat_valid_ = false;
-    struct FlatQuad {
-        GsVertex v[4];
-        std::size_t vertex[2];          // its triangles' first vertices in pending_
-        float lo[2], hi[2];             // S, T: its texels' extent
-        float range[4];                 // ...and what it keeps to
-    };
-    std::vector<FlatQuad> quads_;
-    void FlatQuadRange(FlatQuad& q, const GsDrawState& state);
+    /* How far into its texture each of the batch's sprites and flat quads reads (flat_edges.h). */
+    FlatEdges edges_;
+    FlatEdges::Drawn EdgesOf(const GsDrawState& state) const;
     /* ...and what it reads of its target (texels; for blending in the shader
        the pixels it draws), so the copy is of that alone - a whole target a
        copy was 60 a race frame, ten megabytes each at 3x. read_all_: what it
@@ -1051,6 +1029,13 @@ private:
     Image* scene_picture_ = nullptr;
     std::vector<gfx::Image> scene_sampled_;     // (a deferred pass's: what they sample)
     void FlushScene();
+    bool SceneInto(const GsDrawState& state, bool reads);
+    void CopyUnder(gfx::Commands* cmd, Image& t, Image& copy, int x0, int y0, int x1, int y1);
+    int under_[4] = {};                     // the pixels the one that reads the picture is drawn over (inclusive)
+    bool SceneImage(const GsDrawState& state, bool lit, scene::Material* material, SceneRenderer::Images* given, bool* finer);
+    FlatEdges flat_edges_;                  // (edges_, of the flat pieces waiting in it)
+    GsDrawState flat_state_;
+    bool flat_before_ = false;              // the last draw it was given is one
     std::unordered_map<std::uint64_t, Texture> levelled_;       // (UploadTextureLevels', by the texture's key)
     void LetGoLevels(std::uint64_t key);
     bool LevelledTexture(std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
@@ -3996,6 +3981,24 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     });
 }
 
+FlatEdges::Drawn VulkanGsRenderer::EdgesOf(const GsDrawState& state) const {
+    FlatEdges::Drawn d;
+    d.sprite = state.sprite;
+    d.quads = Larger() && state.textured && !state.sprite && !state.texture_target;
+    if (!d.sprite && !d.quads) return d;
+    d.bilinear = state.bilinear;
+    d.width = float(state.tw ? state.tw : 2048), d.height = float(state.th ? state.th : 2048);
+    const std::uint32_t own = OwnOf(state.fbp);
+    if (own) {
+        const Fine fine = FineOf(own);
+        d.own_size = true, d.across = fine.x, d.down = fine.y;
+    } else {
+        d.across = d.down = float(scale_);
+        d.whole = scale_ > 1 && !state.texture_target && GpuWholeSprites();
+    }
+    return d;
+}
+
 void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v, std::size_t count) {
     FlushScene();
     RecordShuffle();
@@ -4083,133 +4086,9 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
         }
         drawn_any_ = true;
     }
-    // A sprite's S and T at its first and last pixels (the GS samples a
-    // pixel at its whole coordinates: x from ceil(x0) to ceil(x1) - 1): no
-    // further than the GS reads - a glyph of a font's page stays off its
-    // neighbour's texels (a dark line between letters). Where a sprite meets
-    // another of the batch edge to edge, on the screen and in the texture
-    // (strips of a movie, a picture), both reach the outer edge of their
-    // pixels there, half a pixel on, and meet as one: no seam either.
-    // (Not kept: a range no coordinate reaches.)
     float range[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
-    if (state.sprite && count >= 3) {
-        SpriteSpan sp{};
-        sp.x0 = sp.x1 = v[0].x;
-        sp.y0 = sp.y1 = v[0].y;
-        for (std::size_t i = 0; i < count; ++i) {
-            const float q = v[i].q != 0.0f ? v[i].q : 1.0f;
-            if (v[i].x <= sp.x0) sp.x0 = v[i].x, sp.s0 = v[i].s / q;
-            if (v[i].x >= sp.x1) sp.x1 = v[i].x, sp.s1 = v[i].s / q;
-            if (v[i].y <= sp.y0) sp.y0 = v[i].y, sp.t0 = v[i].t / q;
-            if (v[i].y >= sp.y1) sp.y1 = v[i].y, sp.t1 = v[i].t / q;
-        }
-        // The coordinate at a's position along an axis: its first or last
-        // pixel's, `out` pixels further out.
-        // On a target with a size of its own the picture is drawn for the pixels it is seen with, and a sprite may well be
-        // smaller on it than its texture (letters a third as wide as the game made them, in a wide view): the pixels of
-        // the GS are then several texels apart, and what lay before the first and behind the last - a letter's upright
-        // strokes - was cut off. There: the whole of what the sprite names, but the texel its far edge begins.
-        const std::uint32_t own = OwnOf(state.fbp);
-        // (And across, on any larger target, for a port that narrows its 2D: SetGpuWholeSprites.)
-        const Fine fine = own ? FineOf(own) : Fine();
-        const bool narrowed = !own && scale_ > 1 && !state.texture_target && GpuWholeSprites();
-        const float texel_s = 1.0f / float(state.tw ? state.tw : 2048), texel_t = 1.0f / float(state.th ? state.th : 2048);
-        auto at = [&](int axis, float a0, float a1, float c0, float c1, bool last_end, float out) {
-            const bool across = axis == 0;
-            const float reach = a1 > a0 ? std::fabs(c1 - c0) / (a1 - a0) : 0.0f;
-            if (own || (narrowed && across && reach > 1.01f * texel_s)) {
-                if (!last_end || out > 0.0f) return last_end ? c1 : c0;
-                // (The last texel's middle before the far edge: half a texel in from an edge between two texels, a whole one
-                // from an edge half a texel on, as games write them for bilinear.)
-                const float texel = across ? texel_s : texel_t, u = c1 / texel;
-                const float inside = c1 >= c0 ? u - (std::ceil(u - 0.5f - 1e-3f) - 0.5f) : std::floor(u + 0.5f + 1e-3f) + 0.5f - u;
-                // ...and never less than the GS's own last pixel reads.
-                const float last = (a1 - std::max(std::ceil(a0), std::ceil(a1) - 1.0f)) * reach;
-                const float back = std::max(reach / (own ? across ? fine.x : fine.y : float(scale_)), std::min(last, std::clamp(inside, 0.0f, 1.0f) * texel));
-                return c1 - std::copysign(std::min(back, std::fabs(c1 - c0)), c1 - c0);
-            }
-            const float first = std::ceil(a0), last = std::max(first, std::ceil(a1) - 1.0f);
-            const float per = a1 > a0 ? (c1 - c0) / (a1 - a0) : 0.0f;
-            return last_end ? c0 + (last + out - a0) * per : c0 + (first - out - a0) * per;
-        };
-        range[0] = at(0, sp.x0, sp.x1, sp.s0, sp.s1, false, 0.0f);
-        range[2] = at(0, sp.x0, sp.x1, sp.s0, sp.s1, true, 0.0f);
-        range[1] = at(1, sp.y0, sp.y1, sp.t0, sp.t1, false, 0.0f);
-        range[3] = at(1, sp.y0, sp.y1, sp.t0, sp.t1, true, 0.0f);
-        {
-            // (A target's strips too: the frame's copy to the display buffer in
-            // 32-pixel strips - a faint line through text at each. The race's
-            // glow, over strips of a buffer cut up in memory, comes a strip a
-            // batch: those keep to the GS's reach.)
-            auto same = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(a)); };
-            const std::size_t first_vertex = pending_.size();
-            for (std::size_t n = sprites_.size(); n-- > 0 && sprites_.size() - n <= 256;) {
-                SpriteSpan& o = sprites_[n];
-                auto widen = [&](int mine, int theirs, float value_mine, float value_theirs) {
-                    range[mine] = value_mine;
-                    for (int k = 0; k < 6 && o.vertex + k < ranges_.size(); ++k)
-                        ranges_[o.vertex + k].range[theirs] = value_theirs;
-                };
-                if (same(o.y0, sp.y0) && same(o.y1, sp.y1) && same(o.t0, sp.t0) && same(o.t1, sp.t1)) {
-                    if (same(o.x1, sp.x0) && same(o.s1, sp.s0))         // it, then this one to its right
-                        widen(0, 2, at(0, sp.x0, sp.x1, sp.s0, sp.s1, false, 0.5f),
-                              at(0, o.x0, o.x1, o.s0, o.s1, true, 0.5f));
-                    else if (same(o.x0, sp.x1) && same(o.s0, sp.s1))    // this one to its left
-                        widen(2, 0, at(0, sp.x0, sp.x1, sp.s0, sp.s1, true, 0.5f),
-                              at(0, o.x0, o.x1, o.s0, o.s1, false, 0.5f));
-                }
-                if (same(o.x0, sp.x0) && same(o.x1, sp.x1) && same(o.s0, sp.s0) && same(o.s1, sp.s1)) {
-                    if (same(o.y1, sp.y0) && same(o.t1, sp.t0))         // it, then this one below
-                        widen(1, 3, at(1, sp.y0, sp.y1, sp.t0, sp.t1, false, 0.5f),
-                              at(1, o.y0, o.y1, o.t0, o.t1, true, 0.5f));
-                    else if (same(o.y0, sp.y1) && same(o.t0, sp.t1))    // this one above
-                        widen(3, 1, at(1, sp.y0, sp.y1, sp.t0, sp.t1, true, 0.5f),
-                              at(1, o.y0, o.y1, o.t0, o.t1, false, 0.5f));
-                }
-            }
-            sp.vertex = first_vertex;
-            sprites_.push_back(sp);
-        }
-    }
-    const bool flat = Larger() && state.textured && !state.sprite && !state.texture_target && count == 3 &&
-                      v[0].z == v[1].z && v[1].z == v[2].z && v[0].q == v[1].q && v[1].q == v[2].q;
-    if (!flat) last_flat_valid_ = false;
-    if (flat) {
-        auto same = [](const GsVertex& a, const GsVertex& b) {
-            return a.x == b.x && a.y == b.y && a.s == b.s && a.t == b.t;
-        };
-        int shared = 0, lone = -1;
-        if (last_flat_valid_) {
-            for (int i = 0; i < 3; ++i) {
-                bool found = false;
-                for (int j = 0; j < 3; ++j) found = found || same(v[i], last_flat_.v[j]);
-                if (found) ++shared;
-                else lone = i;
-            }
-        }
-        if (shared == 2 && lone >= 0) {
-            // The second of a quad: the two kept to the quad's texels.
-            FlatQuad q{};
-            q.v[0] = last_flat_.v[0];
-            q.v[1] = last_flat_.v[1];
-            q.v[2] = last_flat_.v[2];
-            q.v[3] = v[lone];
-            q.vertex[0] = last_flat_.vertex;
-            q.vertex[1] = pending_.size();
-            FlatQuadRange(q, state);
-            for (int n = 0; n < 4; ++n) range[n] = q.range[n];
-            for (int k = 0; k < 3; ++k)
-                for (int n = 0; n < 4 && q.vertex[0] + k < ranges_.size(); ++n) ranges_[q.vertex[0] + k].range[n] = q.range[n];
-            quads_.push_back(q);
-            last_flat_valid_ = false;
-        } else {
-            last_flat_.v[0] = v[0];
-            last_flat_.v[1] = v[1];
-            last_flat_.v[2] = v[2];
-            last_flat_.vertex = pending_.size();
-            last_flat_valid_ = true;
-        }
-    }
+    edges_.Of(EdgesOf(state), v, count, pending_.size(), range,
+              [this](std::size_t at) { return at < ranges_.size() ? ranges_[at].range : nullptr; });
     Append(state, v, count, range);
 }
 
@@ -4234,7 +4113,7 @@ void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex*
     RecordShuffle();
     if (!SameBatch(state, state_)) Flush();
     state_ = state;
-    last_flat_valid_ = false;
+    edges_.Apart();
     Append(state, v, per * prims, kNoRange.range);
 }
 
@@ -4268,62 +4147,6 @@ void VulkanGsRenderer::Append(const GsDrawState& state, const GsVertex* v, std::
             out->z = p.z;
             out->fog = p.fog;
         }
-    }
-}
-
-void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
-    const float tw = float(state.tw ? state.tw : 2048), th = float(state.th ? state.th : 2048);
-    for (int a = 0; a < 2; ++a) {
-        q.lo[a] = 1e30f;
-        q.hi[a] = -1e30f;
-    }
-    for (const GsVertex& p : q.v) {
-        const float w = p.q != 0.0f ? p.q : 1.0f;
-        q.lo[0] = std::min(q.lo[0], p.s / w);
-        q.hi[0] = std::max(q.hi[0], p.s / w);
-        q.lo[1] = std::min(q.lo[1], p.t / w);
-        q.hi[1] = std::max(q.hi[1], p.t / w);
-    }
-    // Half a texel in (bilinear reads a texel either side of the coordinate).
-    const float in[2] = {(state.bilinear ? 0.5f : 0.01f) / tw, (state.bilinear ? 0.5f : 0.01f) / th};
-    bool open_lo[2] = {false, false}, open_hi[2] = {false, false};
-    // An edge shared with another quad of the batch (both its corners, in
-    // place and texture): that side not kept, on either.
-    auto corner_on = [](const FlatQuad& f, const GsVertex& p, int axis, bool high) {
-        const float w = p.q != 0.0f ? p.q : 1.0f;
-        const float c = axis == 0 ? p.s / w : p.t / w;
-        return std::fabs(c - (high ? f.hi[axis] : f.lo[axis])) <= 1e-6f;
-    };
-    for (std::size_t n = quads_.size(); n-- > 0 && quads_.size() - n <= 256;) {
-        FlatQuad& o = quads_[n];
-        int shared[2], found = 0;
-        for (int i = 0; i < 4 && found < 2; ++i)
-            for (int j = 0; j < 4; ++j)
-                if (q.v[i].x == o.v[j].x && q.v[i].y == o.v[j].y && q.v[i].s == o.v[j].s && q.v[i].t == o.v[j].t) {
-                    shared[found++] = i;
-                    break;
-                }
-        if (found < 2) continue;
-        bool changed = false;
-        for (int axis = 0; axis < 2; ++axis)
-            for (int high = 0; high < 2; ++high) {
-                if (!corner_on(q, q.v[shared[0]], axis, high) || !corner_on(q, q.v[shared[1]], axis, high)) continue;
-                (high ? open_hi : open_lo)[axis] = true;
-                // ...and the other quad's side through the same corners.
-                for (int other = 0; other < 2; ++other)
-                    if (corner_on(o, q.v[shared[0]], axis, other) && corner_on(o, q.v[shared[1]], axis, other)) {
-                        o.range[axis + (other ? 2 : 0)] = other ? o.hi[axis] : o.lo[axis];
-                        changed = true;
-                    }
-            }
-        if (changed)
-            for (int t = 0; t < 2; ++t)
-                for (int k = 0; k < 3; ++k)
-                    for (int c = 0; c < 4 && o.vertex[t] + k < ranges_.size(); ++c) ranges_[o.vertex[t] + k].range[c] = o.range[c];
-    }
-    for (int axis = 0; axis < 2; ++axis) {
-        q.range[axis] = open_lo[axis] ? q.lo[axis] : std::min(q.lo[axis] + in[axis], 0.5f * (q.lo[axis] + q.hi[axis]));
-        q.range[axis + 2] = open_hi[axis] ? q.hi[axis] : std::max(q.hi[axis] - in[axis], 0.5f * (q.lo[axis] + q.hi[axis]));
     }
 }
 
@@ -4476,26 +4299,29 @@ void VulkanGsRenderer::ReleaseSceneMesh(std::uint64_t key) {
     scene_->ReleaseMesh(key);
 }
 
-void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& given, const scene::Extra& extra) {
-    if (!scene_ || !scene_->HasMesh(given.mesh)) return;
+/* The own renderer's next draw is for this picture: what waits for another, or was drawn by this one, first. */
+bool VulkanGsRenderer::SceneInto(const GsDrawState& state, bool reads) {
     if (scene_->Empty()) {
         Flush();                            // (what was drawn before it, first)
     } else if (state.fbp != scene_state_.fbp || state.fbw != scene_state_.fbw || state.psm != scene_state_.psm ||
                state.width != scene_state_.width || state.height != scene_state_.height || state.depth != scene_state_.depth ||
                state.zbp != scene_state_.zbp || state.scissor_x0 != scene_state_.scissor_x0 ||
                state.scissor_x1 != scene_state_.scissor_x1 || state.scissor_y0 != scene_state_.scissor_y0 ||
-               state.scissor_y1 != scene_state_.scissor_y1 || scene_->Waiting() >= 1024) {
+               state.scissor_y1 != scene_state_.scissor_y1 || scene_->Waiting() >= 1024 || reads || scene_->Reading()) {
         FlushScene();
     }
-    const render_census::Timed timed(render_census::kRenderer, state.part);
     if (scene_->Empty()) {
         scene_state_ = state;
         scene_picture_ = TargetFor(scene_state_);
-        if (!scene_picture_) return;
+        if (!scene_picture_) return false;
     }
-    scene::Draw draw = given;
-    scene::Material& m = draw.material;
-    SceneRenderer::Images images;
+    return true;
+}
+
+/* What it samples, and how: the image under the state's key, or the finer one in its place. False: there is none. */
+bool VulkanGsRenderer::SceneImage(const GsDrawState& state, bool lit, scene::Material* material, SceneRenderer::Images* given, bool* finer) {
+    SceneRenderer::Images& images = *given;
+    scene::Material& m = *material;
     images.opaque = 128.0f / 255.0f;        // (this renderer's images: the console's alpha)
     if (m.textured) {
         auto found = textures_.find(state.texture);
@@ -4505,7 +4331,7 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
             const std::uint64_t id = texture->replacement;
             auto replacement = replacements_.find(id);
             if (replacement != replacements_.end()) texture = &replacement->second, texture->last_used = frame_;
-            if (draw.thing.lit == scene::Thing::kPixels) {
+            if (lit) {
                 auto material = materials_.find(id);
                 auto with = material == materials_.end() ? replacements_.end() : replacements_.find(material->second);
                 if (with != replacements_.end()) detail = &with->second, detail->last_used = frame_;
@@ -4514,16 +4340,17 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
         if (const auto surface = detail ? surfaces_.end() : surfaces_.find(state.texture); surface != surfaces_.end())
             if (const auto with = replacements_.find(surface->second.id); with != replacements_.end()) {
                 with->second.last_used = frame_;
-                if (draw.thing.lit == scene::Thing::kPixels) detail = &with->second, images.kind = surface->second.kind;
+                if (lit) detail = &with->second, images.kind = surface->second.kind;
             }
         if (state.mip && texture && !(texture->replaced & 0x100u))
             if (const auto levels = levelled_.find(state.texture); levels != levelled_.end()) {
                 images.least_alpha = texture->solid ? 128 : 0;
                 texture = &levels->second;
             }
-        if (!texture || !texture->image.view) return;
+        if (!texture || !texture->image.view) return false;
         const int clamps = (m.clamp_x ? 2 : 0) | (m.clamp_y ? 1 : 0);
         int sampler = 4 | clamps;
+        *finer = (texture->replaced & 0x100u) != 0;
         if (state.mip && (texture->replaced & 0x100u) && levelled_.count(state.texture) &&
             texture == &levelled_[state.texture]) {
             m.filter = scene::Filter::kTaps;
@@ -4547,12 +4374,84 @@ void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& gi
             if (detail) scene_sampled_.push_back(detail->image.image);
         }
     }
+    return true;
+}
+
+void VulkanGsRenderer::DrawScene(const GsDrawState& state, const scene::Draw& given, const scene::Extra& extra) {
+    if (!scene_ || !scene_->HasMesh(given.mesh)) return;
+    const bool reads = scene::Reads(given.material);
+    if (!SceneInto(state, reads)) return;
+    const render_census::Timed timed(render_census::kRenderer, state.part);
+    scene::Draw draw = given;
+    scene::Material& m = draw.material;
+    SceneRenderer::Images images;
+    bool finer = false;
+    if (!SceneImage(state, draw.thing.lit == scene::Thing::kPixels, &m, &images, &finer)) return;
+    if (reads) {
+        Image* copy = FeedbackFor(*scene_picture_);
+        if (!copy) return;
+        images.under = SampledSet(*copy);
+        under_[0] = 0, under_[1] = 0, under_[2] = int(scene_picture_->width) - 1, under_[3] = int(scene_picture_->height) - 1;
+    }
+    flat_before_ = false;
     scene_->Add(draw, extra, images, float(scene_picture_->width), float(scene_picture_->height));
     if (std::FILE* list = DrawList())
         std::fprintf(list, "S %016llX %llX %d %u %u %d %d %d %d %d\n", static_cast<unsigned long long>(draw.mesh),
                      static_cast<unsigned long long>(m.textured ? state.texture : 0), int(m.blend), unsigned(m.alpha_least),
                      unsigned(m.alpha_most), int(m.depth), int(m.depth_write), int(m.fogged), int(m.textured && m.clamp_x),
                      int(m.textured && m.clamp_y));
+}
+
+void VulkanGsRenderer::DrawSceneFlat(const GsDrawState& state, const scene::Flat& given, const GsVertex* v, std::size_t count) {
+    if (!scene_ || count < 3) return;
+    const bool waiting = !scene_->Empty();
+    const bool reads = scene::Reads(given.material);
+    if (!SceneInto(state, reads)) return;
+    const render_census::Timed timed(render_census::kRenderer, state.part);
+    // (its neighbours are those drawn with it: the same image the same way, nothing between)
+    if (!waiting || scene_->Empty() || !flat_before_ || !SameBatch(state, flat_state_)) flat_edges_.Clear();
+    flat_before_ = true, flat_state_ = state;
+    scene::Flat flat = given;
+    SceneRenderer::Images images;
+    bool finer = false;
+    if (!SceneImage(state, false, &flat.material, &images, &finer)) return;
+    if (reads) {
+        Image* copy = FeedbackFor(*scene_picture_);
+        if (!copy) return;
+        images.under = SampledSet(*copy);
+        float low[2] = {v[0].x, v[0].y}, high[2] = {v[0].x, v[0].y};
+        for (std::size_t i = 1; i < count; ++i)
+            low[0] = std::min(low[0], v[i].x), low[1] = std::min(low[1], v[i].y), high[0] = std::max(high[0], v[i].x), high[1] = std::max(high[1], v[i].y);
+        const int most[2] = {int(scene_picture_->width) - 1, int(scene_picture_->height) - 1};
+        for (int l = 0; l < 2; ++l)
+            under_[l] = int(std::clamp(std::floor(low[l]), 0.0f, float(most[l]))), under_[2 + l] = int(std::clamp(std::ceil(high[l]), 0.0f, float(most[l])));
+    }
+    float range[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
+    flat_edges_.Of(EdgesOf(state), v, count, scene_->Flats(), range, [this](std::size_t at) { return scene_->Kept(at); });
+    scene::FlatVertex made[6];
+    for (std::size_t at = 0; at + 2 < count; at += 6) {
+        const std::size_t n = std::min<std::size_t>(count - at, 6) / 3 * 3;
+        for (std::size_t i = 0; i < n; ++i) {
+            const GsVertex &p = v[at + i], &c = state.gouraud ? p : v[at + i / 3 * 3 + 2];
+            made[i] = {{p.x, p.y, DepthOfZ(p.z)}, {c.r, c.g, c.b, c.a}, {p.s, p.t, p.q}, {range[0], range[1], range[2], range[3]}};
+        }
+        const bool larger = scene_picture_->scale > 1;
+        scene_->AddFlat(flat, made, n, images, finer, larger, larger && GpuEdgeReach() ? 0.5f : 0.0f, float(scene_picture_->width),
+                        float(scene_picture_->height));
+    }
+}
+
+/* `t` as it is, over the game's pixels from x0, y0 to x1, y1 and one around, into `copy`, to be sampled. */
+void VulkanGsRenderer::CopyUnder(gfx::Commands* cmd, Image& t, Image& copy, int x0, int y0, int x1, int y1) {
+    Transition(cmd, t, gfx::State::kCopyFrom);
+    Transition(cmd, copy, gfx::State::kCopyTo);
+    const auto across = [&](int x) { return std::clamp(x, 0, int(t.width) - 1); };
+    const auto down = [&](int y) { return std::clamp(y, 0, int(t.height) - 1); };
+    const gfx::Rect region = Clip(t.Pixels(across(x0 - 1), down(y0 - 1), across(x1 + 1) + 1, down(y1 + 1) + 1),
+                                  gfx::Rect{{0, 0}, {std::min(t.pw(), copy.pw()), std::min(t.ph(), copy.ph())}});
+    if (region.extent.width && region.extent.height) cmd->CopyImage(t.image, copy.image, region);
+    g_.Mark(cmd, kProfFeedback);
+    Transition(cmd, copy, gfx::State::kSampled);
 }
 
 /* What the own renderer was given, drawn into this one's picture: its pass gone on with, or begun. */
@@ -4567,10 +4466,17 @@ void VulkanGsRenderer::FlushScene() {
     g_.RecordInPass([&](gfx::Commands* cmd) {
         bool read_depth = false, wrote_depth = false;
         if (!t || !depth) return;
-        const bool msaa = msaa_samples_ > 1 && !defer_passes_ && Twins(*t, *depth);
+        const bool reads = scene_->Reading();
+        const bool msaa = msaa_samples_ > 1 && !defer_passes_ && !reads && Twins(*t, *depth);
         const bool past = open_target_ && open_cut_ && Reaches(*t);
-        if (open_target_ != t || open_depth_ != depth || open_msaa_ != msaa || past)
-            EndPass(cmd, open_target_ != t ? kEndTarget : kEndDepth);
+        if (reads || open_target_ != t || open_depth_ != depth || open_msaa_ != msaa || past)
+            EndPass(cmd, reads ? kEndFeedback : open_target_ != t ? kEndTarget : kEndDepth);
+        if (reads) {
+            Image* copy = FeedbackFor(*t);
+            if (!copy) return;
+            ++g_feedback, ++g_feedback_blend;
+            CopyUnder(cmd, *t, *copy, under_[0], under_[1], under_[2], under_[3]);
+        }
         if (!open_target_) {
             bool colour = false, z = false;
             OpenPass(cmd, t, depth, msaa, false, false, &colour, &z);
@@ -4602,15 +4508,14 @@ void VulkanGsRenderer::FlushScene() {
     });
     scene_->Drop();
     scene_sampled_.clear();
+    flat_before_ = false;
 }
 
 void VulkanGsRenderer::Flush() {
     FlushScene();
     RecordShuffle();
     drawn_any_ = false;
-    sprites_.clear();
-    quads_.clear();
-    last_flat_valid_ = false;
+    edges_.Clear();
     // What the batch reads of its own target (DrawTriangles), for its copy.
     const bool read_all = read_all_ || !read_any_;
     const int read_x0 = read_x0_, read_y0 = read_y0_, read_x1 = read_x1_, read_y1 = read_y1_;

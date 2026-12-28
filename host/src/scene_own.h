@@ -4,7 +4,7 @@
  * its header's rows, the state the bridge made for it - said as a thing and a
  * material, once, here. Past this file nothing of the draw is the console's.
  *
- * PS2HOST_OWN_RENDERER=1 (or its parts by name: rooms, figures): off unless asked.
+ * PS2HOST_OWN_RENDERER=1 (or its parts by name: rooms, figures, flat): off unless asked.
  */
 
 #include "ps2gpu/gs_renderer.h"
@@ -15,7 +15,7 @@
 
 namespace ps2host::scene_own {
 
-enum Part : std::uint32_t { kRooms = 1, kFigures = 2 };
+enum Part : std::uint32_t { kRooms = 1, kFigures = 2, kFlat = 4 };
 bool Asked(Part part);
 
 /* A room's mesh (four quadwords a vertex; its first two vertices stand for the ones before it, and are empty) as the own
@@ -40,6 +40,9 @@ bool FigureMeshOf(const std::uint32_t* quads, std::size_t quad_count, const std:
                   std::vector<ps2gpu::scene::FigureVertex>* vertices, MeshFacts* facts);
 ps2gpu::scene::Declined FigureOf(const ps2gpu::GsDrawState& state, const float* header, std::size_t quads, const MeshFacts& mesh,
                                  ps2gpu::scene::Draw* draw, ps2gpu::scene::FigureLight* light, ps2gpu::scene::Extra* extra);
+
+/* A flat piece's (text, a menu, the HUD): how it is drawn. */
+ps2gpu::scene::Declined FlatOf(const ps2gpu::GsDrawState& state, ps2gpu::scene::Flat* flat);
 
 /* PS2HOST_OWN_RENDERER_DRAWS=<from>-<to>: only the meshes whose number - 0 to 65535, made of the key, the same in every run -
    is of those, the others left to the other renderer: to find, by halving, the one a difference comes from. */

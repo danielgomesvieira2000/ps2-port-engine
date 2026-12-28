@@ -21,9 +21,11 @@ bool Asked(Part part) {
         const char* e = std::getenv("PS2HOST_OWN_RENDERER");
         const std::string s = e ? e : "";
         if (s.empty() || s == "0") return 0u;
-        if (s == "1") return ~0u;
+        if (s == "1") return std::uint32_t(kRooms | kFigures);
+        if (s == "all") return ~0u;
         return (s.find("rooms") != std::string::npos ? std::uint32_t(kRooms) : 0u) |
-               (s.find("figures") != std::string::npos ? std::uint32_t(kFigures) : 0u);
+               (s.find("figures") != std::string::npos ? std::uint32_t(kFigures) : 0u) |
+               (s.find("flat") != std::string::npos ? std::uint32_t(kFlat) : 0u);
     }();
     return (parts & part) != 0;
 }
@@ -88,6 +90,17 @@ bool BlendOf(const GsDrawState& s, Material* m) {
         return m->blend = Blend::kNone, true;
     if (s.a == BlendColour::Source && s.b == BlendColour::Dest && s.d == BlendColour::Dest && by_source)
         return m->blend = Blend::kAlpha, true;
+    // (all of the picture less the source; and by the alpha the picture has)
+    if (s.a == BlendColour::Dest && s.b == BlendColour::Source && s.d == BlendColour::Zero && fixed && s.fix == 128)
+        return m->blend = Blend::kSubtract, m->amount = 1.0f, true;
+    if (s.c == BlendAlpha::Dest) {
+        if (s.a == BlendColour::Dest && s.b == BlendColour::Source && s.d == BlendColour::Source)
+            return m->blend = Blend::kUnderPictures, true;
+        if (s.a != BlendColour::Source || s.d != BlendColour::Dest) return false;
+        if (s.b == BlendColour::Dest) return m->blend = Blend::kPictures, true;
+        if (s.b == BlendColour::Zero) return m->blend = Blend::kAddPictures, true;
+        return false;
+    }
     if (s.d != BlendColour::Dest || !(fixed || by_source)) return false;
     if (s.a == BlendColour::Source && s.b == BlendColour::Zero)
         return m->blend = fixed ? Blend::kAdd : Blend::kAddAlpha, m->amount = amount, true;
@@ -97,7 +110,7 @@ bool BlendOf(const GsDrawState& s, Material* m) {
 }
 
 bool TestOf(const GsDrawState& s, Material* m) {
-    if (s.date) return false;
+    if (s.date) m->where = s.datm ? Where::kMarked : Where::kUnmarked;
     if (!s.alpha_test || s.atst == 1) return true;
     if (s.afail != 0) return false;
     const std::uint32_t ref = s.aref;
@@ -164,6 +177,14 @@ Declined MaterialOf(const GsDrawState& s, Material* material) {
     return Declined::kNo;
 }
 
+/* The texels an image is held to along one way. */
+bool HeldTo(std::uint32_t mode, std::uint32_t low, std::uint32_t high, std::uint32_t size, bool* clamp, std::uint16_t* from, std::uint16_t* to) {
+    if (mode > 2 || (mode == 0 && (size & (size - 1)))) return false;
+    *clamp = mode != 0;
+    *from = std::uint16_t(mode == 2 ? low : 0), *to = std::uint16_t(mode == 2 ? high : size - 1);
+    return *from <= *to;
+}
+
 bool ByAlpha(const Material& m) { return m.blend == Blend::kAlpha || m.blend == Blend::kAddAlpha || m.blend == Blend::kSubtractAlpha; }
 
 /* Where the picture is and how a thing's light is worked out, for either kind. */
@@ -181,6 +202,21 @@ void PlaceOf(const float* view, const float* offset, std::uint32_t enhancements,
 }
 
 }  // namespace
+
+Declined FlatOf(const GsDrawState& state, Flat* flat) {
+    *flat = Flat();
+    GsDrawState s = state;
+    s.sprite = false;                   // (how far it reads into its image is worked out where it is drawn: flat_edges.h)
+    if (s.textured && s.tw && s.th) {
+        bool x = false, y = false;
+        if (!HeldTo(s.wms, s.minu, s.maxu, s.tw, &x, &flat->low[0], &flat->high[0]) ||
+            !HeldTo(s.wmt, s.minv, s.maxv, s.th, &y, &flat->low[1], &flat->high[1]))
+            return Declined::kImage;
+        s.wms = x, s.wmt = y;
+    }
+    if (s.fog) return Declined::kThing;
+    return MaterialOf(s, &flat->material);
+}
 
 bool Drawable(const MeshFacts& mesh, const std::uint32_t* indices, std::size_t count) {
     std::uint32_t least = ~0u, most = 0;
@@ -222,6 +258,7 @@ Declined FigureOf(const GsDrawState& s, const float* header, std::size_t quads, 
                   Extra* extra) {
     if (mesh.most_alpha < 0.0f) return Declined::kMesh;
     if (const Declined why = MaterialOf(s, &draw->material); why != Declined::kNo) return why;
+    if (Reads(draw->material)) return Declined::kBlend;
     // The header: vf00-vf21, rows 11-13 (22-24), misc (25), the kept vertices, the enhanced draws' words (32), the bones' rows.
     const auto row = [&](int r) { return header + r * 4; };
     if (quads <= std::size_t(native_chars::kRows) || native_chars::Blended(header)) return Declined::kBones;

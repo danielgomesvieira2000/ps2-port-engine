@@ -127,6 +127,9 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
                 "figure_holes_detail_frag world.frag -DFIGURE -DHOLES -DDETAIL"
                 "world_shadow_vert world_shadow.vert -DSHADOW" "thing_shadow_vert world_shadow.vert -DTHING"
                 "world_shadow_frag world_shadow.frag -DSHADOW"
+                "flat_vert flat.vert -DFLAT" "flat_frag flat.frag -DFLAT" "flat_holes_frag flat.frag -DHOLES"
+                "flat_under_frag flat.frag -DHOLES -DUNDER" "world_under_frag world.frag -DHOLES -DUNDER"
+                "world_noclip_under_frag world.frag -DHOLES -DUNDER -DNO_CLIP"
                 "scene_shadows_comp scene_shadows.comp -DSHADOW" "scene_shadows_light_comp scene_shadows.comp -DLIGHT")
     separate_arguments(parts UNIX_COMMAND "${variant}")
     list(GET parts 0 name)
@@ -136,7 +139,8 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
     add_custom_command(OUTPUT ${out}
         COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${defines} --vn spirv_${name}
                 -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader}
-        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader} ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/sums.glsl ${GLSLANG}
+        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${shader} ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/sums.glsl
+                ${CMAKE_CURRENT_LIST_DIR}/shaders/filters.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/under.glsl ${GLSLANG}
         COMMENT "glslang ${shader} (${defines})")
     list(APPEND PS2GPU_SHADER_HEADERS ${out})
 endforeach()
@@ -239,8 +243,8 @@ if(PS2GPU_D3D11)
         set(out ${PS2GPU_SHADER_DIR}/${name}_dxbc.h)
         # (the HLSL as an array too, for every shader: ${name}_hlsl.h)
         # (what it includes: the own renderer's by itself - the others take minutes)
-        if(source MATCHES "^(world|scene)")
-            set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/sums.glsl)
+        if(source MATCHES "^(world|scene|flat)")
+            set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/filters.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/under.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/world.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/sums.glsl)
         else()
             set(parts ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_address.glsl
                     ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_depth.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_common.glsl ${CMAKE_CURRENT_LIST_DIR}/shaders/gs_mesh_judge.glsl
@@ -268,6 +272,11 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_figure_holes_frag world.frag ps_5_0 -DFIGURE -DHOLES)
     ps2gpu_hlsl(d3d_figure_detail_frag world.frag ps_5_0 -DFIGURE -DDETAIL)
     ps2gpu_hlsl(d3d_figure_holes_detail_frag world.frag ps_5_0 -DFIGURE -DHOLES -DDETAIL)
+    ps2gpu_hlsl(d3d_flat_vert flat.vert vs_5_0)
+    ps2gpu_hlsl(d3d_flat_frag flat.frag ps_5_0)
+    ps2gpu_hlsl(d3d_flat_holes_frag flat.frag ps_5_0 -DHOLES)
+    ps2gpu_hlsl(d3d_flat_under_frag flat.frag ps_5_0 -DHOLES -DUNDER)
+    ps2gpu_hlsl(d3d_world_under_frag world.frag ps_5_0 -DHOLES -DUNDER)
     ps2gpu_hlsl(d3d_world_shadow_vert world_shadow.vert vs_5_0)
     ps2gpu_hlsl(d3d_thing_shadow_vert world_shadow.vert vs_5_0 -DTHING)
     ps2gpu_hlsl(d3d_world_shadow_frag world_shadow.frag ps_5_0)

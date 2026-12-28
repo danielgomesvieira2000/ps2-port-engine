@@ -79,6 +79,11 @@
 #include "patch_comp.h"
 #include "d3d_gs_vert_dxbc.h"
 #include "world_vert.h"
+#include "flat_vert.h"
+#include "flat_frag.h"
+#include "flat_holes_frag.h"
+#include "flat_under_frag.h"
+#include "world_under_frag.h"
 #include "world_frag.h"
 #include "world_holes_frag.h"
 #include "world_detail_frag.h"
@@ -94,6 +99,11 @@
 #include "scene_shadows_comp.h"
 #include "scene_shadows_light_comp.h"
 #include "d3d_world_vert_dxbc.h"
+#include "d3d_flat_vert_dxbc.h"
+#include "d3d_flat_frag_dxbc.h"
+#include "d3d_flat_holes_frag_dxbc.h"
+#include "d3d_flat_under_frag_dxbc.h"
+#include "d3d_world_under_frag_dxbc.h"
 #include "d3d_world_frag_dxbc.h"
 #include "d3d_world_holes_frag_dxbc.h"
 #include "d3d_world_detail_frag_dxbc.h"
@@ -805,6 +815,11 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_world_holes_frag, dxbc_d3d_world_holes_frag),
     PS2GPU_SHADER(spirv_world_detail_frag, dxbc_d3d_world_detail_frag),
     PS2GPU_SHADER(spirv_world_holes_detail_frag, dxbc_d3d_world_holes_detail_frag),
+    PS2GPU_SHADER(spirv_flat_vert, dxbc_d3d_flat_vert),
+    PS2GPU_SHADER(spirv_flat_frag, dxbc_d3d_flat_frag),
+    PS2GPU_SHADER(spirv_flat_holes_frag, dxbc_d3d_flat_holes_frag),
+    PS2GPU_SHADER(spirv_flat_under_frag, dxbc_d3d_flat_under_frag),
+    PS2GPU_SHADER(spirv_world_under_frag, dxbc_d3d_world_under_frag),
     PS2GPU_SHADER(spirv_figure_vert, dxbc_d3d_figure_vert),
     PS2GPU_SHADER(spirv_figure_frag, dxbc_d3d_figure_frag),
     PS2GPU_SHADER(spirv_figure_holes_frag, dxbc_d3d_figure_holes_frag),

@@ -419,6 +419,10 @@ public:
     virtual void DrawScene(const GsDrawState& state, const scene::Draw& draw, const scene::Extra& extra) {
         (void)state, (void)draw, (void)extra;
     }
+    /* A flat piece's triangles likewise (`vertices` as DrawTriangles takes them, `flat` how they are drawn). */
+    virtual void DrawSceneFlat(const GsDrawState& state, const scene::Flat& flat, const GsVertex* vertices, std::size_t count) {
+        (void)state, (void)flat, (void)vertices, (void)count;
+    }
     /* The mesh's triangles drawn in `state`, in turn with DrawTriangles';
        `header` kMeshHeaderFloats floats (gs_mesh.vert's Header: VU1 data
        rows 0-23, vf11-vf17, XYOFFSET). */

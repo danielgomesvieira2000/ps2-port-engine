@@ -56,6 +56,7 @@ public:
        it that is opaque, a pack's detail or null. */
     struct Images {
         gfx::Set image = nullptr, detail = nullptr;
+        gfx::Set under = nullptr;           // the picture as it is before the draw, for one that reads it (scene::Reads)
         std::uint32_t width = 1, height = 1;
         float opaque = 1.0f;
         std::uint32_t least_alpha = 0;      // no texel's is less, in 128ths
@@ -63,10 +64,20 @@ public:
     };
     /* A draw after those before it, in a picture of this size. */
     void Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height);
+    /* A flat piece's triangles after them, `edge` further out where they are on the picture's upper or left edge (a picture
+       drawn larger has pixels before the game's first). `finer`: the image is one in place of the game's. The piece's first
+       vertex among those waiting. */
+    std::size_t AddFlat(const scene::Flat& flat, const scene::FlatVertex* vertices, std::size_t count, const Images& images, bool finer,
+                        bool kept, float edge, float picture_width, float picture_height);
+    std::size_t Flats() const { return flats_.size(); }
+    /* Where a waiting flat vertex keeps what it reads (scene::FlatVertex::kept). */
+    float* Kept(std::size_t vertex) { return vertex < flats_.size() ? flats_[vertex].kept : nullptr; }
     bool Empty() const { return draws_.empty(); }
     std::size_t Waiting() const { return draws_.size(); }
     /* What was added and not recorded, forgotten. */
-    void Drop() { things_.clear(), records_.clear(), draws_.clear(), rows_.clear(), lists_.clear(), rows_begin_ = 0; }
+    void Drop() { things_.clear(), records_.clear(), draws_.clear(), rows_.clear(), lists_.clear(), flats_.clear(), rows_begin_ = 0, reads_ = false; }
+    /* Whether what waits reads the picture: it is alone then. */
+    bool Reading() const { return reads_; }
     /* All that was added, into the open pass: viewport and scissor are set already, everything else is set here. How many
        draws. `wrote_depth`, `read_depth`: whether any did. */
     std::size_t Record(gfx::Commands* cmd, std::uint32_t samples, bool* read_depth, bool* wrote_depth);
@@ -152,7 +163,7 @@ private:
     // ---------------------------------------------------------- pipelines
     /* A pipeline's number: the blend, kHoles, kDetail, kSamples; with Caps::states_in_pipelines the depth's test and write. */
     static constexpr std::uint32_t kHoles = 8, kDetail = 16, kSamples = 32, kDepthShift = 6, kDepthWrites = 1u << 8,
-                                   kFigure = 1u << 9;
+                                   kFigure = 1u << 9, kFlat = 1u << 10, kUnder = 1u << 11;
     gfx::Pipeline Make(std::uint32_t key, std::uint32_t samples);
     gfx::Pipeline PipelineFor(std::uint32_t key);
     void Ask(std::uint32_t key, bool waited);
@@ -170,35 +181,36 @@ private:
     std::mutex lock_;
     std::condition_variable wake_;
     std::vector<std::thread> workers_;
-    std::array<gfx::Pipeline, 1024> known_{};        // (the renderer's thread's: PipelineFor's answers)
+    std::array<gfx::Pipeline, 4096> known_{};        // (the renderer's thread's: PipelineFor's answers)
 
     // ------------------------------------------------------------ records
     /* A slot's buffers of records, free again once its commands have run. */
     struct Chunk {
-        gfx::Buffer things = nullptr, draws = nullptr, rows = nullptr, lists = nullptr;
-        std::uint8_t *things_at = nullptr, *draws_at = nullptr, *rows_at = nullptr, *lists_at = nullptr;
+        gfx::Buffer things = nullptr, draws = nullptr, rows = nullptr, lists = nullptr, flats = nullptr;
+        std::uint8_t *things_at = nullptr, *draws_at = nullptr, *rows_at = nullptr, *lists_at = nullptr, *flats_at = nullptr;
         gfx::Set set = nullptr;
     };
-    static constexpr std::uint32_t kThings = 2048, kDraws = 4096, kRows = 1u << 15, kIndices = 1u << 19;
+    static constexpr std::uint32_t kThings = 2048, kDraws = 4096, kRows = 1u << 15, kIndices = 1u << 19, kFlats = 1u << 15;
     static constexpr std::uint32_t kLightRows = 9;      // (a figure's rows: its light's, then its bones')
     struct Ring {
         std::vector<Chunk> chunks;
         std::size_t chunk = 0;
-        std::uint32_t things = 0, draws = 0, rows = 0, indices = 0;
+        std::uint32_t things = 0, draws = 0, rows = 0, indices = 0, flats = 0;
         bool reset_pending = false;
     };
     Ring rings_[gfx::Device::kSlots];
-    struct Lot { std::uint32_t things = 0, draws = 0, rows = 0, indices = 0; };
+    struct Lot { std::uint32_t things = 0, draws = 0, rows = 0, indices = 0, flats = 0; };
     Chunk* Room(const Lot& lot, Lot* first);
 
     struct Waiting_ {
-        const Mesh* mesh;
+        const Mesh* mesh;                           // null: a flat piece
         gfx::Set image, detail;
         std::uint32_t pipeline;
         scene::DepthTest depth;
         bool depth_write;
         std::uint32_t rows, rows_end;               // in rows_ (a room's: where the last figure's began)
         std::uint32_t list, list_end;               // in lists_ (none: the mesh's own triangles)
+        std::uint32_t flat, flat_end;               // in flats_ (a mesh's: where the last piece's ended)
     };
     std::vector<ThingRecord> things_;
     std::vector<DrawRecord> records_;
@@ -206,6 +218,8 @@ private:
     std::vector<float> rows_;
     std::uint32_t rows_begin_ = 0;      // the last figure's, in rows
     std::vector<std::uint32_t> lists_;
+    std::vector<scene::FlatVertex> flats_;
+    bool reads_ = false;
     scene::Thing last_thing_;
     float last_picture_[2] = {};
 
@@ -217,7 +231,8 @@ private:
     gfx::Set blank_ = nullptr;
     gfx::Shader vertex_ = nullptr, pixel_[4] = {};  // (HOLES 1, DETAIL 2)
     gfx::Shader figure_vertex_ = nullptr, figure_pixel_[4] = {};
-    gfx::Buffer numbers_ = nullptr;                 // 0, 1, 2...: an instance's number, whatever it is the first of
+    gfx::Shader flat_vertex_ = nullptr, flat_pixel_[2] = {}, under_[2] = {};       // (under_: a mesh's, a flat piece's)
+    gfx::Buffer numbers_ = nullptr;                 // 0, 1, 2...: an instance's number, whatever it is the first of; the flat pieces' indices
 };
 
 }  // namespace ps2gpu

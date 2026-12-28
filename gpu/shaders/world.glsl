@@ -18,13 +18,14 @@ struct Draw {
     uint flags;         // bits 0-15, below; 16-23 the least alpha drawn, 24-31 the most
     float amount;       // what its colour is multiplied by last
     float alpha;        // ...and its alpha
-    vec4 fog_colour;    // w: the texture's alpha that is 1.0 (0.50196: a console's texture, 1: any other)
+    vec4 fog_colour;    // (a flat piece's x, y: the picture's size) w: the texture's alpha that is 1.0 (0.50196: a console's texture, 1: any other)
     vec4 image;         // the texture's size in the game's texels, and one over it
     vec2 unit;          // x: what a vertex's colour of 255 is, y: its alpha of 255
     uint light;         // a figure's: the first of its light's rows
     uint bones;         // ...and of its bones'
 };
 const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u, kStepped = 128u;   // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
+const uint kKept = 1u << 13, kFiner = 1u << 14;  // a flat piece's: it reads no further than it says; its image is a finer one
 const uint kSkin = 1u << 13, kHair = 1u << 14;     // DETAIL's, on a figure: what its surface is
 const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u, kFilterTaps = 4u;
 

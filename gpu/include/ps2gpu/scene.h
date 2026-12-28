@@ -40,8 +40,14 @@ enum class Blend : std::uint8_t {
     kAlpha,                         // over it, by its alpha
     kAddAlpha, kAdd,                // added, by its alpha or by `amount`
     kSubtractAlpha, kSubtract,      // taken away, likewise
-    kCount
+    kCount,
+    /* By the alpha the picture has there, which a pixel of these reads (Reads). */
+    kPictures = 8,                  // over it, by the picture's alpha
+    kAddPictures,                   // added, by the picture's
+    kUnderPictures                  // under it: as much of the picture is kept as its alpha says
 };
+/* Which of a piece's pixels are drawn: all, or those where the picture's alpha is half and more, or less. */
+enum class Where : std::uint8_t { kAll, kMarked, kUnmarked };
 enum class DepthTest : std::uint8_t { kAlways, kNearerOrEqual, kNearer };
 enum class Filter : std::uint8_t {
     kGame,                          // four texels in sixteenths of a texel, no smaller levels: as the console mixes them
@@ -63,7 +69,10 @@ struct Material {
     Filter filter = Filter::kGame;
     std::uint8_t anisotropy = 1;
     float fog_colour[3] = {};
+    Where where = Where::kAll;
 };
+/* Whether it is drawn by what the picture has already. */
+inline bool Reads(const Material& m) { return m.blend >= Blend::kPictures || m.where != Where::kAll; }
 
 /* Where a thing is and the light on it: the same for all its meshes. */
 struct Thing {
@@ -94,6 +103,19 @@ struct FigureLight {
     float from[3][3] = {}, reach[3] = {};
     float angle[3][3] = {};         // each one's colour by the angle...
     float around[3][3] = {};        // ...and whatever the angle (the first's: none)
+};
+
+/* What lies flat on the picture - text, a menu, the HUD: triangles in its pixels. */
+struct FlatVertex {
+    float place[3];                 // x, y in the picture's pixels; the depth
+    std::uint8_t colour[4];         // 128: the image's own
+    float uv[3];                    // divided by the third at each pixel
+    float kept[4];                  // the least u and v it reads, and the most
+};
+static_assert(sizeof(FlatVertex) == 44);
+struct Flat {
+    Material material;
+    std::uint16_t low[2] = {}, high[2] = {};    // where clamp_x, clamp_y: the texels of the image it is held to
 };
 
 /* What a draw brings of its own, read while it is handed over. */

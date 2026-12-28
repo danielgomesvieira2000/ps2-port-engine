@@ -168,6 +168,22 @@ public:
         if (head[1]) Put(extra.indices, head[1] * 4);
         End();
     }
+    void DrawSceneFlat(const GsDrawState& state, const scene::Flat& flat, const GsVertex* vertices, std::size_t count) override {
+        // (a letter after a letter: the state sent once)
+        const std::uint32_t head[2] = {!has_flat_ || std::memcmp(&state, &last_flat_state_, sizeof state) != 0 ||
+                                           std::memcmp(&flat, &last_flat_, sizeof flat) != 0, std::uint32_t(count)};
+        if (head[0]) {
+            Track(state);
+            std::memcpy(&last_flat_state_, &state, sizeof state), std::memcpy(&last_flat_, &flat, sizeof flat);
+            has_flat_ = true;
+        }
+        has_last_ = false;
+        Op(kDrawSceneFlat, sizeof head + (head[0] ? sizeof state + sizeof flat : 0) + count * sizeof *vertices);
+        Put(head, sizeof head);
+        if (head[0]) Put(&state, sizeof state), Put(&flat, sizeof flat);
+        Put(vertices, count * sizeof *vertices);
+        End();
+    }
     void DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) override {
         Track(state);
         std::memcpy(&last_, &state, sizeof state);
@@ -553,7 +569,12 @@ private:
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kRunEffect, kBeginWorld, kEndWorld, kUploadReplacement,
         kUploadMesh, kReleaseMesh, kDrawMesh, kDrawMeshWith, kUseMaterial, kUploadSceneMesh,
         kReleaseSceneMesh, kDrawScene, kUploadTextureLevels, kUploadSceneFigure, kUseSurface,
+        kDrawSceneFlat,
     };
+    /* DrawSceneFlat's last, and the last played (the renderer's thread's). */
+    GsDrawState last_flat_state_, played_flat_state_;
+    scene::Flat last_flat_, played_flat_;
+    bool has_flat_ = false;
     // The images a draw makes (VulkanGsRenderer::Flush): its target, and its
     // depth buffer as large as the target was made.
     // (The last ones kept: a draw's target and depth buffer are nearly
@@ -792,6 +813,18 @@ private:
                         extra.indices = indices_.data(), extra.index_count = head[1];
                     }
                     r.DrawScene(played_, draw, extra);
+                    break;
+                }
+                case kDrawSceneFlat: {
+                    std::uint32_t head[2];
+                    std::memcpy(head, at, sizeof head), at += sizeof head;
+                    if (head[0]) {
+                        std::memcpy(&played_flat_state_, at, sizeof played_flat_state_), at += sizeof played_flat_state_;
+                        std::memcpy(&played_flat_, at, sizeof played_flat_), at += sizeof played_flat_;
+                    }
+                    vertices_.resize(head[1]);
+                    std::memcpy(vertices_.data(), at, vertices_.size() * sizeof(GsVertex));
+                    r.DrawSceneFlat(played_flat_state_, played_flat_, vertices_.data(), vertices_.size());
                     break;
                 }
                 case kDrawMeshWith: {
