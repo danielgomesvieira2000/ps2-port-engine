@@ -82,11 +82,13 @@ void LoadSettings(const std::string& path) {
     // (read twice in a start, the disc images already kept by the second time: a first start all the same)
     static bool first_start = false;
     first_start |= !std::filesystem::exists(path);
-    g_new = !Text(path, &text) || first_start;
+    const bool there = Text(path, &text);
+    g_new = !there || first_start;
 #else
-    g_new = !Text(path, &text);
+    const bool there = Text(path, &text);
+    g_new = !there;
 #endif
-    g_damaged = !g_new && Damaged(text);
+    g_damaged = there && Damaged(text);
     if (g_damaged) {
         const bool other = Text(Backup(), &before) && !Damaged(before);
         std::fprintf(stderr, "[settings] %s is damaged: %s\n", path.c_str(),
