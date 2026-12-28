@@ -109,6 +109,8 @@ struct Draw {
     std::uint64_t mesh = 0;
     float colour_unit = 1.0f, alpha_unit = 1.0f;        // what a 1 of its vertices' bytes is
     std::uint32_t first_bone = 0;       // a figure's: what its vertices call the first of Extra::bones
+    float casts = 0.0f;                 // a room's thing: how much of a shadow it throws (a figure always does)
+    bool unseen = false;                // ...and that is all of it: it is out of the picture itself
     Thing thing;
     Material material;
 };

@@ -287,8 +287,18 @@ gfx::Pipeline SceneRenderer::PipelineFor(std::uint32_t key) {
 void SceneRenderer::UploadMesh(std::uint64_t key, const scene::Vertex* vertices, std::size_t count, const std::uint32_t* indices,
                                std::size_t index_count) {
     std::uint32_t least = 255;
+    const bool fresh = !meshes_.count(key);
     for (std::size_t i = 0; i < index_count; ++i) least = std::min<std::uint32_t>(least, vertices[indices[i]].colour[3]);
     Hold(key, vertices, count, sizeof *vertices, indices, index_count, least, false);
+    const auto held = meshes_.find(key);
+    if (!fresh || held == meshes_.end()) return;
+    float* const box = held->second.box;
+    for (int l = 0; l < 3; ++l) box[l] = 1e30f, box[3 + l] = -1e30f;
+    for (std::size_t i = 0; i < index_count; ++i)
+        for (int l = 0; l < 3; ++l) {
+            const float v = vertices[indices[i]].place[l];
+            box[l] = std::min(box[l], v), box[3 + l] = std::max(box[3 + l], v);
+        }
 }
 
 void SceneRenderer::UploadMesh(std::uint64_t key, const scene::FigureVertex* vertices, std::size_t count, const std::uint32_t* indices,
@@ -329,7 +339,7 @@ void SceneRenderer::AddCaster(const Mesh& mesh, const scene::Draw& draw, const s
     if (!draw.material.depth_write || !solid || casters_.meshes.size() >= 1024) return;
     if (!casters_.meshes.empty() && (std::memcmp(casters_.view.to_picture, draw.thing.to_picture, sizeof draw.thing.to_picture) != 0 ||
                                      casters_.picture[0] != width || casters_.picture[1] != height))
-        ForgetCasters();                    // (another view: a menu's figure)
+        ForgetFigures();                    // (another view: a menu's figure)
     if (casters_.meshes.empty()) casters_.view = draw.thing, casters_.picture[0] = width, casters_.picture[1] = height;
     Caster c;
     c.buffer = mesh.block->buffer, c.base = mesh.base, c.first = mesh.first, c.count = mesh.count;
@@ -411,6 +421,17 @@ void SceneRenderer::ReleaseMesh(std::uint64_t key) {
     });
 }
 
+/* A room's thing kept for its shadow. */
+void SceneRenderer::AddCasterThing(const Mesh& mesh, const scene::Draw& draw) {
+    const bool solid = draw.material.blend == scene::Blend::kNone || draw.material.blend == scene::Blend::kAlpha;
+    if (!draw.material.depth_write || !solid || casters_.things.size() >= 256) return;
+    CasterThing c;
+    c.buffer = mesh.block->buffer, c.base = mesh.base, c.first = mesh.first, c.count = mesh.count;
+    std::copy(mesh.box, mesh.box + 3, c.low), std::copy(mesh.box + 3, mesh.box + 6, c.high);
+    std::memcpy(c.to_picture, draw.thing.to_picture, sizeof c.to_picture);
+    c.casts = std::min(draw.casts, 1.0f);
+    casters_.things.push_back(c);
+}
 // ------------------------------------------------------------------ draws
 
 void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height) {
@@ -418,6 +439,8 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     if (found == meshes_.end()) return;
     if (found->second.figure && (!extra.light || !extra.bones || extra.bone_rows + kLightRows > kRows)) return;
     if (extra.index_count > kIndices) return;
+    if (draw.casts > 0.0f && keep_casters_ && !found->second.figure) AddCasterThing(found->second, draw);
+    if (draw.unseen) return;
     const scene::Thing& t = draw.thing;
     const scene::Material& m = draw.material;
     if (things_.empty() || picture_width != last_picture_[0] || picture_height != last_picture_[1] ||

@@ -1,6 +1,7 @@
 #include "scene_shadows.h"
 
 #include "world_shadow_vert.h"
+#include "thing_shadow_vert.h"
 #include "world_shadow_frag.h"
 #include "scene_shadows_comp.h"
 #include "scene_shadows_light_comp.h"
@@ -35,6 +36,8 @@ struct Figure {
     const scene::FigureLight* light;
     const float* ambient;
     V3 low, high;
+    bool thing = false;                     // (a room's: one mesh or more by one matrix)
+    float casts = 1.0f;
 };
 
 struct FigureRecord {
@@ -95,10 +98,10 @@ SceneShadows::~SceneShadows() {
         g_.Destroy(r.pool);
     }
     g_.Destroy(rows_pool_);
-    g_.Destroy(draw_), g_.Destroy(lay_[0]), g_.Destroy(lay_[1]);
+    g_.Destroy(draw_), g_.Destroy(draw_thing_), g_.Destroy(lay_[0]), g_.Destroy(lay_[1]);
     g_.Destroy(draw_layout_), g_.Destroy(lay_pipeline_layout_);
     g_.Destroy(rows_layout_), g_.Destroy(lay_layout_);
-    g_.Destroy(vertex_), g_.Destroy(pixel_), g_.Destroy(compute_[0]), g_.Destroy(compute_[1]);
+    g_.Destroy(vertex_), g_.Destroy(thing_), g_.Destroy(pixel_), g_.Destroy(compute_[0]), g_.Destroy(compute_[1]);
     g_.Destroy(nearest_);
     g_.Destroy(view_), g_.Destroy(image_);
 }
@@ -114,10 +117,11 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
     if (g_.MakeImage(image, &image_) != gfx::Made::kYes) return false;
     if (!(view_ = g_.MakeView(image_, image.format, gfx::kDepth, 1))) return false;
     vertex_ = g_.MakeShader(spirv_world_shadow_vert, sizeof spirv_world_shadow_vert);
+    thing_ = g_.MakeShader(spirv_thing_shadow_vert, sizeof spirv_thing_shadow_vert);
     pixel_ = g_.MakeShader(spirv_world_shadow_frag, sizeof spirv_world_shadow_frag);
     compute_[0] = g_.MakeShader(spirv_scene_shadows_comp, sizeof spirv_scene_shadows_comp);
     compute_[1] = g_.MakeShader(spirv_scene_shadows_light_comp, sizeof spirv_scene_shadows_light_comp);
-    if (!vertex_ || !pixel_ || !compute_[0] || !compute_[1]) return false;
+    if (!vertex_ || !thing_ || !pixel_ || !compute_[0] || !compute_[1]) return false;
     const gfx::SetLayoutEntry rows{0, gfx::Binding::kStorageBuffer, gfx::kVertexStage};
     const gfx::SetLayoutEntry lay[4] = {{0, gfx::Binding::kStorageImage, gfx::kComputeStage},
                                         {1, gfx::Binding::kSampledImage, gfx::kComputeStage},
@@ -140,6 +144,9 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
     d.colour = false;
     d.depth_test = d.depth_write = true, d.depth_compare = gfx::Compare::kGreaterOrEqual;
     if (!(draw_ = g_.MakeGraphicsPipeline(d, cache))) return false;
+    const gfx::VertexBuffer things{0, std::uint32_t(sizeof(scene::Vertex))};
+    d.vertex = thing_, d.vertex_buffers = &things, d.vertex_field_count = 1;
+    if (!(draw_thing_ = g_.MakeGraphicsPipeline(d, cache))) return false;
     for (int i = 0; i < 2; ++i)
         if (!(lay_[i] = g_.MakeComputePipeline(compute_[i], lay_pipeline_layout_, cache))) return false;
     const gfx::SetPoolSize one{gfx::Binding::kStorageBuffer, 64};
@@ -153,7 +160,7 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
     return true;
 }
 
-void SceneShadows::Follow(const float at[3], float from[3], float* share) {
+void SceneShadows::Follow(const float at[3], bool thing, float from[3], float* share) {
     const float now = now_;
     // (the time goes round at kTimeRound: two looks at one place are never that far apart)
     const auto seconds = [&](const Followed& f) { return now < f.when ? now - f.when + kTimeRound : now - f.when; };
@@ -163,10 +170,10 @@ void SceneShadows::Follow(const float at[3], float from[3], float* share) {
     float nearest = 60.0f * 60.0f;
     for (Followed& f : followed_) {
         const float x = f.at[0] - at[0], y = f.at[1] - at[1], z = f.at[2] - at[2], d = x * x + y * y + z * z;
-        if (d < nearest) nearest = d, mine = &f;
+        if (f.thing == thing && d < nearest) nearest = d, mine = &f;
     }
     if (!mine) {
-        followed_.push_back({{at[0], at[1], at[2]}, {from[0], from[1], from[2]}, *share, now});
+        followed_.push_back({{at[0], at[1], at[2]}, {from[0], from[1], from[2]}, *share, now, thing});
         return;
     }
     constexpr float kTime = 0.7f;           // (seconds; a lamp's flicker is some tenths of one)
@@ -207,7 +214,9 @@ SceneShadows::Chunk* SceneShadows::Room(std::uint32_t bytes, std::uint32_t* at) 
 }
 
 void SceneShadows::Say(const SceneRenderer::Casters& casters, bool depth) const {
-    std::fprintf(stderr, "[shadows] %s, depth %d, %zu meshes\n", ready_ ? "ready" : "not ready", int(depth), casters.meshes.size());
+    std::fprintf(stderr, "[shadows] %s, depth %d, %zu meshes, %zu things\n", ready_ ? "ready" : "not ready", int(depth), casters.meshes.size(), casters.things.size());
+    for (const SceneRenderer::CasterThing& c : casters.things)
+        std::fprintf(stderr, "[shadows]  a thing of %u triangles, %g of one, its box %g %g %g to %g %g %g\n", c.count / 3, c.casts, c.low[0], c.low[1], c.low[2], c.high[0], c.high[1], c.high[2]);
     const scene::FigureLight* last = nullptr;
     for (const SceneRenderer::Caster& c : casters.meshes) {
         if (last && !std::memcmp(last, &c.light, sizeof c.light)) continue;
@@ -298,6 +307,60 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     // The nearest first: a square each for as many as there are.
     const auto away = [&](const Figure& f) { return Dot((f.low + f.high) * 0.5f - eye, (f.low + f.high) * 0.5f - eye); };
     std::sort(figures.begin(), figures.end(), [&](const Figure& a, const Figure& b) { return away(a) < away(b); });
+    // And the room's things that throw one (a crate that is pushed, a door that stands open), in the camera's space as the
+    // figures are: a thing's matrix to the picture without the camera's. The light on it is the nearest figure's, from there.
+    struct Thing {
+        SceneRenderer::Caster caster;
+        float rows[16], corners[32];
+    };
+    std::vector<Thing> things;
+    things.reserve(casters.things.size());          // (pointed into)
+    const std::size_t bodies = figures.size(), first_thing = casters.meshes.size();
+    std::vector<Figure> more;
+    for (const SceneRenderer::CasterThing& c : casters.things) {
+        if (c.high[1] - c.low[1] < 2.0f) continue;                  // (a shadow painted on a plate, a car's: it lies there already)
+        Thing t{};
+        const auto row = [&](int r) {
+            const float x = c.to_picture[r][0] - (r == 3 ? m[3][0] : 0), y = c.to_picture[r][1] - (r == 3 ? m[3][1] : 0),
+                        w = c.to_picture[r][3] - (r == 3 ? m[3][3] : 0);
+            return ix * x + iy * y + iw * w;
+        };
+        const V3 rows_[4] = {row(0), row(1), row(2), row(3)};
+        for (int r = 0; r < 4; ++r) t.rows[r * 4] = rows_[r].x, t.rows[r * 4 + 1] = rows_[r].y, t.rows[r * 4 + 2] = rows_[r].z, t.rows[r * 4 + 3] = r == 3;
+        t.caster.buffer = c.buffer, t.caster.base = c.base, t.caster.first = c.first, t.caster.count = c.count;
+        t.caster.rows = 4, t.caster.balls = 8;
+        V3 low{1e30f, 1e30f, 1e30f}, high{-1e30f, -1e30f, -1e30f};
+        for (int k = 0; k < 8; ++k) {
+            const V3 p = rows_[0] * (k & 1 ? c.high : c.low)[0] + rows_[1] * (k & 2 ? c.high : c.low)[1] + rows_[2] * (k & 4 ? c.high : c.low)[2] + rows_[3];
+            t.corners[k * 4] = p.x, t.corners[k * 4 + 1] = p.y, t.corners[k * 4 + 2] = p.z;
+            low = {std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z)}, high = {std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z)};
+            t.caster.floor = std::min(t.caster.floor, Dot(p, up));
+        }
+        const V3 size = high - low, middle = (low + high) * 0.5f;
+        constexpr float kLargest = 1500.0f, kFar = 4000.0f;     // (the half of a room that sinks is no thing)
+        if (!(std::max({size.x, size.y, size.z}) < kLargest) || !(Dot(middle - eye, middle - eye) < kFar * kFar)) continue;
+        const Figure* by = nullptr;
+        for (std::size_t k = 0; k < bodies; ++k) {
+            const V3 to = (figures[k].low + figures[k].high) * 0.5f - middle;
+            const V3 best = by ? (by->low + by->high) * 0.5f - middle : V3{};
+            if (!by || Dot(to, to) < Dot(best, best)) by = &figures[k];
+        }
+        // (the meshes of one model come one after another, by the same matrix)
+        if (more.empty() || std::memcmp(things.back().rows, t.rows, sizeof t.rows) != 0) {
+            more.push_back({{}, by->light, by->ambient, low, high});
+            more.back().thing = true, more.back().casts = c.casts;
+        }
+        Figure& f = more.back();
+        f.meshes.push_back(first_thing + things.size());
+        f.low = {std::min(f.low.x, low.x), std::min(f.low.y, low.y), std::min(f.low.z, low.z)};
+        f.high = {std::max(f.high.x, high.x), std::max(f.high.y, high.y), std::max(f.high.z, high.z)};
+        things.push_back(t);
+    }
+    std::sort(more.begin(), more.end(), [&](const Figure& a, const Figure& b) { return away(a) < away(b); });
+    constexpr std::size_t kThings = 8;
+    if (more.size() > kThings) more.resize(kThings);
+    figures.insert(figures.end(), more.begin(), more.end());
+    const auto mesh_ = [&](std::size_t i) -> const SceneRenderer::Caster& { return i < first_thing ? casters.meshes[i] : things[i - first_thing].caster; };
     if (figures.size() > kAcross * kAcross) figures.resize(kAcross * kAcross);
 
     if (look >= 10.0f) {                    // (a test's: one figure's alone)
@@ -305,14 +368,13 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         if (one >= figures.size()) return 0;
         figures = {figures[one]};
         for (const std::size_t i : figures[0].meshes)
-            std::fprintf(stderr, "[shadows] alone: %u triangles, %u balls, %g %g %g to %g %g %g\n", casters.meshes[i].count / 3, casters.meshes[i].balls,
-                         casters.meshes[i].low[0], casters.meshes[i].low[1], casters.meshes[i].low[2], casters.meshes[i].high[0], casters.meshes[i].high[1],
-                         casters.meshes[i].high[2]);
+            std::fprintf(stderr, "[shadows] alone: %u triangles, %u balls, %g %g %g to %g %g %g\n", mesh_(i).count / 3, mesh_(i).balls, mesh_(i).low[0],
+                         mesh_(i).low[1], mesh_(i).low[2], mesh_(i).high[0], mesh_(i).high[1], mesh_(i).high[2]);
     }
     // Their records, and the rows their meshes stand by.
     std::size_t rows = figures.size() * 3;
     for (const Figure& f : figures)
-        for (const std::size_t i : f.meshes) rows += casters.meshes[i].rows;
+        for (const std::size_t i : f.meshes) rows += mesh_(i).rows;
     const std::uint32_t lay_bytes = std::uint32_t(sizeof(LayRecord) + figures.size() * sizeof(FigureRecord));
     const std::uint32_t lay_room = (lay_bytes + 255) & ~255u;
     std::uint32_t at = 0;
@@ -325,6 +387,7 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     struct Draw {
         const SceneRenderer::Caster* caster;
         std::uint32_t which[2], square;
+        bool thing;
     };
     std::vector<Draw> draws;
     // (what of the picture the shadows can reach: the corners of each one's box and of where it ends)
@@ -336,7 +399,7 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         float share = 0.0f;
         V3 light = to_world(From(f, up, &share));
         const V3 middle = to_world((f.low + f.high) * 0.5f - V3{how.camera.middle[0], how.camera.middle[1], how.camera.middle[2]});
-        Follow(&middle.x, &light.x, &share);
+        Follow(&middle.x, f.thing, &light.x, &share);
         // (its square lies by the world: it does not turn about under the shadow's edge as the camera does)
         const V3 across = Unit(std::fabs(light.y) < 0.99f ? Cross({0, 1, 0}, light) : Cross({1, 0, 0}, light));
         light = to_camera(light);
@@ -344,10 +407,10 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
         float solid = 0.0f, floor = 1e30f;
         for (const std::size_t i : f.meshes) {
-            const SceneRenderer::Caster& c = casters.meshes[i];
-            solid = std::max(solid, c.solid), floor = std::min(floor, c.floor);
+            const SceneRenderer::Caster& c = mesh_(i);
+            solid = std::max(solid, c.solid * f.casts), floor = std::min(floor, c.floor);
             for (std::uint32_t s = 0; s < c.balls; ++s) {
-                const float* ball = &casters.balls[(std::size_t(c.first_ball) + s) * 4];
+                const float* ball = f.thing ? &things[i - first_thing].corners[s * 4] : &casters.balls[(std::size_t(c.first_ball) + s) * 4];
                 const V3 p{ball[0], ball[1], ball[2]};
                 const float on[3] = {Dot(p, side), Dot(p, other), Dot(p, light)};
                 for (int l = 0; l < 3; ++l) lo[l] = std::min(lo[l], on[l] - ball[3]), hi[l] = std::max(hi[l], on[l] + ball[3]);
@@ -370,10 +433,10 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         const std::uint32_t light_row = row;
         put(r.across, 3);
         for (const std::size_t i : f.meshes) {
-            const SceneRenderer::Caster& c = casters.meshes[i];
+            const SceneRenderer::Caster& c = mesh_(i);
             const std::uint32_t bones = row - c.first_bone;
-            put(&casters.rows[std::size_t(c.first_row) * 4], c.rows);
-            draws.push_back({&c, {light_row, bones}, square});
+            put(f.thing ? things[i - first_thing].rows : &casters.rows[std::size_t(c.first_row) * 4], c.rows);
+            draws.push_back({&c, {light_row, bones}, square, f.thing});
         }
         for (int corner = 0; corner < 8; ++corner) {
             const V3 p = side * (mx + (corner & 1 ? 0.5f : -0.5f) * wide) + other * (my + (corner & 2 ? 0.5f : -0.5f) * wide) +
@@ -416,7 +479,9 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     cmd->BindSets(gfx::Point::kGraphics, draw_layout_, 0, 1, &chunk->rows);
     std::uint32_t square = ~0u;
     gfx::Buffer meshes = nullptr;
+    bool thing = false;
     for (const Draw& d : draws) {
+        if (d.thing != thing) thing = d.thing, meshes = nullptr, cmd->BindPipeline(gfx::Point::kGraphics, thing ? draw_thing_ : draw_);
         if (d.square != square) {
             square = d.square;
             const std::int32_t x = std::int32_t(square % kAcross * kSquare), y = std::int32_t(square / kAcross * kSquare);

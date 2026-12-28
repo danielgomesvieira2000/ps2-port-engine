@@ -84,8 +84,18 @@ public:
         scene::FigureLight light;
         float ambient[3] = {}, low[3] = {}, high[3] = {};
     };
+    /* A room's thing that throws one too (scene::Draw::casts): it comes with no light and no place but the picture's. */
+    struct CasterThing {
+        gfx::Buffer buffer = nullptr;
+        std::int32_t base = 0;
+        std::uint32_t first = 0, count = 0;
+        float low[3] = {}, high[3] = {};    // its box, in its own space
+        float to_picture[4][4] = {};
+        float casts = 0.0f;
+    };
     struct Casters {
         std::vector<Caster> meshes;
+        std::vector<CasterThing> things;
         std::vector<float> rows, balls;
         scene::Thing view;                  // the view they were drawn by
         float picture[2] = {};
@@ -96,7 +106,8 @@ public:
         if (up) std::copy(up, up + 3, casters_.up);
         if (!keep) ForgetCasters();
     }
-    void ForgetCasters() { casters_.meshes.clear(), casters_.rows.clear(), casters_.balls.clear(); }
+    void ForgetCasters() { ForgetFigures(), casters_.things.clear(); }
+    void ForgetFigures() { casters_.meshes.clear(), casters_.rows.clear(), casters_.balls.clear(); }
     const Casters& casters() const { return casters_; }
 
 private:
@@ -125,10 +136,12 @@ private:
         std::uint32_t first = 0, count = 0; // its indices
         std::uint32_t least_alpha = 0;
         bool figure = false;
+        float box[6] = {};                  // a room's: its corners
         /* A figure's: what of it each bone moves, a ball about it in the mesh's space (its row; x, y, z, how far). */
         std::vector<std::pair<std::uint32_t, std::array<float, 7>>> parts;
     };
     void AddCaster(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra, float width, float height);
+    void AddCasterThing(const Mesh& mesh, const scene::Draw& draw);
     bool keep_casters_ = false;
     Casters casters_;
     void Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,

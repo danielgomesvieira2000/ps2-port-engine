@@ -1707,7 +1707,7 @@ void NoOwnRenderer(const char* why) {
     g_own_rooms = false, g_own_figures = false;
 }
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
-bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count) {
+bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count, float casts = 0.0f, bool unseen = false) {
     ps2gpu::scene::Draw draw;
     if (ps2gpu::SceneBroken()) return NoOwnRenderer("a pipeline of its could not be made"), false;
     if (!scene_own::Wanted(key)) return false;
@@ -1716,7 +1716,7 @@ bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* 
     if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count)) why = scene_own::DrawOf(state, header, mesh->second, &draw);
     scene_own::Count(why, state);
     if (why != ps2gpu::scene::Declined::kNo) return false;
-    draw.mesh = key;
+    draw.mesh = key, draw.casts = casts, draw.unseen = unseen;
     ps2gpu::scene::Extra extra;
     extra.indices = indices, extra.index_count = index_count;
     s.renderer->DrawScene(state, draw, extra);
@@ -1857,9 +1857,13 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
     const bool whole = !(n.words[0] & 8) || (n.words[0] & scene::kPayloadClipped);
     u32 draw_count = 0;
     const u32* const draw = RoomDrawIndices(n.words, n.count, &draw_count);
+    float casts = 0.0f;
+    if (n.words[0] & scene::kPayloadCasts) std::memcpy(&casts, n.words + scene::kPayloadCastsAt, 4), header[128] = 0.0f;
+    const bool unseen = casts < 0.0f;
     if (g_own_rooms && (whole || (draw && draw_count)) &&
-        OwnRoom(s, state, key, header, whole ? nullptr : draw, whole ? 0 : draw_count))
+        OwnRoom(s, state, key, header, whole ? nullptr : draw, whole ? 0 : draw_count, std::fabs(casts), unseen))
         return true;
+    if (unseen) return true;
     if (draw) {
         ps2gpu::GsRenderer::MeshCall mc;
         mc.program = ps2gpu::GsRenderer::kMeshRoom;

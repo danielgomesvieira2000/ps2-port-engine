@@ -64,11 +64,12 @@ private:
     struct Followed {
         float at[3], from[3], share;
         float when;
+        bool thing;
     };
     static constexpr float kTimeRound = 4096.0f;
     float now_ = 0;                 // seconds, going round
     std::vector<Followed> followed_;
-    void Follow(const float at[3], float from[3], float* share);
+    void Follow(const float at[3], bool thing, float from[3], float* share);
     Chunk* Room(std::uint32_t bytes, std::uint32_t* at);
 
     gfx::Device& g_;
@@ -76,10 +77,10 @@ private:
     gfx::Image image_ = nullptr;
     gfx::View view_ = nullptr;
     gfx::State state_ = gfx::State::kUndefined;
-    gfx::Shader vertex_ = nullptr, pixel_ = nullptr, compute_[2] = {};    // (the light one second)
+    gfx::Shader vertex_ = nullptr, thing_ = nullptr, pixel_ = nullptr, compute_[2] = {};    // (the light one second)
     gfx::SetLayout rows_layout_ = nullptr, lay_layout_ = nullptr;
     gfx::PipelineLayout draw_layout_ = nullptr, lay_pipeline_layout_ = nullptr;
-    gfx::Pipeline draw_ = nullptr, lay_[2] = {};
+    gfx::Pipeline draw_ = nullptr, draw_thing_ = nullptr, lay_[2] = {};
     gfx::SetPool rows_pool_ = nullptr;
     gfx::Sampler nearest_ = nullptr;
     Ring rings_[gfx::Device::kSlots];

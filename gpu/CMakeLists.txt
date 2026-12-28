@@ -125,7 +125,8 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
                 "figure_vert world.vert -DFIGURE -DNO_CLIP" "figure_frag world.frag -DFIGURE"
                 "figure_holes_frag world.frag -DFIGURE -DHOLES" "figure_detail_frag world.frag -DFIGURE -DDETAIL"
                 "figure_holes_detail_frag world.frag -DFIGURE -DHOLES -DDETAIL"
-                "world_shadow_vert world_shadow.vert -DSHADOW" "world_shadow_frag world_shadow.frag -DSHADOW"
+                "world_shadow_vert world_shadow.vert -DSHADOW" "thing_shadow_vert world_shadow.vert -DTHING"
+                "world_shadow_frag world_shadow.frag -DSHADOW"
                 "scene_shadows_comp scene_shadows.comp -DSHADOW" "scene_shadows_light_comp scene_shadows.comp -DLIGHT")
     separate_arguments(parts UNIX_COMMAND "${variant}")
     list(GET parts 0 name)
@@ -268,6 +269,7 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_figure_detail_frag world.frag ps_5_0 -DFIGURE -DDETAIL)
     ps2gpu_hlsl(d3d_figure_holes_detail_frag world.frag ps_5_0 -DFIGURE -DHOLES -DDETAIL)
     ps2gpu_hlsl(d3d_world_shadow_vert world_shadow.vert vs_5_0)
+    ps2gpu_hlsl(d3d_thing_shadow_vert world_shadow.vert vs_5_0 -DTHING)
     ps2gpu_hlsl(d3d_world_shadow_frag world_shadow.frag ps_5_0)
     ps2gpu_hlsl(d3d_scene_shadows scene_shadows.comp cs_5_0)
     ps2gpu_hlsl(d3d_scene_shadows_light scene_shadows.comp cs_5_0 -DLIGHT)

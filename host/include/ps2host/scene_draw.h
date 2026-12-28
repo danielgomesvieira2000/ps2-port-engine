@@ -112,6 +112,11 @@ constexpr std::uint32_t kPayloadJudged = 0x80000, kPayloadJudgedMore = 0x100000;
    Clipped): kClippedIndex + kClippedCorners * the triangle's first vertex in the mesh + the corner, three a triangle of
    the fan left of it. */
 constexpr std::uint32_t kPayloadClipped = 0x200000;
+/* A room's draw that throws a shadow (ps2gpu::scene::Draw::casts), as a figure does: how much, a float in the first word after
+   the header's 124; below 0: as much, but it is out of the picture itself, and no more of it is drawn. (The own renderer's
+   alone.) */
+constexpr std::uint32_t kPayloadCasts = 0x10;
+constexpr std::uint32_t kPayloadCastsAt = 5 + 124;
 constexpr std::uint32_t kClippedIndex = 1u << 22, kClippedCorners = 21;
 /* A draw of either the renderer cannot make so (gpu_bridge.cpp's declined): the payloads the port would have sent, their
    triangles chosen on the CPU - `quads` the mesh's vertices - each given to `send`. The GS's thread. */
