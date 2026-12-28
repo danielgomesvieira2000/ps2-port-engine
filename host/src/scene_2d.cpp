@@ -385,6 +385,19 @@ bool IsPassTag(u64 low) {
     return magic == kPassMagic || magic == kFrameMagic;
 }
 
+/* A packet with a material, as its native draw: into `payload`, of k2DHead + `most` * kVertexWords; how many words, 0: not one. */
+u32 PayloadOf(const u32* packet, u64 low, u64 regs, u32 nloop, u32 nreg, u32 flg, const Numbered& numbered, u32* payload, u32 most) {
+    u64 prim = 0;
+    u32 n = 0;
+    if (!Vertices(packet, low, regs, nloop, nreg, flg, &prim, payload + k2DHead, most, &n)) return 0;
+    payload[0] = kPayload2D | kPayloadMaterial | 4 | (numbered.late ? kPayloadLate : 0);
+    payload[1] = payload[2] = 0;
+    payload[3] = u32(prim), payload[4] = 0;
+    std::memcpy(payload + 5, &numbered.material, sizeof(Material));
+    payload[5 + kMaterialWords] = n;
+    return k2DHead + n * kVertexWords;
+}
+
 void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
     const auto rest = [own, path](const u32* w, u32 n, u32 at) { own ? Registers(w, n) : GsWords(path, w, n, at); };
     static const bool native = std::getenv("PS2HOST_EFFECTS_NATIVE") != nullptr;
@@ -425,16 +438,9 @@ void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
         const Numbered* numbered = on && number && ((low >> 32) & 0x3FFF) == kTagMagic
                                        ? g_numbered[number].load(std::memory_order_acquire) : nullptr;
         if (numbered && flg <= 1) {
-            u64 prim = 0;
-            u32 n = 0;
-            if (Vertices(packet, low, regs, nloop, nreg, flg, &prim, payload + k2DHead, kMost, &n)) {
+            if (const u32 made = PayloadOf(packet, low, regs, nloop, nreg, flg, *numbered, payload, kMost)) {
                 if (at > sent) rest(words + sent, at - sent, from == ~0u ? from : from + 4 * sent);
-                payload[0] = kPayload2D | kPayloadMaterial | 4 | (numbered->late ? kPayloadLate : 0);
-                payload[1] = payload[2] = 0;
-                payload[3] = u32(prim), payload[4] = 0;
-                std::memcpy(payload + 5, &numbered->material, sizeof(Material));
-                payload[5 + kMaterialWords] = n;
-                GsNative(payload, k2DHead + n * kVertexWords);
+                GsNative(payload, made);
                 sent = at + size;
                 if (Logged()) Count(numbered->late ? kLate : kNative);
             } else if (Logged()) {
@@ -487,6 +493,48 @@ std::uint32_t FrameSetUpNumber(const FrameSetUp& s) {
 bool FrameNative() { return g_frame_native.load(std::memory_order_relaxed); }
 bool FrameChecked() { return g_frame_check.load(std::memory_order_relaxed); }
 void SetFrameNative(bool native, bool check) { g_frame_native = native, g_frame_check = check; }
+
+bool PartsOf(const u32* words, u32 count, bool leave_images, std::vector<Part>* parts, std::vector<u32>* flats) {
+    constexpr u32 kMost = 512;
+    static thread_local u32 payload[k2DHead + kMost * kVertexWords];
+    const std::size_t parts_before = parts->size(), flats_before = flats->size();
+    u32 at = 0;
+    bool open = false;                                          // (the last part is words, what comes next goes on with it)
+    while (at + 4 <= count) {
+        const u32* packet = words + at;
+        const u64 low = Low(packet), regs = Low(packet + 2);
+        const u32 nloop = u32(low & 0x7FFF), flg = u32(low >> 58) & 3, nreg = u32(low >> 60) ? u32(low >> 60) : 16;
+        const u32 size = 4 * (1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop));
+        if (size > count - at) break;
+        const u32 number = u32(low >> 16) & 0xFFFF;
+        const Numbered* numbered = number && flg <= 1 && ((low >> 32) & 0x3FFF) == kTagMagic ? g_numbered[number].load(std::memory_order_acquire) : nullptr;
+        const u32 made = numbered ? PayloadOf(packet, low, regs, nloop, nreg, flg, *numbered, payload, kMost) : 0;
+        bool image = flg >= 2;                                  // (or the registers that say where one goes, those alone)
+        if (leave_images && flg == 0 && nreg == 1 && regs == 0xE && nloop) {
+            image = true;
+            for (u32 i = 0; i < nloop && image; ++i) {
+                const u32 to = packet[4 + 4 * i + 2] & 0xFF;
+                image = (to >= 0x50 && to <= 0x53) || to == 0x3F;
+            }
+        }
+        if (made) {
+            parts->push_back({Part::kFlat, u32(flats->size()), made, size, at});
+            flats->insert(flats->end(), payload, payload + made);
+            open = false;
+        } else if (leave_images && image) {
+            open = false;
+        } else if (open) {
+            parts->back().count += size, parts->back().size += size;
+        } else {
+            parts->push_back({Part::kWords, at, size, size, at});
+            open = true;
+        }
+        at += size;
+    }
+    if (at == count) return true;
+    parts->resize(parts_before), flats->resize(flats_before);
+    return false;
+}
 
 bool Own(const u32* words, u32 count, bool images) {
     if (!GsNativeDraws()) return false;

@@ -17,6 +17,7 @@
  */
 
 #include <cstdint>
+#include <vector>
 
 #include "ps2host/scene_draw.h"
 
@@ -85,6 +86,16 @@ void DirectWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t 
    goes as those writes (kPayloadRegisters), set by the GS as they are.
    Only for words Own says are such; an image among them is left out. */
 void OwnWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t from, int path = 2);
+/* The words of whole packets in their parts, in order: each packet with a material as the finished native draw (its payload:
+   the material, PRIM, its vertices - GsNative's), what lies between them as it is. `flats`: the payloads are put after what it
+   holds. `leave_images`: transfers into the GS's memory are left out. False: a packet not whole, nothing made. */
+struct Part {
+    enum Kind : std::uint32_t { kWords, kFlat } kind;
+    std::uint32_t at, count;        // in the words given; in `flats`
+    std::uint32_t size;             // of the packet's words, both
+    std::uint32_t from;             // where they are in the words given
+};
+bool PartsOf(const std::uint32_t* words, std::uint32_t count, bool leave_images, std::vector<Part>* parts, std::vector<std::uint32_t>* flats);
 /* Whether every packet in the words is a native draw, a pass or register
    writes, each whole. `images`: a transfer into the GS's memory may be there
    too (what draws from it does not draw from there). */
