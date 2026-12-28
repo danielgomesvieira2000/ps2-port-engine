@@ -38,6 +38,10 @@ struct Figure {
     V3 low, high;
     bool thing = false;                     // (a room's: one mesh or more by one matrix)
     float casts = 1.0f;
+    float part[3] = {1, 1, 1};              // how much of each of its lights this shadow is of
+    int lamp = -1;                          // (one lamp's alone: which)
+    float least = 0.72f;                    // how high its light stands at least
+    float strong = 1.0f;
 };
 
 struct FigureRecord {
@@ -49,6 +53,49 @@ struct LayRecord {
 };
 static_assert(sizeof(FigureRecord) == 96 && sizeof(LayRecord) == 112);
 
+/* How bright one of a figure's lights is at `middle`, and the way to it. */
+float BrightOf(const Figure& f, int i, V3 middle, V3* way) {
+    V3 l{f.light->from[i][0], f.light->from[i][1], f.light->from[i][2]};
+    float bright = Bright(f.light->angle[i]);
+    if (i) {
+        l = l - middle;
+        const float away = std::sqrt(Dot(l, l));
+        bright *= std::min(f.light->reach[i] / std::max(away, 1e-6f), 1.0f);
+    }
+    *way = l;
+    return bright;
+}
+float Between(float from, float to, float x) {
+    const float t = std::clamp((x - from) / (to - from), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* A lamp near a figure - a shot's flash, a fire, any other - that gives it a good part of its light throws a shadow of its own:
+   out of `f`, the figure's own, goes that part, and as dark as it was are the two together. Not one in its own hand. The parts
+   go over into one another, not from one to the other: nothing jumps as it walks past a lamp. */
+void OwnLamps(Figure* f, std::vector<Figure>* lamps) {
+    const V3 middle = (f->low + f->high) * 0.5f, size = f->high - f->low;
+    const float large = std::max({size.x, size.y, size.z});
+    float bright[3], all = 0.0f, left = 0.0f, away[3];
+    for (int i = 0; i < 3; ++i) {
+        V3 way;
+        all += bright[i] = BrightOf(*f, i, middle, &way), away[i] = std::sqrt(Dot(way, way));
+    }
+    if (!(all > 0.0f)) return;
+    const float share = 1.0f / (all + Bright(f->ambient));
+    for (int i = 1; i < 3; ++i) {
+        const float own = Between(0.18f, 0.4f, bright[i] * share) * Between(0.45f, 0.65f, away[i] / std::max(large, 1.0f));
+        if (own < 0.02f) continue;
+        Figure one = *f;
+        for (int k = 0; k < 3; ++k) one.part[k] = k == i ? 1.0f : 0.0f;
+        one.lamp = i, one.least = 0.3f, one.strong = std::pow(own * bright[i] / all, 0.6f);
+        lamps->push_back(std::move(one));
+        f->part[i] = 1.0f - own;
+    }
+    for (int i = 0; i < 3; ++i) left += bright[i] * f->part[i];
+    f->strong = std::pow(left / all, 0.6f);
+}
+
 /* Where the light on a figure comes from, all three taken together by how bright each is there; and how much of all the
    light that is. Never from lower than some 45 degrees up: a lamp at the height of a face would throw a shadow through the
    whole room, and the walls that stop it are not looked at. */
@@ -57,22 +104,17 @@ V3 From(const Figure& f, V3 up, float* share) {
     V3 sum;
     float all = 0.0f;
     for (int i = 0; i < 3; ++i) {
-        V3 l{f.light->from[i][0], f.light->from[i][1], f.light->from[i][2]};
-        float bright = Bright(f.light->angle[i]);
-        if (i) {
-            l = l - middle;
-            const float away = std::sqrt(Dot(l, l));
-            bright *= std::min(f.light->reach[i] / std::max(away, 1e-6f), 1.0f);
-        }
+        V3 l;
+        const float bright = BrightOf(f, i, middle, &l);
         if (Dot(l, l) < 1e-12f || !(bright > 0.0f)) continue;
-        sum = sum + Unit(l) * bright;
+        sum = sum + Unit(l) * (bright * f.part[i]);
         all += bright;
     }
     const float around = Bright(f.ambient);
     *share = all > 0.0f ? all / (all + around) : 0.0f;
     if (all <= 0.0f || Dot(sum, sum) < 1e-8f * all * all) return up;
     V3 way = Unit(sum);
-    constexpr float kLeast = 0.72f;
+    const float kLeast = f.least;
     if (Dot(way, up) < kLeast) {
         const V3 flat = way - up * Dot(way, up);
         way = Dot(flat, flat) > 1e-12f ? Unit(flat) * std::sqrt(1.0f - kLeast * kLeast) + up * kLeast : up;
@@ -160,7 +202,7 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
     return true;
 }
 
-void SceneShadows::Follow(const float at[3], bool thing, float from[3], float* share) {
+void SceneShadows::Follow(const float at[3], int kind, const float lamp[3], float from[3], float* share) {
     const float now = now_;
     // (the time goes round at kTimeRound: two looks at one place are never that far apart)
     const auto seconds = [&](const Followed& f) { return now < f.when ? now - f.when + kTimeRound : now - f.when; };
@@ -170,10 +212,12 @@ void SceneShadows::Follow(const float at[3], bool thing, float from[3], float* s
     float nearest = 60.0f * 60.0f;
     for (Followed& f : followed_) {
         const float x = f.at[0] - at[0], y = f.at[1] - at[1], z = f.at[2] - at[2], d = x * x + y * y + z * z;
-        if (f.thing == thing && d < nearest) nearest = d, mine = &f;
+        if (f.kind != kind || !(d < nearest)) continue;
+        const float lx = f.lamp[0] - lamp[0], ly = f.lamp[1] - lamp[1], lz = f.lamp[2] - lamp[2];
+        if (lx * lx + ly * ly + lz * lz < 40.0f * 40.0f) nearest = d, mine = &f;
     }
     if (!mine) {
-        followed_.push_back({{at[0], at[1], at[2]}, {from[0], from[1], from[2]}, *share, now, thing});
+        followed_.push_back({{at[0], at[1], at[2]}, {from[0], from[1], from[2]}, *share, now, kind, {lamp[0], lamp[1], lamp[2]}});
         return;
     }
     constexpr float kTime = 0.7f;           // (seconds; a lamp's flicker is some tenths of one)
@@ -182,7 +226,7 @@ void SceneShadows::Follow(const float at[3], bool thing, float from[3], float* s
     const V3 to = Unit(was + (is - was) * part);
     *share = mine->share += (*share - mine->share) * part;
     from[0] = mine->from[0] = to.x, from[1] = mine->from[1] = to.y, from[2] = mine->from[2] = to.z;
-    std::copy(at, at + 3, mine->at), mine->when = now;
+    std::copy(at, at + 3, mine->at), std::copy(lamp, lamp + 3, mine->lamp), mine->when = now;
 }
 
 SceneShadows::Chunk* SceneShadows::Room(std::uint32_t bytes, std::uint32_t* at) {
@@ -307,6 +351,10 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     // The nearest first: a square each for as many as there are.
     const auto away = [&](const Figure& f) { return Dot((f.low + f.high) * 0.5f - eye, (f.low + f.high) * 0.5f - eye); };
     std::sort(figures.begin(), figures.end(), [&](const Figure& a, const Figure& b) { return away(a) < away(b); });
+    // Shadows of single lamps, of the nearest figures: SOFT's alone.
+    std::vector<Figure> lamps;
+    static const bool one_only = std::getenv("PS2HOST_SHADOWS_LAMPS") && *std::getenv("PS2HOST_SHADOWS_LAMPS") == '0';      // (to compare)
+    for (std::size_t k = 0; k < std::min<std::size_t>(figures.size(), 6) && !how.light && !one_only && lamps.size() < 6; ++k) OwnLamps(&figures[k], &lamps);
     // And the room's things that throw one (a crate that is pushed, a door that stands open), in the camera's space as the
     // figures are: a thing's matrix to the picture without the camera's. The light on it is the nearest figure's, from there.
     struct Thing {
@@ -347,7 +395,7 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         }
         // (the meshes of one model come one after another, by the same matrix)
         if (more.empty() || std::memcmp(things.back().rows, t.rows, sizeof t.rows) != 0) {
-            more.push_back({{}, by->light, by->ambient, low, high});
+            more.push_back({{}, by->light, by->ambient, low, high});       // (all its lights as one)
             more.back().thing = true, more.back().casts = c.casts;
         }
         Figure& f = more.back();
@@ -359,7 +407,9 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     std::sort(more.begin(), more.end(), [&](const Figure& a, const Figure& b) { return away(a) < away(b); });
     constexpr std::size_t kThings = 8;
     if (more.size() > kThings) more.resize(kThings);
+    figures.insert(figures.end(), lamps.begin(), lamps.end());
     figures.insert(figures.end(), more.begin(), more.end());
+    if (figures.size() > kAcross * kAcross) figures.resize(kAcross * kAcross);
     const auto mesh_ = [&](std::size_t i) -> const SceneRenderer::Caster& { return i < first_thing ? casters.meshes[i] : things[i - first_thing].caster; };
     if (figures.size() > kAcross * kAcross) figures.resize(kAcross * kAcross);
 
@@ -401,7 +451,9 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         float share = 0.0f;
         V3 light = to_world(From(f, up, &share));
         const V3 middle = to_world((f.low + f.high) * 0.5f - V3{how.camera.middle[0], how.camera.middle[1], how.camera.middle[2]});
-        Follow(&middle.x, f.thing, &light.x, &share);
+        V3 lamp;
+        if (f.lamp >= 0) lamp = to_world(V3{f.light->from[f.lamp][0], f.light->from[f.lamp][1], f.light->from[f.lamp][2]} - V3{how.camera.middle[0], how.camera.middle[1], how.camera.middle[2]});
+        Follow(&middle.x, f.lamp >= 0 ? 2 : f.thing ? 1 : 0, &lamp.x, &light.x, &share);
         // (its square lies by the world: it does not turn about under the shadow's edge as the camera does)
         const V3 across = Unit(std::fabs(light.y) < 0.99f ? Cross({0, 1, 0}, light) : Cross({1, 0, 0}, light));
         light = to_camera(light);
@@ -450,11 +502,12 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
         line(r.down, other, 1.0f / wide, 0.5f - my / wide);
         line(r.toward, light, 1.0f / deep, (0.5f - lo[2]) / deep);
         r.light[0] = light.x, r.light[1] = light.y, r.light[2] = light.z;
-        r.light[3] = std::clamp((0.38f + 0.42f * share) * strength * solid, 0.0f, 1.0f);
+        const float dark = std::clamp((0.38f + 0.42f * share) * strength * solid, 0.0f, 1.0f);
+        r.light[3] = dark * f.strong;
         const std::uint32_t square = seen++;
         r.square[0] = float(square % kAcross) / kAcross, r.square[1] = float(square / kAcross) / kAcross;
         r.square[2] = 1.0f / kAcross, r.square[3] = float(kSquare);
-        r.size[0] = wide, r.size[1] = deep, r.size[2] = floor;
+        r.size[0] = wide, r.size[1] = deep, r.size[2] = floor, r.size[3] = f.lamp >= 0 ? 0.0f : dark;
         const std::uint32_t light_row = row;
         put(r.across, 3);
         for (const std::size_t i : f.meshes) {

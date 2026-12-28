@@ -64,12 +64,13 @@ private:
     struct Followed {
         float at[3], from[3], share;
         float when;
-        bool thing;
+        int kind;                   // 0 a figure's, 1 a room's thing, 2 a figure's by one lamp:
+        float lamp[3];              // ...where that is
     };
     static constexpr float kTimeRound = 4096.0f;
     float now_ = 0;                 // seconds, going round
     std::vector<Followed> followed_;
-    void Follow(const float at[3], bool thing, float from[3], float* share);
+    void Follow(const float at[3], int kind, const float lamp[3], float from[3], float* share);
     Chunk* Room(std::uint32_t bytes, std::uint32_t* at);
 
     gfx::Device& g_;

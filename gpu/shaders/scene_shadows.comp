@@ -22,7 +22,8 @@ struct Figure {
     vec4 across, down, toward;      // a place in the world to its square (0 to 1) and its depth (0 to 1)
     vec4 light;                     // where the light comes from; w: how much of a shadow it throws
     vec4 square;                    // its corner in `seen`, its size there (0 to 1); w: that size in texels
-    vec4 size;                      // the world's units its square is wide, its depth is deep; the height it stands at
+    vec4 size;                      // the world's units its square is wide, its depth is deep; the height it stands at;
+                                    // w: how dark it is where it touches the floor (0: a single lamp's shadow, the figure has another)
 };
 layout(set = 0, binding = 3, std430) readonly buffer Figures {
     ivec4 area;                     // the pixels to look at: x0, y0, x1, y1
@@ -95,9 +96,10 @@ float Reaches(Figure f, vec3 place, vec3 normal, bool ground, vec2 turn) {
     shade /= float(edges);
     // (none from a hand's breadth away: a fold of cloth on the next one, a few triangles that are not that exact)
     const float own = ground ? 1.0 : smoothstep(kOwn.x, kOwn.y, far);
-    shade *= smoothstep(0.2, 0.7, facing) * (1.0 - smoothstep(kFades, kGone, far)) * own * f.light.w;
+    // (what lies level is no round body that turns from the light: a low lamp's shadow is a shadow there too)
+    shade *= mix(smoothstep(0.2, 0.7, facing), smoothstep(0.1, 0.45, facing), ground ? 1.0 : smoothstep(0.85, 0.95, dot(normal, up.xyz))) * (1.0 - smoothstep(kFades, kGone, far)) * own * f.light.w;
     // Right beside what touches the floor little light of any lamp comes: a sole's edge all around, on the lit side too.
-    if (ground) shade = 1.0 - (1.0 - shade) * (1.0 - kTouch * f.light.w * min(1.8 * touches / float(looks), 1.0));
+    if (ground) shade = 1.0 - (1.0 - shade) * (1.0 - kTouch * f.size.w * min(1.8 * touches / float(looks), 1.0));
     return 1.0 - shade;
 }
 
@@ -240,8 +242,13 @@ float Lit(ivec2 at) {
 #endif
     const float spin = 6.2831853 * fract(52.9829189 * fract(0.06711056 * by.x + 0.00583715 * by.y));
     const vec2 turn = vec2(cos(spin), sin(spin));
-    float lit = 1.0;
-    for (int i = 0; i < n; ++i) lit = min(lit, Reaches(figures[i], place, normal, ground, turn));
+    // (one light's shadows do not darken each other; a lamp's and the other lights' do)
+    float lit = 1.0, lamps = 1.0;
+    for (int i = 0; i < n; ++i) {
+        const float one = Reaches(figures[i], place, normal, ground, turn);
+        if (figures[i].size.w > 0.0) lit = min(lit, one); else lamps = min(lamps, one);
+    }
+    lit *= lamps;
     if (depths.z == 4.0) {                          // (what a place is taken for: no depth, a floor, upright)
         StoreTarget(at, vec4(none ? 1.0 : 0.0, ground ? 0.5 : 0.0, dot(normal, up.xyz) < 0.7 ? 0.5 : 0.0, LoadTarget(at).a));
         return 1.0;
