@@ -356,7 +356,9 @@ void SceneRenderer::AddCaster(const Mesh& mesh, const scene::Draw& draw, const s
             at[l] = row[l] * ball[0] + row[4 + l] * ball[1] + row[8 + l] * ball[2] + row[12 + l];
             c.low[l] = std::min(c.low[l], at[l] - at[3]), c.high[l] = std::max(c.high[l], at[l] + at[3]);
         }
-        c.floor = std::min(c.floor, at[1] - std::fabs(row[1]) * ball[4] - std::fabs(row[5]) * ball[5] - std::fabs(row[9]) * ball[6]);
+        const float* up = casters_.up;
+        const auto high = [&](const float* a) { return a[0] * up[0] + a[1] * up[1] + a[2] * up[2]; };
+        c.floor = std::min(c.floor, high(at) - std::fabs(high(row)) * ball[4] - std::fabs(high(row + 4)) * ball[5] - std::fabs(high(row + 8)) * ball[6]);
         if (!(std::fabs(at[0]) + std::fabs(at[1]) + std::fabs(at[2]) + at[3] < 1e7f)) return;     // (nowhere)
         casters_.balls.insert(casters_.balls.end(), at, at + 4), ++c.balls;
     }

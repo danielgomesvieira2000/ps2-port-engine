@@ -89,9 +89,11 @@ public:
         std::vector<float> rows, balls;
         scene::Thing view;                  // the view they were drawn by
         float picture[2] = {};
+        float up[3] = {0, 1, 0};            // the way up, in the space the figures come in
     };
-    void KeepCasters(bool keep) {
+    void KeepCasters(bool keep, const float* up = nullptr) {
         keep_casters_ = keep;
+        if (up) std::copy(up, up + 3, casters_.up);
         if (!keep) ForgetCasters();
     }
     void ForgetCasters() { casters_.meshes.clear(), casters_.rows.clear(), casters_.balls.clear(); }

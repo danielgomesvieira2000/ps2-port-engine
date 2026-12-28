@@ -90,6 +90,7 @@
 #include "world_shadow_vert.h"
 #include "world_shadow_frag.h"
 #include "scene_shadows_comp.h"
+#include "scene_shadows_light_comp.h"
 #include "d3d_world_vert_dxbc.h"
 #include "d3d_world_frag_dxbc.h"
 #include "d3d_world_holes_frag_dxbc.h"
@@ -103,6 +104,7 @@
 #include "d3d_world_shadow_vert_dxbc.h"
 #include "d3d_world_shadow_frag_dxbc.h"
 #include "d3d_scene_shadows_dxbc.h"
+#include "d3d_scene_shadows_light_dxbc.h"
 #include "d3d_gs_frag_dxbc.h"
 #include "d3d_gs_frag_single_dxbc.h"
 #include "d3d_gs_frag_blend_dxbc.h"
@@ -806,6 +808,7 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_world_shadow_vert, dxbc_d3d_world_shadow_vert),
     PS2GPU_SHADER(spirv_world_shadow_frag, dxbc_d3d_world_shadow_frag),
     PS2GPU_SHADER(spirv_scene_shadows_comp, dxbc_d3d_scene_shadows),
+    PS2GPU_SHADER(spirv_scene_shadows_light_comp, dxbc_d3d_scene_shadows_light),
     PS2GPU_SHADER(spirv_gs_vert, dxbc_d3d_gs_vert),
     PS2GPU_SHADER(spirv_gs_frag, dxbc_d3d_gs_frag),
     PS2GPU_SHADER(spirv_gs_frag_single, dxbc_d3d_gs_frag_single),

@@ -3,6 +3,7 @@
 #include "world_shadow_vert.h"
 #include "world_shadow_frag.h"
 #include "scene_shadows_comp.h"
+#include "scene_shadows_light_comp.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,14 +42,14 @@ struct FigureRecord {
 };
 struct LayRecord {
     std::int32_t area[4];
-    float eye[4], along_x[4], along_y[4], along[4], depths[4];
+    float eye[4], along_x[4], along_y[4], along[4], depths[4], up[4];
 };
-static_assert(sizeof(FigureRecord) == 96 && sizeof(LayRecord) == 96);
+static_assert(sizeof(FigureRecord) == 96 && sizeof(LayRecord) == 112);
 
 /* Where the light on a figure comes from, all three taken together by how bright each is there; and how much of all the
    light that is. Never from lower than some 45 degrees up: a lamp at the height of a face would throw a shadow through the
    whole room, and the walls that stop it are not looked at. */
-V3 From(const Figure& f, float* share) {
+V3 From(const Figure& f, V3 up, float* share) {
     const V3 middle = (f.low + f.high) * 0.5f;
     V3 sum;
     float all = 0.0f;
@@ -66,17 +67,27 @@ V3 From(const Figure& f, float* share) {
     }
     const float around = Bright(f.ambient);
     *share = all > 0.0f ? all / (all + around) : 0.0f;
-    if (all <= 0.0f || Dot(sum, sum) < 1e-8f * all * all) return {0, 1, 0};
+    if (all <= 0.0f || Dot(sum, sum) < 1e-8f * all * all) return up;
     V3 way = Unit(sum);
     constexpr float kLeast = 0.72f;
-    if (way.y < kLeast) {
-        const float flat = std::sqrt(way.x * way.x + way.z * way.z), to = std::sqrt(1.0f - kLeast * kLeast);
-        way = flat > 1e-6f ? V3{way.x / flat * to, kLeast, way.z / flat * to} : V3{0, 1, 0};
+    if (Dot(way, up) < kLeast) {
+        const V3 flat = way - up * Dot(way, up);
+        way = Dot(flat, flat) > 1e-12f ? Unit(flat) * std::sqrt(1.0f - kLeast * kLeast) + up * kLeast : up;
     }
     return way;
 }
 
 }  // namespace
+
+SceneShadows::Camera SceneShadows::Camera::From(const float* nine) {
+    Camera c;
+    const V3 x{nine[0], nine[1], nine[2]}, y{nine[3], nine[4], nine[5]};
+    if (Dot(x, x) < 0.5f || Dot(y, y) < 0.5f) return c;
+    const V3 z = Cross(x, y);
+    const auto put = [](float* to, V3 v) { to[0] = v.x, to[1] = v.y, to[2] = v.z; };
+    put(c.across, x), put(c.up, y), put(c.behind, z), put(c.middle, {nine[6], nine[7], nine[8]});
+    return c;
+}
 
 SceneShadows::~SceneShadows() {
     for (Ring& r : rings_) {
@@ -84,10 +95,10 @@ SceneShadows::~SceneShadows() {
         g_.Destroy(r.pool);
     }
     g_.Destroy(rows_pool_);
-    g_.Destroy(draw_), g_.Destroy(lay_);
+    g_.Destroy(draw_), g_.Destroy(lay_[0]), g_.Destroy(lay_[1]);
     g_.Destroy(draw_layout_), g_.Destroy(lay_pipeline_layout_);
     g_.Destroy(rows_layout_), g_.Destroy(lay_layout_);
-    g_.Destroy(vertex_), g_.Destroy(pixel_), g_.Destroy(compute_);
+    g_.Destroy(vertex_), g_.Destroy(pixel_), g_.Destroy(compute_[0]), g_.Destroy(compute_[1]);
     g_.Destroy(nearest_);
     g_.Destroy(view_), g_.Destroy(image_);
 }
@@ -104,8 +115,9 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
     if (!(view_ = g_.MakeView(image_, image.format, gfx::kDepth, 1))) return false;
     vertex_ = g_.MakeShader(spirv_world_shadow_vert, sizeof spirv_world_shadow_vert);
     pixel_ = g_.MakeShader(spirv_world_shadow_frag, sizeof spirv_world_shadow_frag);
-    compute_ = g_.MakeShader(spirv_scene_shadows_comp, sizeof spirv_scene_shadows_comp);
-    if (!vertex_ || !pixel_ || !compute_) return false;
+    compute_[0] = g_.MakeShader(spirv_scene_shadows_comp, sizeof spirv_scene_shadows_comp);
+    compute_[1] = g_.MakeShader(spirv_scene_shadows_light_comp, sizeof spirv_scene_shadows_light_comp);
+    if (!vertex_ || !pixel_ || !compute_[0] || !compute_[1]) return false;
     const gfx::SetLayoutEntry rows{0, gfx::Binding::kStorageBuffer, gfx::kVertexStage};
     const gfx::SetLayoutEntry lay[4] = {{0, gfx::Binding::kStorageImage, gfx::kComputeStage},
                                         {1, gfx::Binding::kSampledImage, gfx::kComputeStage},
@@ -128,7 +140,8 @@ bool SceneShadows::Init(gfx::PipelineCache cache) {
     d.colour = false;
     d.depth_test = d.depth_write = true, d.depth_compare = gfx::Compare::kGreaterOrEqual;
     if (!(draw_ = g_.MakeGraphicsPipeline(d, cache))) return false;
-    if (!(lay_ = g_.MakeComputePipeline(compute_, lay_pipeline_layout_, cache))) return false;
+    for (int i = 0; i < 2; ++i)
+        if (!(lay_[i] = g_.MakeComputePipeline(compute_[i], lay_pipeline_layout_, cache))) return false;
     const gfx::SetPoolSize one{gfx::Binding::kStorageBuffer, 64};
     if (!(rows_pool_ = g_.MakeSetPool(64, &one, 1, false))) return false;
     const gfx::SetPoolSize sizes[3] = {{gfx::Binding::kStorageImage, kSets}, {gfx::Binding::kSampledImage, 2 * kSets},
@@ -202,7 +215,7 @@ void SceneShadows::Say(const SceneRenderer::Casters& casters, bool depth) const 
         std::fprintf(stderr, "[shadows]  %u triangles, %u balls, %u rows of bones\n", c.count / 3, c.balls, c.rows);
         Figure f{{}, &c.light, c.ambient, {c.low[0], c.low[1], c.low[2]}, {c.high[0], c.high[1], c.high[2]}};
         float share = 0.0f;
-        const V3 from = From(f, &share);
+        const V3 from = From(f, {casters.up[0], casters.up[1], casters.up[2]}, &share);
         std::fprintf(stderr, "[shadows]  %g %g %g to %g %g %g, solid %g, ambient %g; light from %g %g %g, %g of all\n", c.low[0], c.low[1], c.low[2],
                      c.high[0], c.high[1], c.high[2], c.solid, Bright(c.ambient), from.x, from.y, from.z, share);
         for (int i = 0; i < 3; ++i)
@@ -211,9 +224,14 @@ void SceneShadows::Say(const SceneRenderer::Casters& casters, bool depth) const 
     }
 }
 
-std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, float strength,
-                                 float look, float now) {
+std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, const How& how) {
     if (!ready_ || casters.meshes.empty() || !target.area.extent.width || !target.area.extent.height) return 0;
+    const float strength = how.strength, look = how.look, now = how.now;
+    const V3 up{casters.up[0], casters.up[1], casters.up[2]};
+    const V3 across_{how.camera.across[0], how.camera.across[1], how.camera.across[2]}, up_{how.camera.up[0], how.camera.up[1], how.camera.up[2]},
+        behind_{how.camera.behind[0], how.camera.behind[1], how.camera.behind[2]};
+    const auto to_world = [&](V3 v) { return across_ * v.x + up_ * v.y + behind_ * v.z; };
+    const auto to_camera = [&](V3 v) { return V3{Dot(v, across_), Dot(v, up_), Dot(v, behind_)}; };
     now_ = now > 0.0f ? now
                       : float(std::fmod(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), double(kTimeRound)));
     constexpr float kGone = 380.0f;         // (how far below one its shadow ends: scene_shadows.comp's)
@@ -316,10 +334,13 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     for (std::size_t k = 0; k < figures.size(); ++k) {
         const Figure& f = figures[k];
         float share = 0.0f;
-        V3 light = From(f, &share);
-        const V3 middle = (f.low + f.high) * 0.5f;
+        V3 light = to_world(From(f, up, &share));
+        const V3 middle = to_world((f.low + f.high) * 0.5f - V3{how.camera.middle[0], how.camera.middle[1], how.camera.middle[2]});
         Follow(&middle.x, &light.x, &share);
-        const V3 side = Unit(std::fabs(light.y) < 0.99f ? Cross({0, 1, 0}, light) : Cross({1, 0, 0}, light)), other = Cross(light, side);
+        // (its square lies by the world: it does not turn about under the shadow's edge as the camera does)
+        const V3 across = Unit(std::fabs(light.y) < 0.99f ? Cross({0, 1, 0}, light) : Cross({1, 0, 0}, light));
+        light = to_camera(light);
+        const V3 side = to_camera(across), other = Cross(light, side);
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
         float solid = 0.0f, floor = 1e30f;
         for (const std::size_t i : f.meshes) {
@@ -376,6 +397,7 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     three(lay.eye, eye, float(figures.size()));
     three(lay.along_x, along_x, 0), three(lay.along_y, along_y, 0), three(lay.along, along, 1e8f);
     lay.depths[0] = beta, lay.depths[1] = alpha, lay.depths[2] = look;
+    three(lay.up, up, 0);
     std::memcpy(chunk->mapped + at, &lay, sizeof lay);
     std::memcpy(chunk->mapped + at + sizeof lay, records.data(), records.size() * sizeof records[0]);
     g_.HostWrote(chunk->buffer, at, lay_room + rows * 16);
@@ -386,7 +408,9 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
     gfx::Attachment depth;
     depth.view = view_, depth.load = gfx::Load::kClear, depth.store = gfx::Store::kKeep;
     gfx::Pass pass;
-    pass.area = {{0, 0}, {kSize, kSize}}, pass.whole = {kSize, kSize}, pass.depth = &depth;
+    // (the squares in use alone: the rest is not looked at)
+    const std::uint32_t used = std::uint32_t(figures.size()), rows_used = (used + kAcross - 1) / kAcross;
+    pass.area = {{0, 0}, {std::min(used, kAcross) * kSquare, rows_used * kSquare}}, pass.whole = {kSize, kSize}, pass.depth = &depth;
     cmd->BeginPass(pass);
     cmd->BindPipeline(gfx::Point::kGraphics, draw_);
     cmd->BindSets(gfx::Point::kGraphics, draw_layout_, 0, 1, &chunk->rows);
@@ -421,9 +445,10 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
                                      gfx::SetWrite::Sampled(2, nearest_, view_, gfx::State::kDepthSampled),
                                      gfx::SetWrite::Data(3, chunk->buffer, at, lay_bytes)};
     g_.WriteSet(set, writes, 4);
-    cmd->BindPipeline(gfx::Point::kCompute, lay_);
+    cmd->BindPipeline(gfx::Point::kCompute, lay_[how.light ? 1 : 0]);
     cmd->BindSets(gfx::Point::kCompute, lay_pipeline_layout_, 0, 1, &set);
-    cmd->Dispatch(std::uint32_t(lay.area[2] - lay.area[0] + 7) / 8, std::uint32_t(lay.area[3] - lay.area[1] + 7) / 8, 1);
+    const std::uint32_t group = how.light ? 16 : 8;     // (pixels across: the light one takes four at once)
+    cmd->Dispatch((std::uint32_t(lay.area[2] - lay.area[0]) + group - 1) / group, (std::uint32_t(lay.area[3] - lay.area[1]) + group - 1) / group, 1);
     return figures.size();
 }
 

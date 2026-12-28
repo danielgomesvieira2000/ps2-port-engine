@@ -126,7 +126,7 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
                 "figure_holes_frag world.frag -DFIGURE -DHOLES" "figure_detail_frag world.frag -DFIGURE -DDETAIL"
                 "figure_holes_detail_frag world.frag -DFIGURE -DHOLES -DDETAIL"
                 "world_shadow_vert world_shadow.vert -DSHADOW" "world_shadow_frag world_shadow.frag -DSHADOW"
-                "scene_shadows_comp scene_shadows.comp -DSHADOW")
+                "scene_shadows_comp scene_shadows.comp -DSHADOW" "scene_shadows_light_comp scene_shadows.comp -DLIGHT")
     separate_arguments(parts UNIX_COMMAND "${variant}")
     list(GET parts 0 name)
     list(GET parts 1 shader)
@@ -270,6 +270,7 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_world_shadow_vert world_shadow.vert vs_5_0)
     ps2gpu_hlsl(d3d_world_shadow_frag world_shadow.frag ps_5_0)
     ps2gpu_hlsl(d3d_scene_shadows scene_shadows.comp cs_5_0)
+    ps2gpu_hlsl(d3d_scene_shadows_light scene_shadows.comp cs_5_0 -DLIGHT)
     ps2gpu_hlsl(d3d_gs_vert gs.vert vs_5_0)
     ps2gpu_hlsl(d3d_gs_frag gs.frag ps_5_0)
     ps2gpu_hlsl(d3d_gs_frag_single gs.frag ps_5_0 -DSINGLE_OUTPUT)

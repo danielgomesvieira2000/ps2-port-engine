@@ -29,9 +29,19 @@ layout(set = 0, binding = 3, std430) readonly buffer Figures {
     vec4 eye;                       // the camera; w: how many figures
     vec4 along_x, along_y, along;   // a pixel's way from it, a unit of distance long; along.w: the farthest seen
     vec4 depths;                    // the distance of a depth: x / (depth - y); z: how it is to be looked at (a test's)
+    vec4 up;                        // the way up
     Figure figures[];
 };
 
+// LIGHT: fewer looks, once for four pixels, and a body's parts throw none on what is near on the same body: for a slow GPU.
+#ifdef LIGHT
+const int looks = 6, edges = 10;
+const vec2 kOwn = vec2(20.0, 45.0);
+#else
+const int looks = 8, edges = 16;
+const vec2 kOwn = vec2(2.0, 8.0);                   // a shadow on anything but a floor begins this far from what throws it
+#endif
+const float kTouches = 9.0, kTouch = 0.8;           // what is this near to a floor darkens it all around, how much
 const float kFades = 190.0, kGone = 380.0;          // how far below what throws it a shadow fades, is gone
 
 float Distance(float d) { return depths.x / (d - depths.y); }
@@ -42,34 +52,38 @@ vec3 PlaceAt(ivec2 at, out float away) {
     return eye.xyz + Way(vec2(at) + 0.5) * away;
 }
 
-// How much of the light reaches a place, from the figure's square: 1 all of it.
-float Reaches(Figure f, vec3 place, vec3 normal, vec2 turn) {
+// How much of the light reaches a place, from the figure's square: 1 all of it. `ground`: a floor's place, no figure's.
+float Reaches(Figure f, vec3 place, vec3 normal, bool ground, vec2 turn) {
     const float facing = dot(normal, f.light.xyz);
     if (facing <= 0.2) return 1.0;                  // (turned away: in its own shade already)
     // a step out of the surface, more the more it slants, and one to the light: else it shades itself, cloth its next fold
     const float texel = f.size.x / f.square.w;
-    const vec4 at = vec4(place + normal * texel * (1.0 + 2.0 * sqrt(max(1.0 - facing * facing, 0.0))) + f.light.xyz * (texel + 2.0), 1.0);
+    // (a floor is not in the square: a hair lower rather, for a sole that goes into it)
+    const vec4 at = ground ? vec4(place - up.xyz * 0.5, 1.0) : vec4(place + normal * texel * (1.0 + 2.0 * sqrt(max(1.0 - facing * facing, 0.0))) + f.light.xyz * (texel + 2.0), 1.0);
     const vec2 uv = vec2(dot(f.across, at), dot(f.down, at));
     const float mine = dot(f.toward, at);
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || mine >= 1.0) return 1.0;
     if (mine < -kGone / f.size.y) return 1.0;
     // What is between here and the light, and how far from here: the wider the edge.
     const float edge = 1.5 / f.square.w;
-    float far = 0.0, found = 0.0;
+    float far = 0.0, found = 0.0, touches = 0.0;
     const float look = 7.0 / f.size.x;
-    [[unroll]] for (int i = 0; i < 8; ++i) {
-        const float r = sqrt((float(i) + 0.5) / 8.0), a = float(i) * 2.3999632;
+    [[dont_unroll]] for (int i = 0; i < looks; ++i) {
+        const float r = sqrt((float(i) + 0.5) / float(looks)), a = float(i) * 2.3999632;
         const vec2 o = vec2(cos(a), sin(a)) * r;
         const vec2 to = clamp(uv + vec2(o.x * turn.x - o.y * turn.y, o.x * turn.y + o.y * turn.x) * look, vec2(edge), vec2(1.0 - edge));
         const float there = textureLod(seen, f.square.xy + to * f.square.z, 0.0).r;
-        if (there > mine && there > 0.0) far += there - mine, found += 1.0;
+        if (there > mine && there > 0.0) {
+            far += there - mine, found += 1.0;
+            touches += 1.0 - smoothstep(1.0, kTouches, (there - mine) * f.size.y);
+        }
     }
     if (found == 0.0) return 1.0;
     far = far / found * f.size.y;
     const float wide = clamp(1.2 + far * 0.055, 1.8, 14.0) / f.size.x;
     float shade = 0.0;
-    [[unroll]] for (int i = 0; i < 16; ++i) {
-        const float r = sqrt((float(i) + 0.5) / 16.0), a = float(i) * 2.3999632;
+    [[dont_unroll]] for (int i = 0; i < edges; ++i) {
+        const float r = sqrt((float(i) + 0.5) / float(edges)), a = float(i) * 2.3999632;
         const vec2 o = vec2(cos(a), sin(a)) * r;
         const vec2 to = clamp(uv + vec2(o.x * turn.x - o.y * turn.y, o.x * turn.y + o.y * turn.x) * wide, vec2(edge), vec2(1.0 - edge));
         // the four texels around it, each compared, then mixed
@@ -78,15 +92,17 @@ float Reaches(Figure f, vec3 place, vec3 normal, vec2 turn) {
         const vec4 four = vec4(greaterThan(textureGather(seen, (floor(p) + 1.0) / vec2(textureSize(seen, 0)), 0), vec4(max(mine, 1e-7))));
         shade += mix(mix(four.w, four.z, w.x), mix(four.x, four.y, w.x), w.y);
     }
-    shade /= 16.0;
+    shade /= float(edges);
     // (none from a hand's breadth away: a fold of cloth on the next one, a few triangles that are not that exact)
-    shade *= smoothstep(0.2, 0.7, facing) * (1.0 - smoothstep(kFades, kGone, far)) * smoothstep(2.0, 8.0, far) * f.light.w;
+    const float own = ground ? 1.0 : smoothstep(kOwn.x, kOwn.y, far);
+    shade *= smoothstep(0.2, 0.7, facing) * (1.0 - smoothstep(kFades, kGone, far)) * own * f.light.w;
+    // Right beside what touches the floor little light of any lamp comes: a sole's edge all around, on the lit side too.
+    if (ground) shade = 1.0 - (1.0 - shade) * (1.0 - kTouch * f.light.w * min(1.8 * touches / float(looks), 1.0));
     return 1.0 - shade;
 }
 
-void main() {
-    const ivec2 at = area.xy + ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(at, area.zw))) return;
+// How much of the light reaches a pixel's place, from all the figures (1: all; and after a test's look, which writes its own).
+float Lit(ivec2 at) {
     float away;
     vec3 place = PlaceAt(at, away);
     // Is it within any figure's square at all? What has no depth - a wet street, drawn over what it mirrors - lies at the
@@ -95,33 +111,67 @@ void main() {
     const bool none = away >= along.w;
     const vec3 way = Way(vec2(at) + 0.5);
     bool any_near = false;
+    float stands = -1e9;                            // the highest that a figure here stands at
     float beyond;                                   // (or the place beside it: this one may be a gap's)
     const vec3 next = PlaceAt(at + ivec2(4, 0), beyond);
-    for (int i = 0; i < 2 * n && !any_near; ++i) {
+    for (int i = 0; i < 2 * n; ++i) {
         const Figure f = figures[i >> 1];
         vec3 look = (i & 1) == 0 ? place : next;
         if (none) {
-            const float to = (f.size.z - eye.y) / min(way.y, -1e-6);
-            if ((i & 1) != 0 || way.y >= 0.0 || to <= 0.0) continue;
+            const float to = (f.size.z - dot(eye.xyz, up.xyz)) / min(dot(way, up.xyz), -1e-6);
+            if ((i & 1) != 0 || dot(way, up.xyz) >= 0.0 || to <= 0.0) continue;
             look = eye.xyz + way * to;
         }
         const vec4 p = vec4(look, 1.0);
         const vec2 uv = vec2(dot(f.across, p), dot(f.down, p));
         const float mine = dot(f.toward, p);
-        any_near = all(greaterThan(uv, vec2(-0.02))) && all(lessThan(uv, vec2(1.02))) && mine < 1.0 && mine > -kGone / f.size.y;
-        if (any_near && none) place = look;
+        if (all(greaterThan(uv, vec2(-0.02))) && all(lessThan(uv, vec2(1.02))) && mine < 1.0 && mine > -kGone / f.size.y) {
+            if (!any_near && none) place = look;
+            any_near = true, stands = max(stands, f.size.z);
+        }
     }
-    if (!any_near && depths.z != 3.0) return;
+    if (!any_near && depths.z != 3.0) return 1.0;
     // The surface: as it is beside this pixel, on the side that leads on to it best (one over the distance runs straight across
     // the picture on a plane) - a step or a hair's gap in a floor is no surface of its own.
     const ivec2 ways[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
     vec3 along_side[4];
     float here[4];                                  // one over the distance here, as each side has it
+    float high[8];                                  // how high they lie: some units off, some pixels off
     [[unroll]] for (int i = 0; i < 4; ++i) {
         float near_away, far_away;
         const vec3 near_ = PlaceAt(at + ways[i] * 2, near_away), far_ = PlaceAt(at + ways[i] * 4, far_away);
         along_side[i] = far_ - near_;
         here[i] = 2.0 / near_away - 1.0 / far_away;
+        high[2 * i + 1] = dot(far_, up.xyz);
+    }
+    // A floor: at the height a figure stands at (known to some units: its parts' boxes) or lower, and what is beside it - some
+    // pixels off, and some units off, where a shoe is level no more - mostly as high. This lies in it, or is a gap in it: then the
+    // place is the floor's.
+    bool ground = none;
+    if (!none) {
+        const int wide = clamp(int(4.5 / max(length(along_x.xyz) * away, 1e-6) + 0.5), 5, 64);
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            float there;
+            high[2 * i] = dot(PlaceAt(at + ways[i] * wide, there), up.xyz);
+        }
+        const float own = dot(place, up.xyz);
+        float level = 0.0;
+        int most = 3;
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            int as_high = 0, off_ = 0;
+            bool lowest = true;                     // (beside a shoe's back the floor is lower)
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                lowest = lowest && high[2 * k] > high[2 * i] - 0.8;
+                off_ += abs(high[2 * k] - high[2 * i]) < 0.6 ? 1 : 0;
+                as_high += abs(high[2 * k + 1] - high[2 * i]) < 0.6 ? 1 : 0;
+            }
+            if ((lowest || own < high[2 * i] - 0.8) && off_ > 1 && as_high + off_ > most && high[2 * i] < stands + 14.0) most = as_high + off_, level = high[2 * i];
+        }
+        const float to = (level - dot(eye.xyz, up.xyz)) / min(dot(way, up.xyz), -1e-6);
+        if (most > 3 && dot(way, up.xyz) < 0.0 && to > 0.0 && own < level + 0.8) {
+            ground = true;                          // (as high as it is, where it lies in it: two floors that meet are not quite level)
+            if (own < level - 0.8) away = to, place = eye.xyz + way * to;
+        }
     }
     // (a gap or a sliver: two sides agree, and here is farther, or a little nearer - the place it would be at)
     float agreed = 0.0, apart = 0.0005;
@@ -131,19 +181,21 @@ void main() {
             if (by < apart) apart = by, agreed = 0.5 * (here[i] + here[k]);
         }
     const float nearer = 1.0 / (away * max(agreed, 1e-9)) - 1.0;
-    if (!none && agreed > 0.0 && (nearer < -0.0008 || (nearer > 0.0008 && nearer < 0.015))) {
+    if (!ground && agreed > 0.0 && (nearer < -0.0008 || (nearer > 0.0008 && nearer < 0.015))) {
         away = 1.0 / agreed;
         place = eye.xyz + Way(vec2(at) + 0.5) * away;
     }
-    if (away >= along.w && !none) return;
+    if (away >= along.w && !none) return 1.0;
     const vec4 off = abs(vec4(here[0], here[1], here[2], here[3]) * away - 1.0);
     const vec3 dx = off.x < off.y ? -along_side[0] : along_side[1], dy = off.z < off.w ? -along_side[2] : along_side[3];
     vec3 normal = cross(dx, dy);
     normal *= inversesqrt(max(dot(normal, normal), 1e-30));
     if (dot(normal, eye.xyz - place) < 0.0) normal = -normal;
-    if (none) {
-        normal = vec3(0.0, 1.0, 0.0);
-    } else {
+    if (ground) {
+        normal = up.xyz;
+    }
+#ifndef LIGHT
+    else {
         // Rounder than the triangles are: over a hand's breadth to each side, where the surface goes on that far - each triangle
         // of a leg in or out of the light by itself is what the eye takes for dirt.
         const float reach = 3.0;                    // (of the world's units)
@@ -179,29 +231,61 @@ void main() {
         if (dot(round_, eye.xyz - place) < 0.0) round_ = -round_;
         if (whole || dot(round_, normal) > 0.3) normal = round_;
     }
+#endif
     // Each pixel's looks turned a little otherwise than its neighbours', the same in each picture: no bands, nothing that crawls.
-    const float spin = 6.2831853 * fract(52.9829189 * fract(0.06711056 * float(at.x) + 0.00583715 * float(at.y)));
+#ifdef LIGHT
+    const vec2 by = vec2(at >> 1);
+#else
+    const vec2 by = vec2(at);
+#endif
+    const float spin = 6.2831853 * fract(52.9829189 * fract(0.06711056 * by.x + 0.00583715 * by.y));
     const vec2 turn = vec2(cos(spin), sin(spin));
     float lit = 1.0;
-    for (int i = 0; i < n; ++i) lit = min(lit, Reaches(figures[i], place, normal, turn));
-    if (depths.z == 4.0) {                          // (why a place is lit: no depth, no two sides agreed, it faces away)
-        StoreTarget(at, vec4(none ? 1.0 : 0.0, agreed == 0.0 ? 0.5 : 0.0, normal.y < 0.7 ? 0.5 : 0.0, LoadTarget(at).a));
-        return;
+    for (int i = 0; i < n; ++i) lit = min(lit, Reaches(figures[i], place, normal, ground, turn));
+    if (depths.z == 4.0) {                          // (what a place is taken for: no depth, a floor, upright)
+        StoreTarget(at, vec4(none ? 1.0 : 0.0, ground ? 0.5 : 0.0, dot(normal, up.xyz) < 0.7 ? 0.5 : 0.0, LoadTarget(at).a));
+        return 1.0;
     }
     if (depths.z == 1.0) {                          // (a test's: the surfaces)
         StoreTarget(at, vec4(normal * 0.5 + 0.5, LoadTarget(at).a));
-        return;
+        return 1.0;
     }
     if (depths.z == 3.0) {                          // (what the lights see, in the picture's corner)
         const float s = texelFetch(seen, min(at - area.xy, textureSize(seen, 0) - 1), 0).r;
         StoreTarget(at, vec4(vec3(s) * 0.5, LoadTarget(at).a));
-        return;
+        return 1.0;
     }
     if (depths.z >= 2.0) {                          // (the shadows alone; 10 on: one figure's, scene_shadows.cpp)
         StoreTarget(at, vec4(vec3(lit * 0.5), LoadTarget(at).a));
-        return;
+        return 1.0;
     }
-    if (lit >= 0.999) return;
+    return lit;
+}
+
+void Lay(ivec2 at, float lit) {
+    if (lit >= 0.999 || any(greaterThanEqual(at, area.zw))) return;
     const vec4 c = LoadTarget(at);
     StoreTarget(at, vec4(c.rgb * lit, c.a));
+}
+
+void main() {
+#ifdef LIGHT
+    // Once for four pixels, but where they are not of one surface.
+    const ivec2 at = area.xy + ivec2(gl_GlobalInvocationID.xy) * 2;
+    if (any(greaterThanEqual(at, area.zw))) return;
+    const vec4 g = textureGather(depth_image, vec2(at + 1) / vec2(textureSize(depth_image, 0)), 0);
+    const vec4 four = vec4(g.w, g.z, g.x, g.y);     // (0,0 1,0 0,1 1,1)
+    const float away = Distance(four.x);
+    float first = 1.0;
+    for (int k = 0; k < 4; ++k) {
+        const ivec2 pixel = at + ivec2(k & 1, k >> 1);
+        float lit = first;
+        if (k == 0 || (four[k] > 0.0) != (four.x > 0.0) || (four[k] > 0.0 && abs(Distance(four[k]) / away - 1.0) > 0.01)) lit = Lit(pixel);
+        if (k == 0) first = lit;
+        Lay(pixel, lit);
+    }
+#else
+    const ivec2 at = area.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(at, area.zw))) Lay(at, Lit(at));
+#endif
 }

@@ -2441,7 +2441,10 @@ void VulkanGsRenderer::RecordShuffle() {
 void VulkanGsRenderer::RunEffect(const GsEffect& e) {
     if (!effects_.ready()) return;
     if (e.id == GsEffectId::kShadows && e.params[2] != 0.0f) {      // (a scene begins: its figures are those to come)
-        if (scene_) scene_->KeepCasters(true), scene_->ForgetCasters(), shadows_asked_ = frame_ + 1;
+        if (!scene_) return;
+        float up[3];
+        SceneShadows::Camera::From(e.params + 4).Up(up);
+        scene_->KeepCasters(true, up), scene_->ForgetCasters(), shadows_asked_ = frame_ + 1;
         return;
     }
     Flush();                                    // the draws before it, recorded
@@ -2493,7 +2496,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             on.picture[0] = float(t.width), on.picture[1] = float(t.height);
             on.area = t.Pixels(e.x0, e.y0, e.x1, e.y1);
             on.width = t.pw(), on.height = t.ph();
-            g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, e.params[0], e.params[1], e.params[3]);
+            g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, {e.params[0], e.params[1], e.params[3], e.params[13] != 0.0f, SceneShadows::Camera::From(e.params + 4)});
             scene_->ForgetCasters();
         } else {
             effects_.Record(cmd, e, view);

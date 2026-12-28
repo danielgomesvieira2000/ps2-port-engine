@@ -26,8 +26,21 @@ public:
         gfx::Rect area;
         std::uint32_t width = 0, height = 0;    // the images'
     };
-    /* `strength`: 1 as the light says. `look`: a test's (scene_shadows.comp's depths.z). How many figures threw one. */
-    std::size_t Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, float strength, float look, float now);
+    /* The figures come as the camera has them. `camera`: its axes in the world (across, up; the third is behind it), then where
+       the world's middle is from it: nine numbers; all 0: not known, the way up is the camera's. */
+    struct Camera {
+        float across[3] = {1, 0, 0}, up[3] = {0, 1, 0}, behind[3] = {0, 0, 1}, middle[3] = {};
+        static Camera From(const float* nine);
+        void Up(float to[3]) const { to[0] = across[1], to[1] = up[1], to[2] = behind[1]; }      // the world's way up, as the camera has it
+    };
+    /* `strength`: 1 as the light says. `look`: a test's (scene_shadows.comp's depths.z). `light`: fewer looks, for a slow GPU.
+       How many figures threw one. */
+    struct How {
+        float strength = 1.0f, look = 0.0f, now = 0.0f;
+        bool light = false;
+        Camera camera;
+    };
+    std::size_t Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, const How& how);
     void Say(const SceneRenderer::Casters& casters, bool depth) const;      // (a log's)
 
 private:
@@ -47,7 +60,7 @@ private:
         bool reset_pending = false;
     };
     static constexpr std::uint32_t kSets = 64;
-    /* Where the light on a figure came from a moment ago, that a flickering lamp does not swing the shadow about: it follows. */
+    /* Where the light on a figure came from a moment ago (in the world: the camera may turn), that a flickering lamp does not swing the shadow about: it follows. */
     struct Followed {
         float at[3], from[3], share;
         float when;
@@ -63,10 +76,10 @@ private:
     gfx::Image image_ = nullptr;
     gfx::View view_ = nullptr;
     gfx::State state_ = gfx::State::kUndefined;
-    gfx::Shader vertex_ = nullptr, pixel_ = nullptr, compute_ = nullptr;
+    gfx::Shader vertex_ = nullptr, pixel_ = nullptr, compute_[2] = {};    // (the light one second)
     gfx::SetLayout rows_layout_ = nullptr, lay_layout_ = nullptr;
     gfx::PipelineLayout draw_layout_ = nullptr, lay_pipeline_layout_ = nullptr;
-    gfx::Pipeline draw_ = nullptr, lay_ = nullptr;
+    gfx::Pipeline draw_ = nullptr, lay_[2] = {};
     gfx::SetPool rows_pool_ = nullptr;
     gfx::Sampler nearest_ = nullptr;
     Ring rings_[gfx::Device::kSlots];
