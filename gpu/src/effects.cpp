@@ -270,26 +270,22 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
     std::copy(push.p + 4, push.p + 10, &c[0][0]);
     for (int l = 0; l < 3; ++l) c[2][l] = c[0][(l + 1) % 3] * c[1][(l + 2) % 3] - c[0][(l + 2) % 3] * c[1][(l + 1) % 3];
     const float map[4] = {push.p[13], push.p[14], push.p[15], push.p[16]};
-    struct Beam { float p[13], score; int who = 0, many = 0; };
+    struct Beam { float p[13], score, across[3]; int who = 0, many = 0; const scene::RoomLight::Cut* cut = nullptr; };
     std::vector<Beam> beams;
     for (const scene::RoomLight::Lamp& lamp : room.lamps) {
         const float bright = std::max({lamp.beam[0], lamp.beam[1], lamp.beam[2]}) * room.come;
         if (bright < 0.004f) continue;
         Beam b{};
-        const bool aimed = lamp.facing[0] != 0 || lamp.facing[1] != 0 || lamp.facing[2] != 0;
-        const float down[3] = {0, -1, 0};
-        float leant[3] = {lamp.facing[0], lamp.facing[1] - lamp.sinks, lamp.facing[2]};
-        const float long_ = std::sqrt(leant[0] * leant[0] + leant[1] * leant[1] + leant[2] * leant[2]);
-        for (float& f : leant) f /= std::max(long_, 1e-3f);
-        const float* facing = aimed ? leant : down;
+        float facing[3], across[3];
+        lamp.BeamWay(facing, across);
         for (int r = 0; r < 3; ++r) {
             b.p[r] = from[r];
-            for (int l = 0; l < 3; ++l) b.p[r] += c[r][l] * lamp.place[l], b.p[3 + r] += c[r][l] * facing[l];
+            for (int l = 0; l < 3; ++l) b.p[r] += c[r][l] * lamp.place[l], b.p[3 + r] += c[r][l] * facing[l], b.across[r] += c[r][l] * across[l];
         }
-        b.p[2] = -b.p[2], b.p[5] = -b.p[5];                             // (ahead of the camera, as ViewPos has it)
-        b.p[6] = std::min(lamp.reach * 0.55f, 520.0f);                  // how long,
-        b.p[7] = 0.42f;                                                 // how much wider a unit,
-        b.p[8] = std::max(lamp.wide, 6.0f);                             // and how wide at the lamp
+        b.p[2] = -b.p[2], b.p[5] = -b.p[5], b.across[2] = -b.across[2];                             // (ahead of the camera, as ViewPos has it)
+        b.p[6] = lamp.BeamLong();                  // how long,
+        b.p[7] = lamp.kBeamWider;                                                 // how much wider a unit,
+        b.p[8] = lamp.BeamWide();                             // and how wide at the lamp
         for (int l = 0; l < 3; ++l) b.p[9 + l] = lamp.beam[l] * room.come;
         // (its middle: behind the camera, or far to a side, it cannot be seen)
         const float z = b.p[2] + b.p[5] * b.p[6] * 0.5f, round = b.p[6] * 0.7f + b.p[8];
@@ -297,6 +293,7 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
         const float x = b.p[0] + b.p[3] * b.p[6] * 0.5f, y = b.p[1] + b.p[4] * b.p[6] * 0.5f;
         if (std::fabs(x) - round * 1.5f > std::max(z + round, 0.0f) * map[2] || std::fabs(y) - round * 1.5f > std::max(z + round, 0.0f) * map[3]) continue;
         b.score = bright / (200.0f + std::sqrt(x * x + y * y + z * z));
+        if (room.cuts && lamp.cut >= 0 && std::size_t(lamp.cut) < room.cuts->size()) b.cut = &(*room.cuts)[std::size_t(lamp.cut)];
         beams.push_back(b);
     }
     if (beams.empty()) return;
@@ -322,11 +319,27 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
             if (along < -tall || along > b.p[6] + tall || std::sqrt(off) > b.p[8] + b.p[7] * std::max(along + tall * 0.5f, 0.0f) + tall * 0.5f + 25.0f) continue;
             b.who |= int(i) << (3 * b.many++), any = true;
         }
-    if (any) {
-        if (!bodies_image_.image) MakeScratch(bodies_image_, 16, 1, cmd);
-        Push put = push;
-        put.size[0] = 16, put.size[1] = 1;
+    // (its first row the bodies, then a row a beam: where its rays end)
+    const bool cut = std::any_of(beams.begin(), beams.end(), [](const Beam& b) { return b.cut; });
+    if (any || cut) {
+        if (!bodies_image_.image) MakeScratch(bodies_image_, 17, std::uint32_t(most) + 1, cmd);
         Barrier(cmd);
+    }
+    for (std::size_t n = 0; n < beams.size(); ++n) {
+        if (!beams[n].cut) continue;
+        Push put = push;
+        put.size[0] = 17, put.size[1] = std::int32_t(n) + 1;
+        static_assert(sizeof(scene::RoomLight::Cut) == 16 * sizeof(float));
+        scene::RoomLight::Cut rays = *beams[n].cut;
+        for (std::size_t i = 3; i < rays.size(); i += 4) rays[i] = std::uint8_t(rays[i] & 0xFE);      // (as numbers go: none of them is "no number")
+        std::memcpy(put.p, rays.data(), sizeof rays);
+        std::copy_n(beams[n].across, 3, put.p + 16);
+        put.p[20] = -1;
+        Dispatch(cmd, kBeamBodies, Descriptors(t, bodies_image_.view, nullptr, nullptr), put, 17, std::uint32_t(n) + 2);
+    }
+    if (any) {
+        Push put = push;
+        put.size[0] = 17, put.size[1] = 0;
         for (std::size_t first = 0; first < all.size() * 2; first += 5) {
             const std::size_t many = std::min<std::size_t>(5, all.size() * 2 - first);
             for (std::size_t i = 0; i < many; ++i) {
@@ -338,11 +351,11 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
         }
     }
     for (std::size_t n = 0; n < beams.size(); ++n) {
-        push.p[18] = float(beams[n].many), push.p[19] = float(beams[n].who);
+        push.p[18] = float(beams[n].many) + (beams[n].cut ? 8.0f * float(n + 1) : 0.0f), push.p[19] = float(beams[n].who);
         std::copy(beams[n].p, beams[n].p + 13, push.p + 4);
         push.p[17] = n ? 1.0f : 0.0f;                                   // (the first: nothing under it)
         Barrier(cmd);
-        Dispatch(cmd, kBeam, Descriptors(t, images[n & 1]->view, n ? images[(n - 1) & 1]->view : nullptr, beams[n].many ? bodies_image_.view : nullptr), push, images[0]->w, images[0]->h);
+        Dispatch(cmd, kBeam, Descriptors(t, images[n & 1]->view, n ? images[(n - 1) & 1]->view : nullptr, beams[n].many || beams[n].cut ? bodies_image_.view : nullptr), push, images[0]->w, images[0]->h);
     }
     push.size[0] = std::int32_t(w), push.size[1] = std::int32_t(h);
     Barrier(cmd);

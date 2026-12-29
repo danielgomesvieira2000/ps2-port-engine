@@ -53,6 +53,19 @@ std::shared_ptr<const RoomLight> FindRoomLight(std::uint32_t number) {
         if (g_room_lights[i]->number == number) return g_room_lights[i];
     return nullptr;
 }
+void RoomLight::Lamp::BeamWay(float way[3], float across[3]) const {
+    way[0] = facing[0], way[1] = facing[1], way[2] = facing[2];
+    if (way[0] == 0 && way[1] == 0 && way[2] == 0) way[1] = -1;     // (to all sides: down)
+    else way[1] -= sinks;
+    const float l = std::max(std::sqrt(way[0] * way[0] + way[1] * way[1] + way[2] * way[2]), 1e-3f);
+    for (int k = 0; k < 3; ++k) way[k] /= l;
+    // (across it and level; across it and to the side where it goes up or down)
+    if (std::fabs(way[1]) < 0.9f) across[0] = way[2], across[1] = 0, across[2] = -way[0];
+    else across[0] = 0, across[1] = -way[2], across[2] = way[1];
+    const float a = std::sqrt(across[0] * across[0] + across[1] * across[1] + across[2] * across[2]);
+    for (int k = 0; k < 3; ++k) across[k] /= a;
+}
+
 float RoomLight::Seen(const Lamp& lamp, const float place[3]) const {
     if (lamp.column < 0 || !grid || !grid->columns || std::uint32_t(lamp.column) >= grid->columns) return 1.0f;
     std::uint32_t at[3], next[3];

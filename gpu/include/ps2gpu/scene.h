@@ -11,6 +11,7 @@
  */
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -166,7 +167,18 @@ struct RoomLight {
         float facing[3] = {};                       // all 0: to all sides
         int column = -1;                            // of `seen`; -1: seen from everywhere
         float beam[3] = {}, wide = 0, sinks = 0;               // the air under it lit (GsEffectId::kBeams): how much, 0 not; and half the lamp's own width; how much the beam leans down from `facing`
+        int cut = -1;                               // of `cuts`: what stops the beam; -1: nothing but what is seen behind it
+        /* The way the beam goes, one long, and a way across it (its rays are counted from there). */
+        void BeamWay(float way[3], float across[3]) const;
+        float BeamLong() const { return reach * 0.55f < 520.0f ? reach * 0.55f : 520.0f; }
+        float BeamWide() const { return wide > 6.0f ? wide : 6.0f; }       // half, at the lamp
+        static constexpr float kBeamWider = 0.42f;                         // half, a unit farther
     };
+    /* How far along the beam each of its rays gets, 0 to 255 for its length (255: all of it): kCutRound ways round it, and for each
+       kCutRings from its middle out - the ray r of them is (r + 0.5) / kCutRings of the way to the beam's edge, all along. */
+    static constexpr int kCutRound = 16, kCutRings = 4;
+    using Cut = std::array<std::uint8_t, std::size_t(kCutRound * kCutRings)>;
+    std::shared_ptr<const std::vector<Cut>> cuts;
     std::vector<Lamp> lamps;
     /* How much of each lamp is seen from places all over the room: a byte a lamp at each point of a grid. */
     struct Grid {

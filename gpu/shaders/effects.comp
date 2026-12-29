@@ -181,6 +181,18 @@ float Apart(vec3 lamp, vec3 to, vec3 feet, vec3 body) {
     const float again = clamp((b * t - c) / a, 0.0, 1.0);
     return length(r + to * again - body * t);
 }
+
+// How much of the light gets to a place in the beam: `off` from its middle line, `out_` of the way to its edge, `far` along it (1 its
+// end), `soft` of that the shade's edge. src_b's row: 16 ways round, each four rays from the middle out, how far they get; then the first way.
+float Uncut(int row, vec3 way, vec3 off, float out_, float far, float soft) {
+    const vec3 u = texelFetch(src_b, ivec2(16, row), 0).xyz, v = cross(u, way);
+    const float round_ = atan(dot(off, v), dot(off, u)) * (16.0 / 6.2831853) + 16.0, ring = clamp(out_ * 4.0 - 0.5, 0.0, 3.0);
+    const int a = int(round_);
+    const vec4 one = texelFetch(src_b, ivec2(a & 15, row), 0), two = texelFetch(src_b, ivec2((a + 1) & 15, row), 0);
+    const vec4 near_ = 1.0 - clamp(abs(vec4(0.0, 1.0, 2.0, 3.0) - ring), 0.0, 1.0);
+    const vec4 seen = mix(clamp((one - far) / soft + 1.0, 0.0, 1.0), clamp((two - far) / soft + 1.0, 0.0, 1.0), fract(round_));
+    return dot(seen, near_);
+}
 #endif
 
 // ---------------------------------------------------------------- passes
@@ -746,7 +758,8 @@ void main() {
         from = max(from, (-qb - sqrt(root)) / qa), to = min(to, (-qb + sqrt(root)) / qa);
         if (to > from) {
             // (who stands in it, up to four: p18 how many, p19 which of src_b's, 3 bits each)
-            const int many = int(PC(18));
+            // (and p18 8 times src_b's row of where its rays end, 0 none)
+            const int many = int(PC(18)) & 7, row = int(PC(18)) >> 3;
             const int who = int(PC(19));
             vec3 feet[4], body[4];
             for (int k = 0; k < many; ++k) {
@@ -762,10 +775,12 @@ void main() {
             for (int i = 0; i < looks; ++i) {
                 const float t = from + (float(i) + first) * step_;
                 const float away = along0 + along1 * t, edge = PC(12) + away * PC(11);
-                const float off = length(o + d * t) / edge, left = clamp(1.0 - away / PC(10), 0.0, 1.0);
+                const vec3 across = o + d * t;
+                const float off = length(across) / edge, left = clamp(1.0 - away / PC(10), 0.0, 1.0);
                 const float in_it = clamp(1.0 - off * off, 0.0, 1.0);
                 float past = 1.0;
                 for (int k = 0; k < many; ++k) past *= smoothstep(11.0, 24.0, Apart(lamp, ray * t - lamp, feet[k], body[k]));
+                if (row > 0 && in_it > 0.0) past *= Uncut(row, way, across, off, away / PC(10), 16.0 / PC(10));
                 lit += past * in_it * in_it * left * sqrt(left) * min(PC(12) / edge * 2.0, 1.0) * smoothstep(0.0, 40.0, t);
             }
             // (as much as a beam as wide as this one's middle seen from its side is one)
@@ -776,6 +791,12 @@ void main() {
 
 #elif PASS == PASS_BEAM_BODIES
     // Up to five places (p, four numbers each) into dst's texels from p20 on; p21 how many.
+    // p20 -1: a beam's row, pc.size.y: its 64 rays in p0-15, a byte each, and p16-18 the first way.
+    if (PC(20) < 0.0) {
+        if (at.y != pc.size.y || at.x > 16) return;
+        imageStore(dst, at, at.x == 16 ? vec4(PC(16), PC(17), PC(18), 1.0) : unpackUnorm4x8(floatBitsToUint(PC(at.x))) * 1.02);
+        return;
+    }
     if (at.y > 0 || float(at.x) >= PC(21)) return;
     imageStore(dst, ivec2(at.x + int(PC(20)), 0), vec4(PC(4 * at.x), PC(4 * at.x + 1), PC(4 * at.x + 2), 1.0));
 
