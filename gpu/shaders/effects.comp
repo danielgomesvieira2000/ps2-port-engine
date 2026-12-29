@@ -198,10 +198,13 @@ void main() {
         const float reach = min(screen_radius, 160.0);
         const float jitter = StillNoise(vec2(at) + vec2(7.0, 3.0));
         const int kSlices = 3, kSteps = 6;
+        const float wide = PC(3) * float(pc.rect.z - pc.rect.x) / (PC(2) * float(pc.rect.w - pc.rect.y));
         float seen = 0.0;
         for (int sl = 0; sl < kSlices; ++sl) {
             const float phi = (float(sl) + spin / 6.2831853) * 3.14159265 / float(kSlices);
-            const vec2 d2 = vec2(cos(phi), sin(phi));
+            // (even in the view, not in pixels: a wide picture in a narrower target has wide ones, a split screen's three times
+            // as wide as high, and a plain wall went dark)
+            const vec2 d2 = vec2(cos(phi) * wide, sin(phi));
             vec3 dir = ViewPos(pixel + d2 * div, z) - c;         // the screen's way, in view space
             dir = normalize(dir - dot(dir, v) * v);
             const vec3 axis = normalize(cross(dir, v));
