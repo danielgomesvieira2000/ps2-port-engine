@@ -13,6 +13,7 @@
 
 #include "gfx.h"
 #include "ps2gpu/gs_renderer.h"
+#include "ps2gpu/scene.h"
 
 namespace ps2gpu {
 
@@ -33,7 +34,8 @@ public:
         gfx::View stencil_view = nullptr;    // the depth buffer's stencil (bit 2: paint)
         gfx::Rect area{};                    // the effect's rectangle in image pixels, of a target with a size of its own
     };
-    void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target);
+    /* `room`: kBeams' lamps. */
+    void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target, const scene::RoomLight* room = nullptr);
     /* The first from_w by from_h pixels of `from` stretched over the first w by h of `to` (GsRenderer::EndWorld); both in
        kStorage, storage-capable. */
     void Stretch(gfx::Commands* cmd, gfx::View from, std::uint32_t from_w, std::uint32_t from_h, gfx::View to,
@@ -70,7 +72,7 @@ private:
         bool made = false;
     };
     enum Pass { kTint, kAo, kAoBlurX, kAoBlurY, kAoApply, kBlur, kCopy, kBloomDown, kBloomUp, kBloomApply, kGrade,
-                kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kPasses };
+                kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kBeam, kBeamApply, kPasses };
     struct Push {
         std::int32_t rect[4];
         std::int32_t size[4];
@@ -81,6 +83,7 @@ private:
     bool MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, gfx::Commands* cmd,
                      gfx::Format format = gfx::Format::kRgba16Float);
     void DestroyScratch(Scratch& s);
+    void Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLight& room, std::uint32_t w, std::uint32_t h, Push push);
     Set& SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd);
     gfx::Set Descriptors(const Target& t, gfx::View dst, gfx::View a, gfx::View b);
     void Dispatch(gfx::Commands* cmd, Pass pass, gfx::Set set, const Push& push, std::uint32_t w,

@@ -164,6 +164,7 @@ struct RoomLight {
         float half = 100.0f, reach = 600.0f;        // it falls off from there; nothing is left at `reach`
         float facing[3] = {};                       // all 0: to all sides
         int column = -1;                            // of `seen`; -1: seen from everywhere
+        float beam[3] = {}, wide = 0;               // the air under it lit (GsEffectId::kBeams): how much, 0 not; and half the lamp's own width
     };
     std::vector<Lamp> lamps;
     /* How much of each lamp is seen from places all over the room: a byte a lamp at each point of a grid. */

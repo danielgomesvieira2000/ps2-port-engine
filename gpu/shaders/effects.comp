@@ -75,6 +75,8 @@ layout(push_constant) uniform Params {
 #define PASS_FOG_LIGHT_BLUR 18
 #define PASS_FOG 19
 #define PASS_FOG_APPLY 20
+#define PASS_BEAM 21
+#define PASS_BEAM_APPLY 22
 
 #include "gs_depth.glsl"
 
@@ -682,6 +684,61 @@ void main() {
     const vec3 grey = vec3(dot(light, Luma3()));
     const vec3 fog = vec3(PC(17), PC(18), PC(19)) * (mix(grey, light, 0.5) * 2.1 + PC(20)) * bright / max(sum, 1e-4);
     StoreTarget(q, vec4(mix(c.rgb, fog, hides), c.a));
+
+#elif PASS == PASS_BEAM
+    // The air under one lamp (dst: rgb its light on what src_a has; a the distance): p4-6 the lamp in the view, p7-9 the way it
+    // shines, p10 how long the beam is, p11 how much wider a unit, p12 how wide at the lamp, p13-15 its light; p17 0 the first.
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    const vec2 pixel = vec2(pc.rect.xy) + (vec2(at) + 0.5) * float(pc.size.w);
+    const float z = min(DepthAt(pixel), 60000.0);
+    vec3 sum = PC(17) > 0.5 ? texelFetch(src_a, at, 0).rgb : vec3(0.0);
+    const vec3 ray = ViewPos(pixel, 1.0), lamp = vec3(PC(4), PC(5), PC(6)), way = vec3(PC(7), PC(8), PC(9));
+    // Along the line of sight (t: the distance ahead): between the beam's two ends, and inside a round as wide as its far one.
+    const float along0 = -dot(lamp, way), along1 = dot(ray, way);
+    const float slope = abs(along1) < 1e-4 ? 1e-4 : along1;
+    float from = clamp(min(-along0 / slope, (PC(10) - along0) / slope), 0.0, z), to = clamp(max(-along0 / slope, (PC(10) - along0) / slope), 0.0, z);
+    const vec3 o = -lamp - way * along0, d = ray - way * along1;
+    const float wide = PC(12) + PC(10) * PC(11), qa = max(dot(d, d), 1e-6), qb = dot(o, d), qc = dot(o, o) - wide * wide, root = qb * qb - qa * qc;
+    if (root > 0.0) {
+        from = max(from, (-qb - sqrt(root)) / qa), to = min(to, (-qb + sqrt(root)) / qa);
+        if (to > from) {
+            const int looks = 10;
+            const float step_ = (to - from) / float(looks), first = StillNoise(vec2(at));
+            float lit = 0.0;
+            for (int i = 0; i < looks; ++i) {
+                const float t = from + (float(i) + first) * step_;
+                const float away = along0 + along1 * t, edge = PC(12) + away * PC(11);
+                const float off = length(o + d * t) / edge, left = clamp(1.0 - away / PC(10), 0.0, 1.0);
+                const float in_it = clamp(1.0 - off * off, 0.0, 1.0);
+                lit += in_it * in_it * left * sqrt(left) * min(PC(12) / edge * 2.0, 1.0) * smoothstep(0.0, 40.0, t);
+            }
+            // (as much as a beam as wide as this one's middle seen from its side is one)
+            sum += vec3(PC(13), PC(14), PC(15)) * lit * step_ * length(ray) / (PC(12) + 0.25 * PC(10) * PC(11));
+        }
+    }
+    imageStore(dst, at, vec4(sum, z));
+
+#elif PASS == PASS_BEAM_APPLY
+    // The lit air over the picture, as PASS_FOG_APPLY takes the fog.
+    const ivec2 q = pc.rect.xy + at;
+    if (any(greaterThanEqual(q, pc.rect.zw))) return;
+    const float z = min(DepthAt(vec2(q) + 0.5), 60000.0);
+    const vec2 h = (vec2(at) + 0.5) / float(pc.size.w) - 0.5;
+    const int first = PC(21) > 0.5 ? -1 : 0;
+    const ivec2 h0 = ivec2(floor(first < 0 ? h + 0.5 : h)), hmax = textureSize(src_a, 0) - 1;
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    for (int j = first; j <= 1; ++j)
+        for (int i = first; i <= 1; ++i) {
+            const vec4 f = texelFetch(src_a, clamp(h0 + ivec2(i, j), ivec2(0), hmax), 0);
+            const vec2 d = vec2(h0 + ivec2(i, j)) - h;
+            const float w = exp(-dot(d, d) * 0.9) / (abs(f.a - z) / (0.02 * z + 0.05) + 0.05) + 1e-5;
+            sum += f.rgb * w, weight += w;
+        }
+    const vec3 lit = 1.0 - exp(-sum / weight);
+    if (max(lit.r, max(lit.g, lit.b)) < 0.002) return;
+    const vec4 c = LoadTarget(q);
+    StoreTarget(q, vec4(c.rgb + lit * (1.0 - c.rgb), c.a));
 
 #elif PASS == PASS_SCENE_DEPTH
     // The scene's depth for what is drawn after (soft particles: gs.frag):

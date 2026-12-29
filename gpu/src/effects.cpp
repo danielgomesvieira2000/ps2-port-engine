@@ -3,6 +3,7 @@
 #include "effects.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "effects_0.h"
@@ -26,6 +27,8 @@
 #include "effects_18.h"
 #include "effects_19.h"
 #include "effects_20.h"
+#include "effects_21.h"
+#include "effects_22.h"
 
 namespace ps2gpu {
 
@@ -74,7 +77,8 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
         {spirv_effects_14, sizeof spirv_effects_14}, {spirv_effects_15, sizeof spirv_effects_15},
         {spirv_effects_16, sizeof spirv_effects_16}, {spirv_effects_17, sizeof spirv_effects_17},
         {spirv_effects_18, sizeof spirv_effects_18}, {spirv_effects_19, sizeof spirv_effects_19},
-        {spirv_effects_20, sizeof spirv_effects_20},
+        {spirv_effects_20, sizeof spirv_effects_20}, {spirv_effects_21, sizeof spirv_effects_21},
+        {spirv_effects_22, sizeof spirv_effects_22},
     };
     for (int i = 0; i < kPasses; ++i) {
         if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
@@ -238,7 +242,61 @@ void GsEffects::Dispatch(gfx::Commands* cmd, Pass pass, gfx::Set set, const Push
     cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
 }
 
-void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
+/* The beams of the room's strongest few in view, one lamp's laid on the others' (two images in turn), then all of them on the picture. */
+void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLight& room, std::uint32_t w, std::uint32_t h, Push push) {
+    const bool fine = push.p[21] > 0.5f;
+    const std::size_t most = 10;                                        // (the same coarse or fine: none may come and go with the setting)
+    float c[3][3], from[3] = {push.p[10], push.p[11], push.p[12]};      // across, up, behind: the camera's in the world
+    std::copy(push.p + 4, push.p + 10, &c[0][0]);
+    for (int l = 0; l < 3; ++l) c[2][l] = c[0][(l + 1) % 3] * c[1][(l + 2) % 3] - c[0][(l + 2) % 3] * c[1][(l + 1) % 3];
+    const float map[4] = {push.p[13], push.p[14], push.p[15], push.p[16]};
+    struct Beam { float p[13], score; };
+    std::vector<Beam> beams;
+    for (const scene::RoomLight::Lamp& lamp : room.lamps) {
+        const float bright = std::max({lamp.beam[0], lamp.beam[1], lamp.beam[2]}) * room.come;
+        if (bright < 0.004f) continue;
+        Beam b{};
+        const bool aimed = lamp.facing[0] != 0 || lamp.facing[1] != 0 || lamp.facing[2] != 0;
+        const float down[3] = {0, -1, 0};
+        const float* facing = aimed ? lamp.facing : down;
+        for (int r = 0; r < 3; ++r) {
+            b.p[r] = from[r];
+            for (int l = 0; l < 3; ++l) b.p[r] += c[r][l] * lamp.place[l], b.p[3 + r] += c[r][l] * facing[l];
+        }
+        b.p[2] = -b.p[2], b.p[5] = -b.p[5];                             // (ahead of the camera, as ViewPos has it)
+        b.p[6] = std::min(lamp.reach * 0.55f, 520.0f);                  // how long,
+        b.p[7] = 0.42f;                                                 // how much wider a unit,
+        b.p[8] = std::max(lamp.wide, 6.0f);                             // and how wide at the lamp
+        for (int l = 0; l < 3; ++l) b.p[9 + l] = lamp.beam[l] * room.come;
+        // (its middle: behind the camera, or far to a side, it cannot be seen)
+        const float z = b.p[2] + b.p[5] * b.p[6] * 0.5f, round = b.p[6] * 0.7f + b.p[8];
+        if (z < -round) continue;
+        const float x = b.p[0] + b.p[3] * b.p[6] * 0.5f, y = b.p[1] + b.p[4] * b.p[6] * 0.5f;
+        if (std::fabs(x) - round * 1.5f > std::max(z + round, 0.0f) * map[2] || std::fabs(y) - round * 1.5f > std::max(z + round, 0.0f) * map[3]) continue;
+        b.score = bright / (200.0f + std::sqrt(x * x + y * y + z * z));
+        beams.push_back(b);
+    }
+    if (beams.empty()) return;
+    std::sort(beams.begin(), beams.end(), [](const Beam& x, const Beam& y) { return x.score > y.score; });
+    if (beams.size() > most) beams.resize(most);
+    Set& set = SetFor(w, h, cmd);
+    if (set.down.size() < 2) return;
+    const Scratch* images[2] = {fine ? &set.half_a : &set.down[1], fine ? &set.half_b : &set.up[1]};
+    const std::uint32_t div = fine ? set.ao_div : 4;
+    std::copy(map, map + 4, push.p);
+    push.size[0] = std::int32_t(images[0]->w), push.size[1] = std::int32_t(images[0]->h), push.size[3] = std::int32_t(div);
+    for (std::size_t n = 0; n < beams.size(); ++n) {
+        std::copy(beams[n].p, beams[n].p + 13, push.p + 4);
+        push.p[17] = n ? 1.0f : 0.0f;                                   // (the first: nothing under it)
+        Barrier(cmd);
+        Dispatch(cmd, kBeam, Descriptors(t, images[n & 1]->view, n ? images[(n - 1) & 1]->view : nullptr, nullptr), push, images[0]->w, images[0]->h);
+    }
+    push.size[0] = std::int32_t(w), push.size[1] = std::int32_t(h);
+    Barrier(cmd);
+    Dispatch(cmd, kBeamApply, Descriptors(t, nullptr, images[(beams.size() - 1) & 1]->view, nullptr), push, w, h);
+}
+
+void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, const scene::RoomLight* room) {
     if (!ready_ || !t.view) return;
     if (!dummy_.image) MakeScratch(dummy_, 1, 1, cmd);
     if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, gfx::Format::kR8Uint);
@@ -379,6 +437,9 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
             Dispatch(cmd, kSsrApply, Descriptors(t, nullptr, into.view, nullptr), push, w, h);
             break;
         }
+        case GsEffectId::kBeams:
+            if (t.depth_view && room) Beams(cmd, t, *room, w, h, push);
+            break;
         case GsEffectId::kGroundFog: {
             if (!t.depth_view) return;
             Set& set = SetFor(w, h, cmd);

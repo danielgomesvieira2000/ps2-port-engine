@@ -2443,6 +2443,8 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
         drawn_ = DrawState{};
         return;
     }
+    const std::shared_ptr<const scene::RoomLight> room = e.id == GsEffectId::kBeams ? scene::FindRoomLight(std::uint32_t(e.params[0])) : nullptr;
+    if (e.id == GsEffectId::kBeams && (!room || std::none_of(room->lamps.begin(), room->lamps.end(), [](const auto& l) { return l.beam[0] + l.beam[1] + l.beam[2] > 0; }))) return;
     // (MSAA: the effect writes the image - its twin filled again from it)
     auto target = targets_.find(Key{e.fbp, e.fbw, e.psm});
     if (target == targets_.end() || !target->second.image) return;
@@ -2494,7 +2496,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, {e.params[0], e.params[1], e.params[3], e.params[13] != 0.0f, SceneShadows::Camera::From(e.params + 4)});
             scene_->ForgetCasters();
         } else {
-            effects_.Record(cmd, e, view);
+            effects_.Record(cmd, e, view, room.get());
         }
         MemoryBarrier(cmd);                     // (what it wrote, to the draws after: the scene's depth)
         ++g_dispatches;

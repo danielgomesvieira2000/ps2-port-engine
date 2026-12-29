@@ -259,6 +259,8 @@ enum class GsEffectId : std::uint32_t {
                            [4..12] the camera in the world, as kShadows'; [13] how much 100 units of it hide at the floor, [14] the
                            floor's height, [15] the layer's; [16] the time, seconds; [17..19] its colour, [20] a light of its own;
                            [21] 1 fine, 0 at a quarter of the view's pixels each way, with fewer looks */
+    kBeams = 11,        /* the air lit under the lamps of scene::RoomLight number params[0] that have a beam: [4..12] the camera, as kLamps';
+                           [13..16] the depth's mapping and the window; [21] as kGroundFog's */
 };
 struct GsEffect {
     GsEffectId id = GsEffectId::kTint;
