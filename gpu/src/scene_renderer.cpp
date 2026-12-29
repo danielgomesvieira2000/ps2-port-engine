@@ -605,6 +605,15 @@ const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const
     // (one more than there is room for goes by degrees: what the last one has over it)
     const float left_out = found.size() > kMostLamps ? found[kMostLamps].bright : 0.0f;
     if (found.size() > kMostLamps) found.resize(kMostLamps);
+    // (the room's lamps light nobody much more than the game did, close by one; a shot or a fire may)
+    {
+        const auto grey = [](const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; };
+        float game = 0.0f, lamps = 0.0f;
+        for (int i = 0; i < 3; ++i) game += grey(extra.light->angle[i]) + grey(extra.light->around[i]);
+        for (const Found& one : found) if (one.lamp->column >= 0) lamps += one.bright * 128.0f;
+        const float most = 14.0f + 0.55f * game, by = lamps > 0.0f ? most * (1.0f - std::exp(-lamps / most)) / lamps : 1.0f;
+        for (Found& one : found) if (one.lamp->column >= 0) one.by *= by, one.bright *= by;
+    }
     float* to = f.rows;
     f.three = *extra.light;
     // The game's own three lights are one here, from where its first comes: what is left of them.

@@ -152,8 +152,8 @@ struct RoomLight {
     static constexpr std::uint32_t kWidth = 1024, kMostRows = 1024, kSlots = 4;
     std::uint32_t number = 0;               // not 0, below 2^24
     std::uint32_t slot = 0;                 // rooms seen in one picture (a split screen's) have one each
-    /* The map: kWidth texels a row; red, green and blue in 11, 11 and 10 bits, each the square root of a quarter of what it is
-       (4 the most; 1 is the texture's own colour). The same `texels_number`, the same texels. */
+    /* The map: kWidth texels a row; red, green and blue in 10 bits each, the square root of a quarter of what it is (4 the
+       most; 1 is the texture's own colour), then two of what is left of the painted light there: 0 `painted`, or a lamp's own glass, 1 out, 2 half, 3 on. The same `texels_number`, the same texels. */
     std::shared_ptr<const std::vector<std::uint32_t>> texels;
     std::uint64_t texels_number = 0;
     float painted = 1.0f;                   // how much of the light the room was painted with is left, on what is in the map

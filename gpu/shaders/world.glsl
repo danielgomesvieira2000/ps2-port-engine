@@ -65,31 +65,39 @@ vec3 LightOnFigure(Thing t, uint first, vec3 place, vec3 normal) {
 #ifdef LIGHT_MAP
 // The rooms' light maps, a slot of 1024 x 1024 after the other (ps2gpu::scene::RoomLight).
 layout(set = 2, binding = 3, std430) readonly buffer Lights { uint lights_of[]; };
-vec3 LampTexel(uint base, ivec2 at) {
+vec4 LampTexel(uint base, ivec2 at, float painted) {
     const uint w = lights_of[base + uint(clamp(at.y, 0, 1023)) * 1024u + uint(clamp(at.x, 0, 1023))];
-    const vec3 root = vec3(w & 2047u, (w >> 11) & 2047u, w >> 22) / vec3(2047.0, 2047.0, 1023.0);
-    return root * root * 4.0;
+    const vec3 root = vec3(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u) / 1023.0;
+    const uint glass = w >> 30;
+    return vec4(root * root * 4.0, glass == 0u ? painted : glass == 1u ? 0.12 : glass == 2u ? 0.5 : 1.0);
 }
 // What the painted light `c` (0 to 255, 128 the texture's own colour) is with the lamps' on it.
 // `dim`: what a corner painted 1 has: the game darkens a room by its own number, the lamps with it.
 vec3 Lamps(Draw d, vec3 dim, vec2 at, vec3 c) {
     const vec2 p = at - 0.5, f = fract(p);
     const ivec2 i = ivec2(floor(p));
-    vec3 lamps = mix(mix(LampTexel(d.bones, i), LampTexel(d.bones, i + ivec2(1, 0)), f.x),
-                           mix(LampTexel(d.bones, i + ivec2(0, 1)), LampTexel(d.bones, i + ivec2(1, 1)), f.x), f.y);
+    const vec2 painted_come = unpackUnorm2x16(d.light);
+    const float painted = painted_come.x;
+    const vec4 there = mix(mix(LampTexel(d.bones, i, painted), LampTexel(d.bones, i + ivec2(1, 0), painted), f.x),
+                           mix(LampTexel(d.bones, i + ivec2(0, 1), painted), LampTexel(d.bones, i + ivec2(1, 1), painted), f.x), f.y);
+    vec3 lamps = there.rgb;
     // (what the place is painted in - a warm corner, a cold one - the lamps' light there has too, by more than half)
     const float grey = dot(c, vec3(0.3, 0.59, 0.11));
     lamps *= mix(vec3(1.0), min(c / max(grey, 1.0), vec3(2.0)), 0.7 * smoothstep(2.0, 16.0, grey));
     const vec3 before = c;
-    const vec2 painted_come = unpackUnorm2x16(d.light);
     // (a place painted dark is lit, but only so far: a dark corner is meant to be one)
     lamps *= dim;
     const float most = 26.0 + 1.8 * grey, much = max(max(lamps.r, lamps.g), max(lamps.b, 1e-3));
     lamps *= most * (1.0 - exp(-much / most)) / much;
-    c = c * painted_come.x + lamps;
+    c = c * there.a + lamps;
     // (brighter than the texture is itself, by degrees: nothing is burnt out beside a lamp)
     const vec3 over = max(c - 100.0, vec3(0.0));
-    return mix(before, min(c, vec3(100.0)) + 95.0 * (1.0 - exp(-over / 95.0)), painted_come.y);
+    c = min(c, vec3(100.0)) + 95.0 * (1.0 - exp(-over / 95.0));
+    // (but a lamp's own glass is as bright as it was)
+    c = max(c, before * smoothstep(painted, 1.0, there.a) * there.a);
+    // (nor is what shines by itself, a small light on a cupboard, turned down with the walls)
+    c = max(c, before * smoothstep(130.0, 200.0, max(max(before.r, before.g), before.b)) * step(painted - 0.004, there.a));
+    return mix(before, c, painted_come.y);
 }
 #endif
 #endif
