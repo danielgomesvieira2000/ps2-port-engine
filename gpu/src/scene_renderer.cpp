@@ -651,7 +651,7 @@ const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const
         to_camera(lamp->place, to, true);
         // (nearer than some steps the light would grow without end on the side towards it)
         to[3] = std::max(away, 60.0f);
-        for (int l = 0; l < 3; ++l) to[4 + l] = lamp->colour[l] * share * 0.75f, to[8 + l] = lamp->colour[l] * share * 0.25f;
+        for (int l = 0; l < 3; ++l) to[4 + l] = lamp->colour[l] * extra.light->own[l] * share * 0.75f, to[8 + l] = lamp->colour[l] * extra.light->own[l] * share * 0.25f;
         if (slot < 3) {
             std::memcpy(f.three.from[slot], to, 12), f.three.reach[slot] = to[3];
             std::memcpy(f.three.angle[slot], to + 4, 12), std::memcpy(f.three.around[slot], to + 8, 12), ++slot;

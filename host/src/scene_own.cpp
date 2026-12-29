@@ -325,6 +325,11 @@ Declined FigureOf(const GsDrawState& s, const float* header, std::size_t quads, 
         std::memcpy(light->angle[k], row(15 + k), 12);
         if (k) std::memcpy(light->around[k], row(18 + k), 12);
     }
+    std::uint32_t kept = 0;
+    std::memcpy(&kept, row(32), 4);
+    if (const float* own = row(native_chars::kOwnColour); !kept && own[3] == 1.0f)
+        if (const float most = std::max({own[0], own[1], own[2]}); most > 0.01f)
+            for (int l = 0; l < 3; ++l) light->own[l] = std::max(own[l], 0.0f) / most;
     draw->first_bone = first;
     extra->light = light, extra->bones = row(native_chars::kRows), extra->bone_rows = rows;
     return Declined::kNo;

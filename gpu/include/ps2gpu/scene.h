@@ -109,6 +109,7 @@ struct FigureLight {
     float from[3][3] = {}, reach[3] = {};
     float angle[3][3] = {};         // each one's colour by the angle...
     float around[3][3] = {};        // ...and whatever the angle (the first's: none)
+    float own[3] = {1, 1, 1};       // the thing's own colour, which is in all of them (its hue: 1 the most) - for the light of a room's lamps
 };
 
 /* What lies flat on the picture - text, a menu, the HUD: triangles in its pixels. */

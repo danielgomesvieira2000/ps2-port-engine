@@ -25,6 +25,7 @@ namespace native_chars {
 #pragma clang fp contract(off)
 
 constexpr int kRows = 44;      // (the header's quadword the matrices' rows start at)
+constexpr int kOwnColour = 33; // (a whole model's, no kept vertices known: the material's colour its lights were taken by; w 1 where it is given)
 
 struct Vertex {
     std::uint32_t stq[3];       // S, T, Q as floats' bits
