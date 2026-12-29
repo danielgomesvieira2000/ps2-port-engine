@@ -272,7 +272,10 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
         Beam b{};
         const bool aimed = lamp.facing[0] != 0 || lamp.facing[1] != 0 || lamp.facing[2] != 0;
         const float down[3] = {0, -1, 0};
-        const float* facing = aimed ? lamp.facing : down;
+        float leant[3] = {lamp.facing[0], lamp.facing[1] - lamp.sinks, lamp.facing[2]};
+        const float long_ = std::sqrt(leant[0] * leant[0] + leant[1] * leant[1] + leant[2] * leant[2]);
+        for (float& f : leant) f /= std::max(long_, 1e-3f);
+        const float* facing = aimed ? leant : down;
         for (int r = 0; r < 3; ++r) {
             b.p[r] = from[r];
             for (int l = 0; l < 3; ++l) b.p[r] += c[r][l] * lamp.place[l], b.p[3 + r] += c[r][l] * facing[l];
