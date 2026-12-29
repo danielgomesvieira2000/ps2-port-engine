@@ -36,6 +36,7 @@
 #include "effects_27.h"
 #include "effects_28.h"
 #include "effects_29.h"
+#include "effects_30.h"
 
 namespace ps2gpu {
 
@@ -93,6 +94,7 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
         {spirv_effects_27, sizeof spirv_effects_27},
         {spirv_effects_28, sizeof spirv_effects_28},
         {spirv_effects_29, sizeof spirv_effects_29},
+        {spirv_effects_30, sizeof spirv_effects_30},
     };
     for (int i = 0; i < kPasses; ++i) {
         if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
@@ -142,6 +144,7 @@ void GsEffects::Forget() {
     }
     sets_.clear();
     DestroyScratch(scene_);
+    for (Scratch& s : wake_) DestroyScratch(s);
     Renew();
 }
 
@@ -516,7 +519,22 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
             const std::uint32_t div = fine ? set.ao_div : 4;
             pass(kFogLight, &small, 16, nullptr, nullptr);              // how light it is, roughly,
             pass(kFogLightBlur, &soft, 16, small.view, nullptr);        // and softly
-            pass(kFog, &fog, div, nullptr, nullptr);
+            gfx::View wake = nullptr;
+            for (std::size_t n = 0; n < wakes_.size(); ++n) {
+                constexpr std::uint32_t kCells = 192;
+                for (Scratch& s : wake_)
+                    if (!s.image) MakeScratch(s, kCells, kCells, cmd);
+                Push stamp = push;
+                stamp.size[0] = stamp.size[1] = std::int32_t(kCells);
+                std::memcpy(stamp.p, wakes_[n].params, sizeof stamp.p);
+                stamp.p[21] = n ? 0.0f : 1.0f;
+                Barrier(cmd);
+                Dispatch(cmd, kFogWake, Descriptors(t, wake_[n & 1].view, wake, nullptr), stamp, kCells, kCells);
+                wake = wake_[n & 1].view;
+            }
+            wakes_.clear();
+            push.size[2] = wake ? 1 : 0;
+            pass(kFog, &fog, div, wake, nullptr);
             pass(kFogApply, nullptr, div, fog.view, soft.view);
             break;
         }

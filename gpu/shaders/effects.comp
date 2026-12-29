@@ -84,6 +84,10 @@ layout(push_constant) uniform Params {
 #define PASS_MOTION_TILE 27
 #define PASS_MOTION_NEAR 28
 #define PASS_SCENE_BLUR 29
+#define PASS_FOG_WAKE 30
+
+// The floor whoever walks through the fog leaves a wake on (PASS_FOG_WAKE): a square of it, over and over.
+#define WAKE_WIDE 2048.0
 
 #include "gs_depth.glsl"
 
@@ -153,7 +157,9 @@ float Patches(vec2 at) {
 // (x how thick it is there, y how light: the thick wisps catch more than what lies between them)
 vec2 FogAt(vec3 world, bool fine) {
     const float h = clamp((world.y - PC(14)) / PC(15), 0.0, 1.0);
-    const vec2 on = world.xz + world.y * vec2(0.8, 0.6), t = vec2(PC(16));
+    // (who walked here: how much is gone, and where what is left was carried from)
+    const vec3 wake = pc.size.z != 0 ? textureLod(src_a, fract(world.xz / WAKE_WIDE), 0.0).rgb : vec3(0.0);
+    const vec2 on = world.xz + world.y * vec2(0.8, 0.6) + wake.gb, t = vec2(PC(16));
     // (what is small is bent by what is large, and drawn out along its way: wisps, not spots)
     const float large = Patches(on / 210.0 + t * vec2(0.045, 0.026));
     const vec2 bent = on + (large - 0.5) * vec2(150.0, -110.0);
@@ -161,7 +167,7 @@ vec2 FogAt(vec3 world, bool fine) {
     if (fine) n = 0.8 * n + 0.2 * Patches(bent * vec2(1.0 / 40.0, 1.0 / 19.0) + t * vec2(0.13, -0.09));
     n = smoothstep(0.24, 0.76, n);
     const float left = clamp(1.0 - h / (0.3 + 0.7 * n), 0.0, 1.0);
-    return vec2(left * left * (0.15 + 1.85 * n), 0.55 + 0.75 * n * (0.5 + 0.5 * h));
+    return vec2(left * left * (0.15 + 1.85 * n) * (1.0 - wake.r), 0.55 + 0.75 * n * (0.5 + 0.5 * h));
 }
 #endif
 
@@ -667,6 +673,22 @@ void main() {
         light = bright / max(sum, 1e-4);
     }
     imageStore(dst, at, vec4(hides, zh, z - zh, light * hides));
+
+#elif PASS == PASS_FOG_WAKE
+    // Up to five places someone walked through (p: x, z, how much is gone, how far the rest is carried round), over those src_a has
+    // (p21 not 0: the first) (dst: r how much of the fog is gone, gb where what is there comes from).
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    const vec2 here = (vec2(at) + 0.5) / vec2(pc.size.xy) * WAKE_WIDE;
+    vec3 all = PC(21) != 0.0 ? vec3(0.0) : texelFetch(src_a, at, 0).rgb;
+    for (int i = 0; i < int(PC(20)); ++i) {
+        vec2 d = here - vec2(PC(4 * i), PC(4 * i + 1));
+        d -= WAKE_WIDE * round(d / WAKE_WIDE);
+        const float gone = PC(4 * i + 2), wide = mix(62.0, 30.0, gone), q = dot(d, d) / (wide * wide);
+        if (q > 9.0) continue;
+        all.r = 1.0 - (1.0 - all.r) * (1.0 - gone * exp(-q));
+        all.gb += vec2(-d.y, d.x) / wide * PC(4 * i + 3) * exp(-0.6 * q);
+    }
+    imageStore(dst, at, vec4(all, 1.0));
 
 #elif PASS == PASS_FOG_APPLY
     // The layer over the picture: nine of its pixels around (four at a quarter) by how near their distance is, in the light there is around.

@@ -2441,6 +2441,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
         return;
     }
     if (e.id == GsEffectId::kFlares && e.params[21] >= 0.0f) return effects_.Flare(e);
+    if (e.id == GsEffectId::kFogWake) return effects_.Wake(e);
     if (e.id == GsEffectId::kSceneBlur && e.params[0] == 0.0f) {
         if (!scene_) return;
         float up[3];

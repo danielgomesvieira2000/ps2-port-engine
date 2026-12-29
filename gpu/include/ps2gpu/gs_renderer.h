@@ -270,6 +270,10 @@ enum class GsEffectId : std::uint32_t {
                            window; [4..15] a place the camera sees now, to where it was from it in the last picture; [16] how much of the
                            movement counts (0: this picture is only remembered), [17] the most of it, a share of the view's height; [19]
                            whose view (0 to 4), [20] not 0: figures go as one piece, [21] not 0: nothing of the last picture counts */
+    kFogWake = 14,      /* who has walked through the next kGroundFog (nothing is drawn yet): up to five places, [4n..4n+3] each its x and z
+                           on the floor, how much of the fog is gone there (0 to 1) and how far what is left is carried round it (its
+                           sign the way); [20] how many; [21] not 0: the first of them, those before forgotten. None farther from the
+                           camera than 1000 units along x or z */
 };
 struct GsEffect {
     GsEffectId id = GsEffectId::kTint;

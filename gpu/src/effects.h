@@ -39,6 +39,11 @@ public:
         if (e.params[21] < 0.5f) flares_.clear();
         if (flares_.size() < 8) flares_.push_back(e);
     }
+    /* Who walked through the next kGroundFog (GsEffectId::kFogWake). */
+    void Wake(const GsEffect& e) {
+        if (e.params[21] != 0.0f) wakes_.clear();
+        if (wakes_.size() < 12) wakes_.push_back(e);
+    }
     /* `room`: kBeams' lamps. `motion`: kSceneBlur's figures (scene_motion.h), at SceneBlurDiv's size, or null. */
     void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target, const scene::RoomLight* room = nullptr, gfx::View motion = nullptr);
     static std::uint32_t SceneBlurDiv(std::uint32_t w) { return w >= 4u * 640u ? 3u : 2u; }     // (as SetFor)
@@ -79,7 +84,7 @@ private:
     };
     enum Pass { kTint, kAo, kAoBlurX, kAoBlurY, kAoApply, kBlur, kCopy, kBloomDown, kBloomUp, kBloomApply, kGrade,
                 kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kBeam, kBeamApply,
-                kFlareLamp, kFlare, kFlareApply, kMotion, kMotionTile, kMotionNear, kSceneBlur, kPasses };
+                kFlareLamp, kFlare, kFlareApply, kMotion, kMotionTile, kMotionNear, kSceneBlur, kFogWake, kPasses };
     struct Push {
         std::int32_t rect[4];
         std::int32_t size[4];
@@ -106,6 +111,8 @@ private:
     gfx::SetPool pool_ = nullptr;
     gfx::Sampler linear_ = nullptr, nearest_ = nullptr;
     Scratch dummy_;                         // what a pass does not use is bound to
+    std::vector<GsEffect> wakes_;           // (Wake)
+    Scratch wake_[2];                       // ...the floor around the camera with them on it
     Scratch dummy_mask_;                    // ...the stencil's binding, without one (R8_UINT)
     Scratch scene_;                         // the scene's depth (SceneDepth)
     std::uint32_t scene_made_ = 0;
