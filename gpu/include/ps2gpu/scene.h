@@ -158,6 +158,7 @@ struct RoomLight {
     std::uint64_t texels_number = 0;
     float painted = 1.0f;                   // how much of the light the room was painted with is left, on what is in the map
     float figures_painted = 1.0f;           // ...and of a figure's own three lights
+    float come = 1.0f;                      // 0: all still as the game has it; 1: all of this
     struct Lamp {
         float place[3] = {}, colour[3] = {};        // in the world; 1: as bright as a texture is itself, `half` away
         float half = 100.0f, reach = 600.0f;        // it falls off from there; nothing is left at `reach`

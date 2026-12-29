@@ -80,10 +80,12 @@ vec3 Lamps(Draw d, vec3 dim, vec2 at, vec3 c) {
     // (what the place is painted in - a warm corner, a cold one - the lamps' light there has too, by more than half)
     const float grey = dot(c, vec3(0.3, 0.59, 0.11));
     lamps *= mix(vec3(1.0), min(c / max(grey, 1.0), vec3(2.0)), 0.7 * smoothstep(2.0, 16.0, grey));
-    c = c * uintBitsToFloat(d.light) + lamps * dim;
+    const vec3 before = c;
+    const vec2 painted_come = unpackUnorm2x16(d.light);
+    c = c * painted_come.x + lamps * dim;
     // (brighter than the texture is itself, by degrees: nothing is burnt out beside a lamp)
     const vec3 over = max(c - 100.0, vec3(0.0));
-    return min(c, vec3(100.0)) + 95.0 * (1.0 - exp(-over / 95.0));
+    return mix(before, min(c, vec3(100.0)) + 95.0 * (1.0 - exp(-over / 95.0)), painted_come.y);
 }
 #endif
 #endif

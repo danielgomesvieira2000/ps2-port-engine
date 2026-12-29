@@ -611,7 +611,7 @@ const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const
     float rest[3];
     for (int l = 0; l < 3; ++l) {
         const float own = extra.light->angle[0][l];
-        rest[l] = own * room.figures_painted;
+        rest[l] = own * (1.0f + (room.figures_painted - 1.0f) * room.come);
         f.three.angle[0][l] = rest[l], f.three.around[0][l] = 0.0f;
         for (int i = 1; i < 3; ++i) f.three.angle[i][l] = f.three.around[i][l] = 0.0f;
     }
@@ -623,7 +623,8 @@ const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const
     float before = 0.0f, now = 0.0f;
     for (int i = 1; i < 3; ++i) before += grey(extra.light->angle[i]) + grey(extra.light->around[i]);
     for (const Found& one : found) now += one.bright * 128.0f;
-    const float keep = before > 1.0f && room.figures_painted > 0.0f ? std::clamp(1.0f - now / before, 0.0f, 1.0f) * 0.9f : 0.0f;
+    float keep = before > 1.0f && room.figures_painted > 0.0f ? std::clamp(1.0f - now / before, 0.0f, 1.0f) * 0.9f : 0.0f;
+    keep += (1.0f - keep) * (1.0f - room.come);
     int slot = 1;
     for (int i = 1; i < 3 && keep > 0.02f; ++i) {
         if (grey(extra.light->angle[i]) + grey(extra.light->around[i]) < 0.5f) continue;
@@ -741,7 +742,8 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
         static unsigned told = 0;
         if (log && told++ % 20000 == 0) std::fprintf(stderr, "[lamps] a room's mesh: ambient %.2f %.2f %.2f, tint %.2f, light %.2f, colour %.2f, unit %.1f\n", double(draw.thing.ambient[0]), double(draw.thing.ambient[1]), double(draw.thing.ambient[2]), double(draw.thing.tint[0]), double(draw.thing.light[0]), double(draw.thing.colour[0]), double(d.unit[0]));
         d.flags |= 1u << 13;
-        std::memcpy(&d.light, &lamps_->painted, 4);
+        const auto part = [](float f) { return std::uint32_t(std::clamp(f, 0.0f, 1.0f) * 65535.0f + 0.5f); };
+        d.light = part(lamps_->painted) | part(lamps_->come) << 16;
         d.bones = lamps_->slot * scene::RoomLight::kWidth * scene::RoomLight::kMostRows;
     }
     records_.push_back(d);
