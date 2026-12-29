@@ -517,7 +517,34 @@ bool PartsOf(const u32* words, u32 count, bool leave_images, std::vector<Part>* 
                 image = (to >= 0x50 && to <= 0x53) || to == 0x3F;
             }
         }
-        if (made) {
+        if (((low >> 32) & 0x3FFF) == kFrameMagic && flg == 0 && nreg == 1 && FrameNative() && !FrameChecked()) {
+            // (a picture's set-up: what it says, as Direct has it)
+            static thread_local std::vector<u32> state, clear;
+            StateOf(g_setups[number & 1023], &state, &clear);
+            if (!clear.empty()) {
+                parts->push_back({Part::kClear, u32(flats->size()), u32(clear.size()), 0, at});
+                flats->insert(flats->end(), clear.begin(), clear.end());
+            }
+            parts->push_back({Part::kState, u32(flats->size()), u32(state.size()), size, at});
+            flats->insert(flats->end(), state.begin(), state.end());
+            open = false;
+            at += size;
+            continue;
+        }
+        // (registers alone: no corner, no transfer, no pass's; TEXFLUSH says nothing here - by itself it is left, a place marked by it)
+        bool state = !made && flg == 0 && nreg == 1 && regs == 0xE && nloop && !((low >> 46) & 1) && !IsPassTag(low);
+        for (u32 i = 0; i < nloop && state; ++i) {
+            const u32 to = packet[4 + 4 * i + 2] & 0xFF;
+            state = to >= 0x06 && to != 0x0C && to != 0x0D && (to != 0x3F || nloop > 1) && to < 0x50;
+        }
+        if (state) {
+            const u32 first = u32(flats->size());
+            flats->push_back(kPayloadRegisters);
+            for (u32 i = 0; i < nloop; ++i)
+                if ((packet[4 + 4 * i + 2] & 0xFF) != 0x3F) flats->insert(flats->end(), {packet[4 + 4 * i + 2] & 0xFF, packet[4 + 4 * i], packet[4 + 4 * i + 1]});
+            parts->push_back({Part::kState, first, u32(flats->size()) - first, size, at});
+            open = false;
+        } else if (made) {
             parts->push_back({Part::kFlat, u32(flats->size()), made, size, at});
             flats->insert(flats->end(), payload, payload + made);
             open = false;

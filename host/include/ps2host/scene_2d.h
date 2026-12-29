@@ -90,7 +90,7 @@ void OwnWords(const std::uint32_t* words, std::uint32_t count, std::uint32_t fro
    the material, PRIM, its vertices - GsNative's), what lies between them as it is. `flats`: the payloads are put after what it
    holds. `leave_images`: transfers into the GS's memory are left out. False: a packet not whole, nothing made. */
 struct Part {
-    enum Kind : std::uint32_t { kWords, kFlat } kind;
+    enum Kind : std::uint32_t { kWords, kFlat, kState, kClear } kind;   // (in `flats`: kState register writes alone, a kPayloadRegisters payload; kClear a picture's clear, a pass's)
     std::uint32_t at, count;        // in the words given; in `flats`
     std::uint32_t size;             // of the packet's words, both
     std::uint32_t from;             // where they are in the words given
