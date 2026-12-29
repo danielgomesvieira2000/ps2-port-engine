@@ -85,6 +85,7 @@ layout(push_constant) uniform Params {
 #define PASS_MOTION_NEAR 28
 #define PASS_SCENE_BLUR 29
 #define PASS_FOG_WAKE 30
+#define PASS_BEAM_BODIES 31
 
 // The floor whoever walks through the fog leaves a wake on (PASS_FOG_WAKE): a square of it, over and over.
 #define WAKE_WIDE 2048.0
@@ -168,6 +169,17 @@ vec2 FogAt(vec3 world, bool fine) {
     n = smoothstep(0.24, 0.76, n);
     const float left = clamp(1.0 - h / (0.3 + 0.7 * n), 0.0, 1.0);
     return vec2(left * left * (0.15 + 1.85 * n) * (1.0 - wake.r), 0.55 + 0.75 * n * (0.5 + 0.5 * h));
+}
+#endif
+
+#if PASS == PASS_BEAM
+// How near the way from the lamp to a place comes to a body (both lines: from a, b long).
+float Apart(vec3 lamp, vec3 to, vec3 feet, vec3 body) {
+    const vec3 r = lamp - feet;
+    const float a = max(dot(to, to), 1e-3), e = max(dot(body, body), 1e-3), f = dot(body, r), c = dot(to, r), b = dot(to, body);
+    const float s = clamp((b * f - c * e) / max(a * e - b * b, 1e-3), 0.0, 1.0), t = clamp((b * s + f) / e, 0.0, 1.0);
+    const float again = clamp((b * t - c) / a, 0.0, 1.0);
+    return length(r + to * again - body * t);
 }
 #endif
 
@@ -733,6 +745,17 @@ void main() {
     if (root > 0.0) {
         from = max(from, (-qb - sqrt(root)) / qa), to = min(to, (-qb + sqrt(root)) / qa);
         if (to > from) {
+            // (who stands in it, up to four: p18 how many, p19 which of src_b's, 3 bits each)
+            const int many = int(PC(18));
+            const int who = int(PC(19));
+            vec3 feet[4], body[4];
+            for (int k = 0; k < many; ++k) {
+                const int one = (who >> (3 * k)) & 7;
+                feet[k] = texelFetch(src_b, ivec2(2 * one, 0), 0).xyz, body[k] = texelFetch(src_b, ivec2(2 * one + 1, 0), 0).xyz - feet[k];
+                // (the round of it reaches as far over its two ends)
+                const vec3 end = body[k] * min(0.45, 15.0 / max(length(body[k]), 1.0));
+                feet[k] += end, body[k] -= 2.0 * end;
+            }
             const int looks = 10;
             const float step_ = (to - from) / float(looks), first = StillNoise(vec2(at));
             float lit = 0.0;
@@ -741,13 +764,20 @@ void main() {
                 const float away = along0 + along1 * t, edge = PC(12) + away * PC(11);
                 const float off = length(o + d * t) / edge, left = clamp(1.0 - away / PC(10), 0.0, 1.0);
                 const float in_it = clamp(1.0 - off * off, 0.0, 1.0);
-                lit += in_it * in_it * left * sqrt(left) * min(PC(12) / edge * 2.0, 1.0) * smoothstep(0.0, 40.0, t);
+                float past = 1.0;
+                for (int k = 0; k < many; ++k) past *= smoothstep(11.0, 24.0, Apart(lamp, ray * t - lamp, feet[k], body[k]));
+                lit += past * in_it * in_it * left * sqrt(left) * min(PC(12) / edge * 2.0, 1.0) * smoothstep(0.0, 40.0, t);
             }
             // (as much as a beam as wide as this one's middle seen from its side is one)
             sum += vec3(PC(13), PC(14), PC(15)) * lit * step_ * length(ray) / (PC(12) + 0.25 * PC(10) * PC(11));
         }
     }
     imageStore(dst, at, vec4(sum, z));
+
+#elif PASS == PASS_BEAM_BODIES
+    // Up to five places (p, four numbers each) into dst's texels from p20 on; p21 how many.
+    if (at.y > 0 || float(at.x) >= PC(21)) return;
+    imageStore(dst, ivec2(at.x + int(PC(20)), 0), vec4(PC(4 * at.x), PC(4 * at.x + 1), PC(4 * at.x + 2), 1.0));
 
 #elif PASS == PASS_BEAM_APPLY
     // The lit air over the picture, as PASS_FOG_APPLY takes the fog.

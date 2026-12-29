@@ -234,6 +234,8 @@
 #include "d3d_effects_29_dxbc.h"
 #include "effects_30.h"
 #include "d3d_effects_30_dxbc.h"
+#include "effects_31.h"
+#include "d3d_effects_31_dxbc.h"
 #include "figure_motion_vert.h"
 #include "figure_motion_frag.h"
 #include "d3d_figure_motion_vert_dxbc.h"
@@ -911,6 +913,7 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_effects_28, dxbc_d3d_effects_28),
     PS2GPU_SHADER(spirv_effects_29, dxbc_d3d_effects_29),
     PS2GPU_SHADER(spirv_effects_30, dxbc_d3d_effects_30),
+    PS2GPU_SHADER(spirv_effects_31, dxbc_d3d_effects_31),
     PS2GPU_SHADER(spirv_figure_motion_vert, dxbc_d3d_figure_motion_vert),
     PS2GPU_SHADER(spirv_figure_motion_frag, dxbc_d3d_figure_motion_frag),
 };

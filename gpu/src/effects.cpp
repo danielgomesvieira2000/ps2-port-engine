@@ -37,6 +37,7 @@
 #include "effects_28.h"
 #include "effects_29.h"
 #include "effects_30.h"
+#include "effects_31.h"
 
 namespace ps2gpu {
 
@@ -95,6 +96,7 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
         {spirv_effects_28, sizeof spirv_effects_28},
         {spirv_effects_29, sizeof spirv_effects_29},
         {spirv_effects_30, sizeof spirv_effects_30},
+        {spirv_effects_31, sizeof spirv_effects_31},
     };
     for (int i = 0; i < kPasses; ++i) {
         if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
@@ -145,6 +147,7 @@ void GsEffects::Forget() {
     sets_.clear();
     DestroyScratch(scene_);
     for (Scratch& s : wake_) DestroyScratch(s);
+    DestroyScratch(bodies_image_);
     Renew();
 }
 
@@ -267,7 +270,7 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
     std::copy(push.p + 4, push.p + 10, &c[0][0]);
     for (int l = 0; l < 3; ++l) c[2][l] = c[0][(l + 1) % 3] * c[1][(l + 2) % 3] - c[0][(l + 2) % 3] * c[1][(l + 1) % 3];
     const float map[4] = {push.p[13], push.p[14], push.p[15], push.p[16]};
-    struct Beam { float p[13], score; };
+    struct Beam { float p[13], score; int who = 0, many = 0; };
     std::vector<Beam> beams;
     for (const scene::RoomLight::Lamp& lamp : room.lamps) {
         const float bright = std::max({lamp.beam[0], lamp.beam[1], lamp.beam[2]}) * room.come;
@@ -305,11 +308,41 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
     const std::uint32_t div = fine ? set.ao_div : 4;
     std::copy(map, map + 4, push.p);
     push.size[0] = std::int32_t(images[0]->w), push.size[1] = std::int32_t(images[0]->h), push.size[3] = std::int32_t(div);
+    // Who stands in them: up to four a beam, their places told by an image.
+    std::vector<SceneShadows::Body> all = std::move(bodies_);
+    bodies_.clear();
+    if (all.size() > 8) all.resize(8);                                  // (the nearest first)
+    for (SceneShadows::Body& one : all) one.feet[2] = -one.feet[2], one.head[2] = -one.head[2];
+    bool any = false;
+    for (Beam& b : beams)
+        for (std::size_t i = 0; i < all.size() && b.many < 4; ++i) {
+            float at[3], along = 0, off = 0, tall = 0;
+            for (int l = 0; l < 3; ++l) at[l] = (all[i].feet[l] + all[i].head[l]) * 0.5f - b.p[l], along += at[l] * b.p[3 + l], tall = std::max(tall, std::fabs(all[i].head[l] - all[i].feet[l]));
+            for (int l = 0; l < 3; ++l) off += (at[l] - b.p[3 + l] * along) * (at[l] - b.p[3 + l] * along);
+            if (along < -tall || along > b.p[6] + tall || std::sqrt(off) > b.p[8] + b.p[7] * std::max(along + tall * 0.5f, 0.0f) + tall * 0.5f + 25.0f) continue;
+            b.who |= int(i) << (3 * b.many++), any = true;
+        }
+    if (any) {
+        if (!bodies_image_.image) MakeScratch(bodies_image_, 16, 1, cmd);
+        Push put = push;
+        put.size[0] = 16, put.size[1] = 1;
+        Barrier(cmd);
+        for (std::size_t first = 0; first < all.size() * 2; first += 5) {
+            const std::size_t many = std::min<std::size_t>(5, all.size() * 2 - first);
+            for (std::size_t i = 0; i < many; ++i) {
+                const SceneShadows::Body& one = all[(first + i) / 2];
+                std::copy_n((first + i) & 1 ? one.head : one.feet, 3, put.p + 4 * i), put.p[4 * i + 3] = 0;
+            }
+            put.p[20] = float(first), put.p[21] = float(many);
+            Dispatch(cmd, kBeamBodies, Descriptors(t, bodies_image_.view, nullptr, nullptr), put, 8, 1);
+        }
+    }
     for (std::size_t n = 0; n < beams.size(); ++n) {
+        push.p[18] = float(beams[n].many), push.p[19] = float(beams[n].who);
         std::copy(beams[n].p, beams[n].p + 13, push.p + 4);
         push.p[17] = n ? 1.0f : 0.0f;                                   // (the first: nothing under it)
         Barrier(cmd);
-        Dispatch(cmd, kBeam, Descriptors(t, images[n & 1]->view, n ? images[(n - 1) & 1]->view : nullptr, nullptr), push, images[0]->w, images[0]->h);
+        Dispatch(cmd, kBeam, Descriptors(t, images[n & 1]->view, n ? images[(n - 1) & 1]->view : nullptr, beams[n].many ? bodies_image_.view : nullptr), push, images[0]->w, images[0]->h);
     }
     push.size[0] = std::int32_t(w), push.size[1] = std::int32_t(h);
     Barrier(cmd);

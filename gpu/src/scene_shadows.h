@@ -41,6 +41,10 @@ public:
         Camera camera;
     };
     std::size_t Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const Target& target, const How& how);
+    /* The bodies the last Record found, upright each: its lowest and its highest place, as the camera has them. */
+    struct Body { float feet[3], head[3]; };
+    const std::vector<Body>& bodies() const { return bodies_; }
+    void ForgetBodies() { bodies_.clear(); }
     void Say(const SceneRenderer::Casters& casters, bool depth) const;      // (a log's)
 
 private:
@@ -68,6 +72,7 @@ private:
         float lamp[3];              // ...where that is
     };
     static constexpr float kTimeRound = 4096.0f;
+    std::vector<Body> bodies_;
     float now_ = 0;                 // seconds, going round
     std::vector<Followed> followed_;
     void Follow(const float at[3], int kind, const float lamp[3], float from[3], float* share);

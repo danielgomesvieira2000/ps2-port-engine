@@ -11,6 +11,7 @@
 #include <map>
 #include <vector>
 
+#include "scene_shadows.h"
 #include "gfx.h"
 #include "ps2gpu/gs_renderer.h"
 #include "ps2gpu/scene.h"
@@ -44,6 +45,8 @@ public:
         if (e.params[21] != 0.0f) wakes_.clear();
         if (wakes_.size() < 12) wakes_.push_back(e);
     }
+    /* Who stands in the next kBeams (SceneShadows': only with the shadows of the figures on), or null. */
+    void Bodies(const std::vector<SceneShadows::Body>* bodies) { bodies_ = bodies ? *bodies : std::vector<SceneShadows::Body>{}; }
     /* `room`: kBeams' lamps. `motion`: kSceneBlur's figures (scene_motion.h), at SceneBlurDiv's size, or null. */
     void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target, const scene::RoomLight* room = nullptr, gfx::View motion = nullptr);
     static std::uint32_t SceneBlurDiv(std::uint32_t w) { return w >= 4u * 640u ? 3u : 2u; }     // (as SetFor)
@@ -84,7 +87,7 @@ private:
     };
     enum Pass { kTint, kAo, kAoBlurX, kAoBlurY, kAoApply, kBlur, kCopy, kBloomDown, kBloomUp, kBloomApply, kGrade,
                 kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kBeam, kBeamApply,
-                kFlareLamp, kFlare, kFlareApply, kMotion, kMotionTile, kMotionNear, kSceneBlur, kFogWake, kPasses };
+                kFlareLamp, kFlare, kFlareApply, kMotion, kMotionTile, kMotionNear, kSceneBlur, kFogWake, kBeamBodies, kPasses };
     struct Push {
         std::int32_t rect[4];
         std::int32_t size[4];
@@ -111,6 +114,8 @@ private:
     gfx::SetPool pool_ = nullptr;
     gfx::Sampler linear_ = nullptr, nearest_ = nullptr;
     Scratch dummy_;                         // what a pass does not use is bound to
+    std::vector<SceneShadows::Body> bodies_;
+    Scratch bodies_image_;                  // ...two texels each: feet, head, as ViewPos has them
     std::vector<GsEffect> wakes_;           // (Wake)
     Scratch wake_[2];                       // ...the floor around the camera with them on it
     Scratch dummy_mask_;                    // ...the stencil's binding, without one (R8_UINT)

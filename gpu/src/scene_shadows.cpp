@@ -331,6 +331,17 @@ std::size_t SceneShadows::Record(gfx::Commands* cmd, const SceneRenderer::Caster
             break;
         }
     }
+    bodies_.clear();
+    for (const Figure& f : figures) {
+        if (parts(f) < kBody) continue;
+        const V3 middle = (f.low + f.high) * 0.5f;
+        float floor = 1e30f;
+        for (const std::size_t i : f.meshes) floor = std::min(floor, casters.meshes[i].floor);
+        const float half = Dot(middle, up) - floor;
+        if (!(half > 0.0f) || half > 300.0f) continue;
+        const V3 feet = middle - up * half, head = middle + up * half;
+        bodies_.push_back({{feet.x, feet.y, feet.z}, {head.x, head.y, head.z}});
+    }
     if (figures.empty()) return 0;
     // The camera, from the view all of them were drawn by: x and y in the game's pixels times w, z, w.
     const float (*m)[4] = casters.view.to_picture;

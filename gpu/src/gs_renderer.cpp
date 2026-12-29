@@ -2438,6 +2438,7 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
         float up[3];
         SceneShadows::Camera::From(e.params + 4).Up(up);
         scene_->KeepCasters(true, up), scene_->ForgetCasters(), shadows_asked_ = frame_ + 1;
+        if (scene_shadows_) scene_shadows_->ForgetBodies();
         return;
     }
     if (e.id == GsEffectId::kFlares && e.params[21] >= 0.0f) return effects_.Flare(e);
@@ -2525,6 +2526,10 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, {e.params[0], e.params[1], e.params[3], e.params[13] != 0.0f, SceneShadows::Camera::From(e.params + 4)});
             if (!blur_waits_) scene_->ForgetCasters();
         } else {
+            if (e.id == GsEffectId::kBeams) {
+                effects_.Bodies(scene_shadows_ ? &scene_shadows_->bodies() : nullptr);
+                if (scene_shadows_) scene_shadows_->ForgetBodies();
+            }
             effects_.Record(cmd, e, view, room.get(), motion);
         }
         MemoryBarrier(cmd);                     // (what it wrote, to the draws after: the scene's depth)
