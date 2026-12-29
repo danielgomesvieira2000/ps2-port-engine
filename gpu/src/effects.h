@@ -63,6 +63,8 @@ private:
     /* A view's scratch images, by its size in image pixels. */
     struct Set {
         Scratch full, half_a, half_b;      // half_*: the occlusion's, 1/ao_div of the view
+        Scratch kept;                       // ...and its distances, kept for what is drawn after (kept_now)
+        bool kept_now = false;
         std::uint32_t ao_div = 2;
         std::vector<Scratch> down, up;      // the glow's chain
         bool made = false;

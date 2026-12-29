@@ -112,6 +112,7 @@ void GsEffects::Forget() {
         DestroyScratch(set.full);
         DestroyScratch(set.half_a);
         DestroyScratch(set.half_b);
+        DestroyScratch(set.kept);
         for (Scratch& s : set.down) DestroyScratch(s);
         for (Scratch& s : set.up) DestroyScratch(s);
     }
@@ -134,7 +135,7 @@ void GsEffects::ForgetSize(std::uint32_t w, std::uint32_t h) {
         DestroyScratch(s);
     };
     Set& set = found->second;
-    gone(set.full), gone(set.half_a), gone(set.half_b);
+    gone(set.full), gone(set.half_a), gone(set.half_b), gone(set.kept);
     for (Scratch& s : set.down) gone(s);
     for (Scratch& s : set.up) gone(s);
     sets_.erase(found);
@@ -174,6 +175,7 @@ GsEffects::Set& GsEffects::SetFor(std::uint32_t w, std::uint32_t h, gfx::Command
     const std::uint32_t d = set.ao_div;
     MakeScratch(set.half_a, (w + d - 1) / d, (h + d - 1) / d, cmd);
     MakeScratch(set.half_b, (w + d - 1) / d, (h + d - 1) / d, cmd);
+    MakeScratch(set.kept, (w + d - 1) / d, (h + d - 1) / d, cmd);
     std::uint32_t lw = w, lh = h;
     for (int i = 0; i < kBloomLevels && lw >= 8 && lh >= 8; ++i) {
         lw = (lw + 1) / 2;
@@ -275,9 +277,15 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
             // its samples: the full depth buffer's scattered reads were a
             // fifth of its time at 3x (0.9 ms a picture -> 0.75 in the
             // explosion; the rest its own arithmetic, the sun's 0.17).
-            Dispatch(cmd, kAoDepth, Descriptors(t, set.half_b.view, nullptr, nullptr), push, hw, hh);
+            // (kept, but p15 under 0: that one is for what was drawn since)
+            const bool since = push.p[15] < 0.0f;
+            if (since && !set.kept_now) return;
+            const gfx::View distances = since ? set.half_b.view : set.kept.view;
+            set.kept_now = !since;
             Barrier(cmd);
-            Dispatch(cmd, kAo, Descriptors(t, set.half_a.view, set.half_b.view, nullptr), push, hw, hh);
+            Dispatch(cmd, kAoDepth, Descriptors(t, distances, nullptr, nullptr), push, hw, hh);
+            Barrier(cmd);
+            Dispatch(cmd, kAo, Descriptors(t, set.half_a.view, distances, since ? set.kept.view : nullptr), push, hw, hh);
             Barrier(cmd);
             Dispatch(cmd, kAoBlurX, Descriptors(t, set.half_b.view, set.half_a.view, nullptr), push, hw, hh);
             Barrier(cmd);

@@ -160,7 +160,8 @@ void main() {
     const float div = float(max(pc.size.w, 2));
     const vec2 pixel = vec2(pc.rect.xy) + (vec2(at) + 0.5) * div;   // the target pixel it stands for
     const float z = DepthAt(pixel);
-    if (z > PC(6)) {
+    // (p15 under 0: only what was drawn since the last time, nearer than the distances kept then - src_b)
+    if (z > PC(6) || (PC(15) < 0.0 && z >= dot(texelFetch(src_b, at, 0).rg, vec2(1.0)) - 0.002 * z)) {
         imageStore(dst, at, vec4(1.0, z, 0.0, 0.0));
         return;
     }
@@ -350,9 +351,12 @@ void main() {
         }
     const float ao = sum / weight;
     const vec4 c = LoadTarget(q);
+    // The fog lies between the eye and the corner: its share of the colour stays as it is. (p10 under 0, no sun then:
+    // less its scale a unit; p7-9 its colour, p11 where nothing else is left.)
+    const vec3 fog = PC(10) < 0.0 ? vec3(PC(7), PC(8), PC(9)) * (1.0 - clamp((z - PC(11)) * PC(10), 0.0, 1.0)) : vec3(0.0);
     // p20: 1 the occlusion alone, 2 the distance (p21 white), 3-5 AO's own (above)
     const vec3 shown = PC(20) > 1.5 && PC(20) < 2.5 ? vec3(fract(z / PC(21)), min(z / PC(21), 1.0), 0.0)
-                     : PC(20) > 0.5 ? vec3(ao) * 0.5 : c.rgb * ao;
+                     : PC(20) > 0.5 ? vec3(ao) * 0.5 : c.rgb * ao + (1.0 - ao) * min(fog, c.rgb);
     StoreTarget(q, vec4(shown, c.a));
 
 #elif PASS == PASS_BLUR
