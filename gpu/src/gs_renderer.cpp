@@ -2438,6 +2438,11 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
         return;
     }
     Flush();                                    // the draws before it, recorded
+    if (e.id == GsEffectId::kLamps) {
+        if (scene_) scene_->SetLamps(e.params[0] > 0.0f ? scene::FindRoomLight(std::uint32_t(e.params[0])) : nullptr, e.params + 4);
+        drawn_ = DrawState{};
+        return;
+    }
     // (MSAA: the effect writes the image - its twin filled again from it)
     auto target = targets_.find(Key{e.fbp, e.fbw, e.psm});
     if (target == targets_.end() || !target->second.image) return;

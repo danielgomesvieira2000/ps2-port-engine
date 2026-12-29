@@ -253,6 +253,8 @@ enum class GsEffectId : std::uint32_t {
     kShadows = 8,       /* the shadows of the figures the own renderer drew (src/scene_shadows.h): params[0] their strength; params[2]
                            not 0: none yet, the scene whose figures they are begins; params[3] the
                            time, seconds going round at 4096 (0: the real one) */
+    kLamps = 9,         /* what is drawn from here on stands in the light of scene::RoomLight number params[0] (0: no more);
+                           params[4] to [12] the camera, as kShadows has it */
 };
 struct GsEffect {
     GsEffectId id = GsEffectId::kTint;

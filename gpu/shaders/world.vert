@@ -11,6 +11,7 @@ layout(location = 2) in vec4 weights_in;
 layout(location = 5) in uint bones_in;          // four bytes
 #else
 layout(location = 2) in vec4 colour_in;
+layout(location = 5) in uint light_in;          // two halves: where in the light map, 64ths of a texel
 #endif
 layout(location = 3) in vec2 uv_in;
 layout(location = 4) in uint draw_in;           // (an instance's: which of `draws`)
@@ -28,6 +29,9 @@ layout(location = 3) out vec3 place;
 layout(location = 4) out vec4 normal;           // w: its length
 layout(location = 5) out vec3 colour;
 layout(location = 6) flat out uint draw;
+#ifndef FIGURE
+layout(location = 7) out vec2 light_at;
+#endif
 
 void main() {
     const Draw d = draws[draw_in];
@@ -85,4 +89,7 @@ void main() {
     normal = vec4(turned, length(turned));
     colour = c.rgb;
     draw = draw_in;
+#ifndef FIGURE
+    light_at = vec2(light_in & 65535u, light_in >> 16) / 64.0;
+#endif
 }

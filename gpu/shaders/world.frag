@@ -4,6 +4,7 @@
 // The own renderer: a room's or a prop's pixel. Built with HOLES (some alphas
 // are not drawn), DETAIL (a texture pack's normals and shine) and NO_CLIP
 // (a device without clip distances: cut at the near plane here).
+#define LIGHT_MAP
 #include "world.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D image;
@@ -18,6 +19,9 @@ layout(location = 3) in vec3 place;
 layout(location = 4) in vec4 normal;
 layout(location = 5) in vec3 colour;
 layout(location = 6) flat in uint draw;
+#ifndef FIGURE
+layout(location = 7) in vec2 light_at;
+#endif
 
 layout(location = 0) out vec4 result;
 
@@ -88,7 +92,8 @@ vec3 Lit(Thing t, uint light, uint flags) {
         // wide one nearer the tips.
         const vec3 strand = ty * inversesqrt(max(dot(ty, ty), 1e-30));
         const vec3 upper = normalize(strand + bent * 0.10), lower = normalize(strand - bent * 0.12);
-        for (uint i = 0u; i < 3u; ++i) {
+        const uint lights = uint(rows[light + 1u].w);
+        for (uint i = 0u; i < lights; ++i) {
             const vec4 from = rows[light + i * 3u];
             vec3 l = from.xyz;
             float fall = 1.0;
@@ -140,6 +145,9 @@ void main() {
 #endif
     const vec4 at_vertices = round(t.light_place.w < 0.0 ? shade * gl_FragCoord.w : shade);
     vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t, d.light, d.flags) : at_vertices.rgb, at_vertices.a);
+#ifndef FIGURE
+    if ((d.flags & kInLightMap) != 0u) c.rgb = Lamps(d, t.tint.rgb, light_at, c.rgb);
+#endif
     if ((d.flags & kTextured) != 0u) {
         const vec4 texel = Texel(d);
         c.rgb = min(Whole(texel.rgb * c.rgb / 128.0), vec3(255.0));

@@ -118,6 +118,9 @@ constexpr std::uint32_t kPayloadClipped = 0x200000;
 constexpr std::uint32_t kPayloadCasts = 0x10;
 constexpr std::uint32_t kPayloadCastsAt = 5 + 124;
 constexpr std::uint32_t kClippedIndex = 1u << 22, kClippedCorners = 21;
+/* A room's mesh with a place in its room's light map (ps2gpu::scene::RoomLight): this in the last word of its first (empty) vertex, and in
+   every other vertex's last word where it is, scene::Vertex::light's two numbers. */
+constexpr std::uint32_t kInLightMap = 0x4C495445u;
 /* A draw of either the renderer cannot make so (gpu_bridge.cpp's declined): the payloads the port would have sent, their
    triangles chosen on the CPU - `quads` the mesh's vertices - each given to `send`. The GS's thread. */
 using JudgedOnCpu = void (*)(const std::uint32_t* words, std::uint32_t count, const std::vector<std::uint32_t>& quads,

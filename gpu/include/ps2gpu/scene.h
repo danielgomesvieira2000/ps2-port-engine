@@ -10,7 +10,10 @@
  * nearer it is.
  */
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace ps2gpu {
 namespace scene {
@@ -21,8 +24,9 @@ struct Vertex {
     float normal[3];
     std::uint8_t colour[4];         // (its light's input, times Draw::colour_unit and alpha_unit)
     float uv[2];
+    std::uint16_t light[2] = {};    // where in its room's light map (RoomLight) it is, in 64ths of a texel; both 0: it is not in it
 };
-static_assert(sizeof(Vertex) == 36);
+static_assert(sizeof(Vertex) == 40);
 
 /* A figure's: one that moves by its bones. */
 struct FigureVertex {
@@ -141,6 +145,45 @@ struct Draw {
     Thing thing;
     Material material;
 };
+
+/* The light of a room's lamps, worked out by the game's side ahead of the drawing: on the room's own surfaces a map of it
+   (Vertex::light), on figures the lamps that reach them. A new one for every change, named by its number. */
+struct RoomLight {
+    static constexpr std::uint32_t kWidth = 1024, kMostRows = 1024, kSlots = 4;
+    std::uint32_t number = 0;               // not 0, below 2^24
+    std::uint32_t slot = 0;                 // rooms seen in one picture (a split screen's) have one each
+    /* The map: kWidth texels a row; red, green and blue in 11, 11 and 10 bits, each the square root of a quarter of what it is
+       (4 the most; 1 is the texture's own colour). The same `texels_number`, the same texels. */
+    std::shared_ptr<const std::vector<std::uint32_t>> texels;
+    std::uint64_t texels_number = 0;
+    float painted = 1.0f;                   // how much of the light the room was painted with is left, on what is in the map
+    float figures_painted = 1.0f;           // ...and of a figure's own three lights
+    struct Lamp {
+        float place[3] = {}, colour[3] = {};        // in the world; 1: as bright as a texture is itself, `half` away
+        float half = 100.0f, reach = 600.0f;        // it falls off from there; nothing is left at `reach`
+        float facing[3] = {};                       // all 0: to all sides
+        int column = -1;                            // of `seen`; -1: seen from everywhere
+    };
+    std::vector<Lamp> lamps;
+    /* How much of each lamp is seen from places all over the room: a byte a lamp at each point of a grid. */
+    struct Grid {
+        float low[3] = {}, step = 1.0f;
+        std::uint32_t count[3] = {}, columns = 0;
+        std::vector<std::uint8_t> seen;
+    };
+    std::shared_ptr<const Grid> grid;
+    float grid_from[3] = {};                // what is to be added to a place drawn for its place in the grid
+    /* What is left of a lamp's light so far from it. */
+    static float Falls(float away, float half, float reach) {
+        if (away >= reach) return 0.0f;
+        const float x = away / half, y = away / reach, z = 1.0f - y * y * y * y;
+        return 2.0f / (1.0f + x * x) * z * z;
+    }
+    float Seen(const Lamp& lamp, const float place[3]) const;
+};
+/* Known from now on (GsEffectId::kLamps names it); the last some hundred are kept. Any thread. */
+void PutRoomLight(std::shared_ptr<const RoomLight> light);
+std::shared_ptr<const RoomLight> FindRoomLight(std::uint32_t number);
 
 /* Why a draw was not taken (the renderer beside it draws it): counted. */
 enum class Declined : std::uint8_t { kNo, kMesh, kTarget, kBlend, kChannels, kImage, kFilter, kTest, kThing, kBones, kCount };

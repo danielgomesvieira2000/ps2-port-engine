@@ -26,6 +26,7 @@ struct Draw {
 };
 const uint kTextured = 1u, kFogged = 2u, kFilterShift = 2u, kStepped = 128u;   // (the filter: 3 bits; 32, 64 held at the edge; 8-12 the looks at most)
 const uint kKept = 1u << 13, kFiner = 1u << 14, kFives = 1u << 15;  // a flat piece's: it reads no further than it says; its image is a finer one
+const uint kInLightMap = 1u << 13;                 // a room's: the lamps' light on it is in the map (Lamps, below)
 const uint kSkin = 1u << 13, kHair = 1u << 14;     // DETAIL's, on a figure: what its surface is
 const uint kFilterGame = 0u, kFilterNearest = 1u, kFilterBilinear = 2u, kFilterTaps = 4u;
 
@@ -39,11 +40,13 @@ layout(set = 2, binding = 0, std430) readonly buffer Things { Thing things[]; };
 layout(set = 2, binding = 1, std430) readonly buffer Draws { Draw draws[]; };
 #ifdef FIGURE
 // Three rows a light - where it is from and its reach, its colour by the angle, its colour whatever the angle - and the bones'.
+// How many lights: the first one's second row's w. The first is from a direction, all others from places.
 layout(set = 2, binding = 2, std430) readonly buffer Rows { vec4 rows[]; };
 
 vec3 LightOnFigure(Thing t, uint first, vec3 place, vec3 normal) {
     vec3 c = t.ambient.rgb;
-    for (uint i = 0u; i < 3u; ++i) {
+    const uint lights = uint(rows[first + 1u].w);
+    for (uint i = 0u; i < lights; ++i) {
         const vec4 from = rows[first + i * 3u];
         vec3 l = from.xyz;
         float fall = 1.0;
@@ -56,6 +59,32 @@ vec3 LightOnFigure(Thing t, uint first, vec3 place, vec3 normal) {
     }
     return clamp(Whole(min(c, vec3(128.0)) * t.tint.rgb), 0.0, 255.0);
 }
+#endif
+
+#ifndef FIGURE
+#ifdef LIGHT_MAP
+// The rooms' light maps, a slot of 1024 x 1024 after the other (ps2gpu::scene::RoomLight).
+layout(set = 2, binding = 3, std430) readonly buffer Lights { uint lights_of[]; };
+vec3 LampTexel(uint base, ivec2 at) {
+    const uint w = lights_of[base + uint(clamp(at.y, 0, 1023)) * 1024u + uint(clamp(at.x, 0, 1023))];
+    const vec3 root = vec3(w & 2047u, (w >> 11) & 2047u, w >> 22) / vec3(2047.0, 2047.0, 1023.0);
+    return root * root * 4.0;
+}
+// What the painted light `c` (0 to 255, 128 the texture's own colour) is with the lamps' on it.
+vec3 Lamps(Draw d, vec3 tint, vec2 at, vec3 c) {
+    const vec2 p = at - 0.5, f = fract(p);
+    const ivec2 i = ivec2(floor(p));
+    vec3 lamps = mix(mix(LampTexel(d.bones, i), LampTexel(d.bones, i + ivec2(1, 0)), f.x),
+                           mix(LampTexel(d.bones, i + ivec2(0, 1)), LampTexel(d.bones, i + ivec2(1, 1)), f.x), f.y);
+    // (what the place is painted in - a warm corner, a cold one - the lamps' light there has too, by more than half)
+    const float grey = dot(c, vec3(0.3, 0.59, 0.11));
+    lamps *= mix(vec3(1.0), min(c / max(grey, 1.0), vec3(2.0)), 0.7 * smoothstep(2.0, 16.0, grey));
+    c = c * uintBitsToFloat(d.light) + lamps * 128.0 * tint;
+    // (brighter than the texture is itself, by degrees: nothing is burnt out beside a lamp)
+    const vec3 over = max(c - 100.0, vec3(0.0));
+    return min(c, vec3(100.0)) + 95.0 * (1.0 - exp(-over / 95.0));
+}
+#endif
 #endif
 
 // The light on a place: 0 to 255, 128 the texture's own colour.

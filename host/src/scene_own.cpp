@@ -1,6 +1,7 @@
 #include "scene_own.h"
 
 #include "ps2host/native_chars.h"
+#include "ps2host/scene_draw.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,7 @@ using ps2gpu::BlendAlpha;
 using ps2gpu::BlendColour;
 using ps2gpu::GsDrawState;
 using namespace ps2gpu::scene;
+using scene::kInLightMap;
 
 bool Asked(Part part) {
     static const std::uint32_t parts = [] {
@@ -72,6 +74,9 @@ bool MeshOf(const std::uint32_t* quads, std::size_t quad_count, const std::uint3
     for (std::size_t i = 0; i < index_count; ++i)
         if (indices[i] < 2 || indices[i] >= n) return no("a triangle", indices[i], float(n));
     if (!index_count) return false;
+    if (quads[15] == kInLightMap)
+        for (std::size_t i = 2; i < n; ++i)
+            (*vertices)[i].light[0] = std::uint16_t(quads[i * 16 + 15]), (*vertices)[i].light[1] = std::uint16_t(quads[i * 16 + 15] >> 16);
     facts->most_alpha = most, facts->vertices = std::uint32_t(n);
     return true;
 }

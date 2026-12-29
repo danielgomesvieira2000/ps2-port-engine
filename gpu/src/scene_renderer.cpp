@@ -38,6 +38,37 @@ std::atomic<bool> g_scene_broken{false};
 bool SceneBroken() { return g_scene_broken.load(std::memory_order_relaxed); }
 
 namespace scene {
+namespace {
+std::mutex g_room_lights_lock;
+std::deque<std::shared_ptr<const RoomLight>> g_room_lights;
+}  // namespace
+void PutRoomLight(std::shared_ptr<const RoomLight> light) {
+    std::lock_guard<std::mutex> hold(g_room_lights_lock);
+    g_room_lights.push_back(std::move(light));
+    if (g_room_lights.size() > 128) g_room_lights.pop_front();
+}
+std::shared_ptr<const RoomLight> FindRoomLight(std::uint32_t number) {
+    std::lock_guard<std::mutex> hold(g_room_lights_lock);
+    for (std::size_t i = g_room_lights.size(); i-- > 0;)
+        if (g_room_lights[i]->number == number) return g_room_lights[i];
+    return nullptr;
+}
+float RoomLight::Seen(const Lamp& lamp, const float place[3]) const {
+    if (lamp.column < 0 || !grid || !grid->columns || std::uint32_t(lamp.column) >= grid->columns) return 1.0f;
+    std::uint32_t at[3], next[3];
+    float part[3];
+    for (int l = 0; l < 3; ++l) {
+        const float x = std::clamp((place[l] + grid_from[l] - grid->low[l]) / grid->step, 0.0f, float(grid->count[l] - 1));
+        at[l] = std::min(std::uint32_t(x), grid->count[l] - 1), next[l] = std::min(at[l] + 1, grid->count[l] - 1), part[l] = x - float(at[l]);
+    }
+    float sum = 0.0f;
+    for (int c = 0; c < 8; ++c) {
+        const std::uint32_t x = c & 1 ? next[0] : at[0], y = c & 2 ? next[1] : at[1], z = c & 4 ? next[2] : at[2];
+        const float by = (c & 1 ? part[0] : 1 - part[0]) * (c & 2 ? part[1] : 1 - part[1]) * (c & 4 ? part[2] : 1 - part[2]);
+        if (by > 0) sum += by * float(grid->seen[((std::size_t(z) * grid->count[1] + y) * grid->count[0] + x) * grid->columns + std::size_t(lamp.column)]);
+    }
+    return sum / 255.0f;
+}
 const char* WhyDeclined(Declined why) {
     static const char* const kNames[] = {"drawn", "its mesh", "its target", "its blend", "channels kept", "its image", "its filter",
                                          "its alpha test", "its place", "its bones"};
@@ -128,12 +159,15 @@ bool SceneRenderer::Init(gfx::PipelineCache cache, gfx::Set blank) {
     if (!flat_vertex_ || !flat_pixel_[0] || !flat_pixel_[1] || !under_[0] || !under_[1] || !soft_) return false;
     if (!figure_vertex_ || !figure_pixel_[0] || !figure_pixel_[1] || !figure_pixel_[2] || !figure_pixel_[3]) return false;
     if (!vertex_ || !pixel_[0] || !pixel_[1] || !pixel_[2] || !pixel_[3]) return false;
-    const gfx::SetLayoutEntry entries[3] = {
+    const gfx::SetLayoutEntry entries[4] = {
         {0, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage},
         {1, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage},
-        {2, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage}};
-    records_layout_ = g_.MakeSetLayout(entries, 3);
-    const gfx::SetPoolSize size{gfx::Binding::kStorageBuffer, 3 * 256};
+        {2, gfx::Binding::kStorageBuffer, gfx::kVertexStage | gfx::kFragmentStage},
+        {3, gfx::Binding::kStorageBuffer, gfx::kFragmentStage}};
+    records_layout_ = g_.MakeSetLayout(entries, 4);
+    lights_ = g_.MakeBuffer(256, gfx::kUseStorage | gfx::kUseCopyTo, gfx::Memory::kGpu);
+    if (!lights_) return false;
+    const gfx::SetPoolSize size{gfx::Binding::kStorageBuffer, 4 * 256};
     pool_ = g_.MakeSetPool(256, &size, 1, false);
     const gfx::SetLayout layouts[3] = {images_, images_, records_layout_};
     layout_ = g_.MakePipelineLayout(layouts, 3, nullptr, 0);
@@ -159,6 +193,7 @@ SceneRenderer::~SceneRenderer() {
     for (Ring& ring : rings_)
         for (Chunk& c : ring.chunks) g_.Destroy(c.flats), g_.Destroy(c.things), g_.Destroy(c.draws), g_.Destroy(c.rows), g_.Destroy(c.lists);
     g_.Destroy(numbers_);
+    g_.Destroy(lights_);
     g_.Destroy(pool_);
     g_.Destroy(layout_);
     g_.Destroy(records_layout_);
@@ -177,11 +212,12 @@ SceneRenderer::~SceneRenderer() {
 gfx::Pipeline SceneRenderer::Make(std::uint32_t key, std::uint32_t samples) {
     const bool figure = (key & kFigure) != 0, flat = (key & kFlat) != 0;
     const gfx::VertexBuffer buffers[2] = {{0, std::uint32_t(flat ? sizeof(scene::FlatVertex) : figure ? sizeof(scene::FigureVertex) : sizeof(scene::Vertex))}, {1, 4, true}};
-    const gfx::VertexField fields[5] = {{0, 0, gfx::Format::kRgb32Float, 0},
+    const gfx::VertexField fields[6] = {{0, 0, gfx::Format::kRgb32Float, 0},
                                         {1, 0, gfx::Format::kRgb32Float, 12},
                                         {2, 0, gfx::Format::kRgba8, 24},
                                         {3, 0, gfx::Format::kRg32Float, 28},
-                                        {4, 1, gfx::Format::kR32Uint, 0}};
+                                        {4, 1, gfx::Format::kR32Uint, 0},
+                                        {5, 0, gfx::Format::kR32Uint, 36}};
     const gfx::VertexField figure_fields[6] = {{0, 0, gfx::Format::kRgb32Float, 0},
                                                {1, 0, gfx::Format::kRgb32Float, 12},
                                                {2, 0, gfx::Format::kRgba32Float, 32},
@@ -198,7 +234,7 @@ gfx::Pipeline SceneRenderer::Make(std::uint32_t key, std::uint32_t samples) {
     d.fragment = (figure ? figure_pixel_ : pixel_)[(key & kHoles ? 1 : 0) | (key & kDetail ? 2 : 0)];
     d.layout = layout_;
     d.vertex_buffers = buffers, d.vertex_buffer_count = 2;
-    d.vertex_fields = figure ? figure_fields : fields, d.vertex_field_count = figure ? 6 : 5;
+    d.vertex_fields = figure ? figure_fields : fields, d.vertex_field_count = 6;
     if (flat) d.vertex = flat_vertex_, d.fragment = flat_pixel_[key & kHoles ? 1 : 0], d.vertex_fields = flat_fields, d.vertex_field_count = 5;
     if (key & kUnder) d.fragment = under_[flat ? 1 : 0];
     if (key & kSoft) d.fragment = soft_;
@@ -336,6 +372,7 @@ void SceneRenderer::UploadMesh(std::uint64_t key, const scene::Vertex* vertices,
     if (!fresh || held == meshes_.end()) return;
     float* const box = held->second.box;
     for (int l = 0; l < 3; ++l) box[l] = 1e30f, box[3 + l] = -1e30f;
+    held->second.in_light_map = vertices[indices[0]].light[0] != 0 || vertices[indices[0]].light[1] != 0;
     for (std::size_t i = 0; i < index_count; ++i)
         for (int l = 0; l < 3; ++l) {
             const float v = vertices[indices[i]].place[l];
@@ -385,7 +422,7 @@ void SceneRenderer::AddCaster(const Mesh& mesh, const scene::Draw& draw, const s
     if (casters_.meshes.empty()) casters_.view = draw.thing, casters_.picture[0] = width, casters_.picture[1] = height;
     Caster c;
     c.buffer = mesh.block->buffer, c.base = mesh.base, c.first = mesh.first, c.count = mesh.count;
-    c.light = *extra.light, c.first_bone = draw.first_bone, c.rows = extra.bone_rows;
+    c.light = lamps_ ? LampsOn(mesh, draw, extra).three : *extra.light, c.first_bone = draw.first_bone, c.rows = extra.bone_rows;
     std::memcpy(c.ambient, draw.thing.ambient, sizeof c.ambient);
     c.solid = draw.material.blend == scene::Blend::kAlpha ? std::min(draw.thing.tint[3] / 128.0f, 1.0f) : 1.0f;
     const std::size_t floats = std::size_t(extra.bone_rows) * 4;
@@ -474,13 +511,146 @@ void SceneRenderer::AddCasterThing(const Mesh& mesh, const scene::Draw& draw) {
     c.casts = std::min(draw.casts, 1.0f);
     casters_.things.push_back(c);
 }
+
+// ------------------------------------------------------------------ lamps
+
+void SceneRenderer::SetLamps(std::shared_ptr<const scene::RoomLight> light, const float* nine) {
+    figure_lamps_.clear();
+    lamps_ = std::move(light);
+    if (!lamps_) return;
+    float (&c)[4][3] = lamps_camera_;
+    std::copy(nine, nine + 3, c[0]), std::copy(nine + 3, nine + 6, c[1]), std::copy(nine + 6, nine + 9, c[3]);
+    for (int l = 0; l < 3; ++l) c[2][l] = c[0][(l + 1) % 3] * c[1][(l + 2) % 3] - c[0][(l + 2) % 3] * c[1][(l + 1) % 3];
+    if (!lamps_->texels || lamps_->texels->empty() || lamps_->slot >= scene::RoomLight::kSlots) return;
+    constexpr std::uint64_t kSlot = std::uint64_t(scene::RoomLight::kWidth) * scene::RoomLight::kMostRows * 4;
+    if (!lights_whole_) {
+        // (the first one ever: the buffer they are all in, in place of a few bytes)
+        g_.Submit("lamps");
+        g_.WaitIdle();
+        const gfx::Buffer whole = g_.MakeBuffer(kSlot * scene::RoomLight::kSlots, gfx::kUseStorage | gfx::kUseCopyTo, gfx::Memory::kGpu);
+        lights_whole_ = true;
+        if (!whole) std::fprintf(stderr, "[ps2gpu] no memory for the rooms' light maps\n");
+        else {
+            g_.Destroy(lights_);
+            lights_ = whole;
+            for (Ring& ring : rings_)
+                for (Chunk& chunk : ring.chunks) {
+                    const gfx::SetWrite write = gfx::SetWrite::Data(3, lights_);
+                    g_.WriteSet(chunk.set, &write, 1);
+                }
+            lights_ready_ = true;
+        }
+    }
+    if (!lights_ready_) return void(lamps_ = nullptr);
+    std::uint64_t& held = lights_held_[lamps_->slot];
+    if (held == lamps_->texels_number) return;
+    const std::uint64_t bytes = std::min<std::uint64_t>(lamps_->texels->size() * 4, kSlot);
+    void* mapped = nullptr;
+    const gfx::Buffer from = g_.MakeBuffer(bytes, gfx::kUseCopyFrom, gfx::Memory::kHost, &mapped);
+    if (!from || !mapped) return g_.Destroy(from), void(lamps_ = nullptr);
+    held = lamps_->texels_number;
+    std::memcpy(mapped, lamps_->texels->data(), std::size_t(bytes));
+    g_.HostWrote(from, 0, bytes);
+    g_.Record([&](gfx::Commands* cmd) {
+        cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kAll);
+        cmd->CopyBuffer(from, 0, lights_, lamps_->slot * kSlot, bytes);
+        cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kAll);
+    });
+    g_.AfterSubmit([this, from] { g_.Destroy(from); });
+}
+
+const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra) {
+    // Where it is: the middle of what its bones move.
+    float middle[3] = {}, parts = 0.0f;
+    for (const auto& [bone, ball] : mesh.parts) {
+        if (bone < draw.first_bone || bone - draw.first_bone + 4 > extra.bone_rows) continue;
+        const float* row = extra.bones + std::size_t(bone - draw.first_bone) * 4;
+        for (int l = 0; l < 3; ++l) middle[l] += row[l] * ball[0] + row[4 + l] * ball[1] + row[8 + l] * ball[2] + row[12 + l];
+        parts += 1.0f;
+    }
+    for (float& m : middle) m /= std::max(parts, 1.0f);
+    // (all the parts of one figure in the same light: no seam between a sleeve and its hand)
+    for (const FigureLamps& f : figure_lamps_) {
+        const float x = f.middle[0] - middle[0], y = f.middle[1] - middle[1], z = f.middle[2] - middle[2];
+        if (x * x + y * y + z * z < 130.0f * 130.0f && !std::memcmp(&f.own, extra.light, sizeof f.own) && !std::memcmp(f.ambient, draw.thing.ambient, sizeof f.ambient)) return f;
+    }
+    const scene::RoomLight& room = *lamps_;
+    const auto& c = lamps_camera_;
+    const auto to_camera = [&](const float* v, float* to, bool place) {
+        for (int r = 0; r < 3; ++r) to[r] = v[0] * c[r][0] + v[1] * c[r][1] + v[2] * c[r][2] + (place ? c[3][r] : 0.0f);
+    };
+    FigureLamps f;
+    f.own = *extra.light;
+    std::copy(middle, middle + 3, f.middle), std::memcpy(f.ambient, draw.thing.ambient, sizeof f.ambient);
+    float world[3];
+    for (int l = 0; l < 3; ++l) {
+        world[l] = 0.0f;
+        for (int r = 0; r < 3; ++r) world[l] += (middle[r] - c[3][r]) * c[r][l];
+    }
+    struct Found { const scene::RoomLight::Lamp* lamp; float bright, by, away; };
+    std::vector<Found> found;
+    for (const scene::RoomLight::Lamp& lamp : room.lamps) {
+        float way[3], away = 0.0f, toward = 0.0f;
+        for (int l = 0; l < 3; ++l) way[l] = world[l] - lamp.place[l], away += way[l] * way[l];
+        away = std::sqrt(away);
+        float by = scene::RoomLight::Falls(away, lamp.half, lamp.reach);
+        if (by <= 0.0f) continue;
+        for (int l = 0; l < 3; ++l) toward += way[l] * lamp.facing[l];
+        if (lamp.facing[0] != 0 || lamp.facing[1] != 0 || lamp.facing[2] != 0) by *= std::clamp(0.35f + 0.65f * toward / std::max(away, 1.0f), 0.0f, 1.0f);
+        by *= room.Seen(lamp, world);
+        const float bright = by * (0.3f * lamp.colour[0] + 0.59f * lamp.colour[1] + 0.11f * lamp.colour[2]);
+        if (bright > 0.004f) found.push_back({&lamp, bright, by, away});
+    }
+    std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.bright > b.bright; });
+    // (one more than there is room for goes by degrees: what the last one has over it)
+    const float left_out = found.size() > kMostLamps ? found[kMostLamps].bright : 0.0f;
+    if (found.size() > kMostLamps) found.resize(kMostLamps);
+    float* to = f.rows;
+    f.three = *extra.light;
+    // The game's own three lights are one here, from where its first comes: what is left of them.
+    float rest[3];
+    for (int l = 0; l < 3; ++l) {
+        const float own = extra.light->angle[0][l];
+        rest[l] = own * room.figures_painted;
+        f.three.angle[0][l] = rest[l], f.three.around[0][l] = 0.0f;
+        for (int i = 1; i < 3; ++i) f.three.angle[i][l] = f.three.around[i][l] = 0.0f;
+    }
+    std::memcpy(to, extra.light->from[0], 12), to[3] = 0.0f;
+    std::memcpy(to + 4, rest, 12);
+    to += 12, f.count = 1;
+    for (std::size_t i = 0; i < found.size(); ++i, to += 12, ++f.count) {
+        const auto& [lamp, bright, by, away] = found[i];
+        const float share = by * (left_out > 0.0f ? std::max(bright - left_out, 0.0f) / bright : 1.0f) * 128.0f;
+        to_camera(lamp->place, to, true);
+        // (nearer than some steps the light would grow without end on the side towards it)
+        to[3] = std::max(away, 60.0f);
+        for (int l = 0; l < 3; ++l) to[4 + l] = lamp->colour[l] * share * 0.75f, to[8 + l] = lamp->colour[l] * share * 0.25f;
+        if (i < 2) {
+            std::memcpy(f.three.from[i + 1], to, 12), f.three.reach[i + 1] = to[3];
+            std::memcpy(f.three.angle[i + 1], to + 4, 12), std::memcpy(f.three.around[i + 1], to + 8, 12);
+        }
+    }
+    static const bool log = std::getenv("PS2HOST_LIGHTS_LOG") != nullptr;
+    static unsigned told = 0;
+    if (log && told++ % 40 == 0) {
+        std::fprintf(stderr, "[lamps] a figure at %.0f %.0f %.0f: ambient %.0f %.0f %.0f, the game's %.0f %.0f %.0f, %.0f %.0f %.0f, %.0f %.0f %.0f;", double(world[0]), double(world[1]), double(world[2]), double(f.ambient[0]), double(f.ambient[1]),
+                     double(f.ambient[2]), double(f.own.angle[0][0]), double(f.own.angle[0][1]), double(f.own.angle[0][2]), double(f.own.angle[1][0]), double(f.own.angle[1][1]), double(f.own.angle[1][2]), double(f.own.angle[2][0]),
+                     double(f.own.angle[2][1]), double(f.own.angle[2][2]));
+        for (const Found& one : found) std::fprintf(stderr, " lamp %td %.2f at %.0f sees %.2f", one.lamp - room.lamps.data(), double(one.bright), double(one.away), double(room.Seen(*one.lamp, world)));
+        std::fprintf(stderr, "\n");
+    }
+    if (figure_lamps_.size() >= 32) figure_lamps_.erase(figure_lamps_.begin());
+    figure_lamps_.push_back(f);
+    return figure_lamps_.back();
+}
+
 // ------------------------------------------------------------------ draws
 
 void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, const Images& images, float picture_width, float picture_height) {
     auto found = meshes_.find(draw.mesh);
     if (found == meshes_.end()) return;
     if (found->second.figure && scene::Reads(draw.material)) return;
-    if (found->second.figure && (!extra.light || !extra.bones || extra.bone_rows + kLightRows > kRows)) return;
+    if (found->second.figure && (!extra.light || !extra.bones || extra.bone_rows + (1 + kMostLamps) * 3 > kRows)) return;
     if (extra.index_count > kIndices) return;
     if (draw.casts > 0.0f && keep_casters_ && !found->second.figure) AddCasterThing(found->second, draw);
     if (draw.unseen) return;
@@ -530,21 +700,29 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     d.image[2] = 1.0f / d.image[0], d.image[3] = 1.0f / d.image[1];
     d.unit[0] = 255.0f * draw.colour_unit, d.unit[1] = 255.0f * draw.alpha_unit;
     if (mesh.figure) {
-        const std::size_t at = rows_.size(), n = (std::size_t(kLightRows) + extra.bone_rows) * 4;
+        const FigureLamps* lamps = lamps_ ? &LampsOn(mesh, draw, extra) : nullptr;
+        const std::uint32_t light_rows = lamps ? lamps->count * 3 : kLightRows;
+        const std::size_t at = rows_.size(), n = (std::size_t(light_rows) + extra.bone_rows) * 4;
         rows_.resize(at + n);
         float* to = rows_.data() + at;
-        for (int i = 0; i < 3; ++i, to += 12) {
+        if (lamps) std::memcpy(to, lamps->rows, std::size_t(light_rows) * 16), to += std::size_t(light_rows) * 4;
+        for (int i = 0; i < 3 && !lamps; ++i, to += 12) {
             std::memcpy(to, extra.light->from[i], 12), to[3] = extra.light->reach[i];
             std::memcpy(to + 4, extra.light->angle[i], 12), to[7] = 0.0f;
             std::memcpy(to + 8, extra.light->around[i], 12), to[11] = 0.0f;
         }
+        rows_[at + 7] = float(light_rows / 3);  // (how many)
         std::memcpy(to, extra.bones, std::size_t(extra.bone_rows) * 16);
         // (a figure's meshes stand by the same bones: once)
         if (at - std::size_t(rows_begin_) * 4 == n && std::memcmp(rows_.data() + std::size_t(rows_begin_) * 4, rows_.data() + at, n * 4) == 0)
             rows_.resize(at);
         else
             rows_begin_ = std::uint32_t(at / 4);
-        d.light = rows_begin_, d.bones = rows_begin_ + kLightRows - draw.first_bone;
+        d.light = rows_begin_, d.bones = rows_begin_ + light_rows - draw.first_bone;
+    } else if (lamps_ && lamps_->texels && mesh.in_light_map && !reads) {
+        d.flags |= 1u << 13;
+        std::memcpy(&d.light, &lamps_->painted, 4);
+        d.bones = lamps_->slot * scene::RoomLight::kWidth * scene::RoomLight::kMostRows;
     }
     records_.push_back(d);
     if (keep_casters_ && mesh.figure) AddCaster(mesh, draw, extra, picture_width, picture_height);
@@ -639,8 +817,8 @@ SceneRenderer::Chunk* SceneRenderer::Room(const Lot& lot, Lot* first) {
         c.things_at = static_cast<std::uint8_t*>(a), c.draws_at = static_cast<std::uint8_t*>(b);
         c.rows_at = static_cast<std::uint8_t*>(r), c.lists_at = static_cast<std::uint8_t*>(l);
         c.flats_at = static_cast<std::uint8_t*>(f);
-        const gfx::SetWrite writes[3] = {gfx::SetWrite::Data(0, c.things), gfx::SetWrite::Data(1, c.draws), gfx::SetWrite::Data(2, c.rows)};
-        g_.WriteSet(c.set, writes, 3);
+        const gfx::SetWrite writes[4] = {gfx::SetWrite::Data(0, c.things), gfx::SetWrite::Data(1, c.draws), gfx::SetWrite::Data(2, c.rows), gfx::SetWrite::Data(3, lights_)};
+        g_.WriteSet(c.set, writes, 4);
         ring.chunks.push_back(c);
         ring.things = ring.draws = ring.rows = ring.indices = ring.flats = 0;
     }

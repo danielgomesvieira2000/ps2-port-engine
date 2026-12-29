@@ -124,7 +124,12 @@ public:
     void ForgetFigures() { casters_.meshes.clear(), casters_.rows.clear(), casters_.balls.clear(); }
     const Casters& casters() const { return casters_; }
 
+    /* The light what is added from here on stands in (null: the game's alone). `nine`: the camera (SceneShadows::Camera). Its map is
+       brought to the GPU outside of a pass: nothing waits to be recorded. */
+    void SetLamps(std::shared_ptr<const scene::RoomLight> light, const float* nine);
+
 private:
+    static constexpr std::uint32_t kMostLamps = 7;
     /* The records, as shaders/world.glsl has them. */
     struct ThingRecord {
         float to_space[4][4], uv_x[4], uv_y[4], ambient[4], light[4], colour[4], tint[4], light_place[4], eye[4], picture[4],
@@ -149,13 +154,28 @@ private:
         std::int32_t base = 0;              // its first vertex
         std::uint32_t first = 0, count = 0; // its indices
         std::uint32_t least_alpha = 0;
-        bool figure = false;
+        bool figure = false, in_light_map = false;
         float box[6] = {};                  // a room's: its corners
         /* A figure's: what of it each bone moves, a ball about it in the mesh's space (its row; x, y, z, how far). */
         std::vector<std::pair<std::uint32_t, std::array<float, 7>>> parts;
     };
     void AddCaster(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra, float width, float height);
     void AddCasterThing(const Mesh& mesh, const scene::Draw& draw);
+    /* A figure's lights where the room's lamps are ours: the game's three, less of them, and the lamps that reach it. */
+    struct FigureLamps {
+        scene::FigureLight own;                 // the game's, as they came
+        float middle[3] = {}, ambient[3] = {};
+        scene::FigureLight three;               // for its shadow: the game's first, the two strongest lamps
+        std::uint32_t count = 0;                // rows of three in `rows`
+        float rows[(1 + kMostLamps) * 12] = {};
+    };
+    const FigureLamps& LampsOn(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra);
+    std::vector<FigureLamps> figure_lamps_;     // the last few figures'
+    std::shared_ptr<const scene::RoomLight> lamps_;
+    float lamps_camera_[4][3] = {};             // across, up, behind; where the world's middle is
+    gfx::Buffer lights_ = nullptr;              // the maps, a slot after the other (or a few bytes, as long as there is none)
+    bool lights_whole_ = false, lights_ready_ = false;
+    std::uint64_t lights_held_[scene::RoomLight::kSlots] = {};
     bool keep_casters_ = false;
     Casters casters_;
     void Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
@@ -194,7 +214,7 @@ private:
         gfx::Set set = nullptr;
     };
     static constexpr std::uint32_t kThings = 2048, kDraws = 4096, kRows = 1u << 15, kIndices = 1u << 19, kFlats = 1u << 15;
-    static constexpr std::uint32_t kLightRows = 9;      // (a figure's rows: its light's, then its bones')
+    static constexpr std::uint32_t kLightRows = 9;      // (a figure's rows: its light's - more with lamps -, then its bones')
     struct Ring {
         std::vector<Chunk> chunks;
         std::size_t chunk = 0;
