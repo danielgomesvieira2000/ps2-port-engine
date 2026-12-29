@@ -649,7 +649,9 @@ void main() {
     const float a = (PC(14) - 30.0 - eye.y) / dy, b = (PC(14) + PC(15) - eye.y) / dy;
     const float from = clamp(min(a, b), 0.0, most), to = clamp(max(a, b), 0.0, most);
     float hides = 0.0, light = 1.0;
-    if (to > from + 0.01) {
+    // (nothing of the room is there, only the sky or a hole in it: no fog, or it would stand there as a wall)
+    const float there = 1.0 - smoothstep(6000.0, 15000.0, z);
+    if (to > from + 0.01 && there > 0.0) {
         const bool fine = PC(21) > 0.5;
         const int looks = fine ? 9 : 5;
         const float step_ = (to - from) / float(looks);
@@ -661,7 +663,7 @@ void main() {
             const float thick = here.x * smoothstep(0.0, 60.0, t) * (1.0 - smoothstep(1500.0, 2500.0, t));
             sum += thick, bright += thick * here.y;
         }
-        hides = 1.0 - exp(-PC(13) * 0.01 * sum * step_ * length(ray));
+        hides = there * (1.0 - exp(-PC(13) * 0.01 * sum * step_ * length(ray)));
         light = bright / max(sum, 1e-4);
     }
     imageStore(dst, at, vec4(hides, zh, z - zh, light * hides));
