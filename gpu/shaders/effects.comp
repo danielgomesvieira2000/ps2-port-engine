@@ -71,6 +71,10 @@ layout(push_constant) uniform Params {
 #define PASS_SSR_APPLY 14
 #define PASS_AO_DEPTH 15
 #define PASS_STRETCH 16
+#define PASS_FOG_LIGHT 17
+#define PASS_FOG_LIGHT_BLUR 18
+#define PASS_FOG 19
+#define PASS_FOG_APPLY 20
 
 #include "gs_depth.glsl"
 
@@ -125,6 +129,32 @@ vec3 AoPos(vec2 pixel, float div) {
     const vec2 z = texelFetch(src_a, cell, 0).rg;
     return ViewPos(vec2(pc.rect.xy) + (vec2(cell) + 0.5) * div, z.x + z.y);
 }
+
+#if PASS == PASS_FOG
+// Ground fog: patches that drift. Noise over the floor, sheared by the height so that no column stands in it.
+float Hash(vec2 cell) {
+    const vec3 q = fract(vec3(cell.xyx) * 0.1031);
+    const vec3 r = q + dot(q, q.yzx + 33.33);
+    return fract((r.x + r.y) * r.z);
+}
+float Patches(vec2 at) {
+    const vec2 cell = floor(at), in_it = fract(at), f = in_it * in_it * (3.0 - 2.0 * in_it);
+    return mix(mix(Hash(cell), Hash(cell + vec2(1.0, 0.0)), f.x), mix(Hash(cell + vec2(0.0, 1.0)), Hash(cell + vec2(1.0, 1.0)), f.x), f.y);
+}
+// (x how thick it is there, y how light: the thick wisps catch more than what lies between them)
+vec2 FogAt(vec3 world, bool fine) {
+    const float h = clamp((world.y - PC(14)) / PC(15), 0.0, 1.0);
+    const vec2 on = world.xz + world.y * vec2(0.8, 0.6), t = vec2(PC(16));
+    // (what is small is bent by what is large, and drawn out along its way: wisps, not spots)
+    const float large = Patches(on / 210.0 + t * vec2(0.045, 0.026));
+    const vec2 bent = on + (large - 0.5) * vec2(150.0, -110.0);
+    float n = 0.5 * large + 0.5 * Patches(bent * vec2(1.0 / 95.0, 1.0 / 48.0) - t * vec2(0.050, 0.085));
+    if (fine) n = 0.8 * n + 0.2 * Patches(bent * vec2(1.0 / 40.0, 1.0 / 19.0) + t * vec2(0.13, -0.09));
+    n = smoothstep(0.24, 0.76, n);
+    const float left = clamp(1.0 - h / (0.3 + 0.7 * n), 0.0, 1.0);
+    return vec2(left * left * (0.15 + 1.85 * n), 0.55 + 0.75 * n * (0.5 + 0.5 * h));
+}
+#endif
 
 // ---------------------------------------------------------------- passes
 
@@ -571,6 +601,87 @@ void main() {
     }
     #undef COC
     imageStore(dst, at, vec4(sum / weight, here.a));
+
+#elif PASS == PASS_FOG_LIGHT
+    // How light the picture is, a cell of 16 by 16 pixels each (dst: rgb): 16 looks.
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    vec3 sum = vec3(0.0);
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            sum += min(texelFetch(target_tex, min(pc.rect.xy + at * 16 + ivec2(i, j) * 4 + 2, pc.rect.zw - 1), 0).rgb, vec3(0.6));
+    imageStore(dst, at, vec4(sum / 16.0, 1.0));
+
+#elif PASS == PASS_FOG_LIGHT_BLUR
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    for (int j = -4; j <= 4; ++j)
+        for (int i = -4; i <= 4; ++i) {
+            const ivec2 q = at + ivec2(i, j);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size.xy))) continue;
+            const float w = exp(-float(i * i + j * j) / 9.0);
+            sum += texelFetch(src_a, q, 0).rgb * w, weight += w;
+        }
+    imageStore(dst, at, vec4(sum / weight, 1.0));
+
+#elif PASS == PASS_FOG
+    // The layer from the floor (p14) up to p15 over it, along the pixel's line of sight as far as what is seen there
+    // (dst: r how much it hides, g and b the distance as PASS_AO_DEPTH has it, a how light it is times r).
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    const float div = float(pc.size.w);
+    const vec2 pixel = vec2(pc.rect.xy) + (vec2(at) + 0.5) * div;
+    const float z = min(DepthAt(pixel), 60000.0), zh = unpackHalf2x16(packHalf2x16(vec2(z, 0.0))).x;
+    const vec3 across = vec3(PC(4), PC(5), PC(6)), up = vec3(PC(7), PC(8), PC(9)), behind = cross(across, up);
+    const vec3 v = ViewPos(pixel, 1.0);
+    const vec3 eye = -(across * PC(10) + up * PC(11) + behind * PC(12)), ray = across * v.x + up * v.y - behind * v.z;
+    // (in distances along the view: where the line is inside the layer; a little under the floor counts, for floors not quite flat)
+    const float most = min(z, 2500.0);
+    const float dy = abs(ray.y) < 1e-4 ? 1e-4 : ray.y;
+    const float a = (PC(14) - 30.0 - eye.y) / dy, b = (PC(14) + PC(15) - eye.y) / dy;
+    const float from = clamp(min(a, b), 0.0, most), to = clamp(max(a, b), 0.0, most);
+    float hides = 0.0, light = 1.0;
+    if (to > from + 0.01) {
+        const bool fine = PC(21) > 0.5;
+        const int looks = fine ? 9 : 5;
+        const float step_ = (to - from) / float(looks);
+        const float first = StillNoise(vec2(at));
+        float sum = 0.0, bright = 0.0;
+        for (int i = 0; i < looks; ++i) {
+            const float t = from + (float(i) + first) * step_;
+            const vec2 here = FogAt(eye + ray * t, fine);
+            const float thick = here.x * smoothstep(0.0, 60.0, t) * (1.0 - smoothstep(1500.0, 2500.0, t));
+            sum += thick, bright += thick * here.y;
+        }
+        hides = 1.0 - exp(-PC(13) * 0.01 * sum * step_ * length(ray));
+        light = bright / max(sum, 1e-4);
+    }
+    imageStore(dst, at, vec4(hides, zh, z - zh, light * hides));
+
+#elif PASS == PASS_FOG_APPLY
+    // The layer over the picture: nine of its pixels around (four at a quarter) by how near their distance is, in the light there is around.
+    const ivec2 q = pc.rect.xy + at;
+    if (any(greaterThanEqual(q, pc.rect.zw))) return;
+    const float z = min(DepthAt(vec2(q) + 0.5), 60000.0);
+    const vec2 h = (vec2(at) + 0.5) / float(pc.size.w) - 0.5;
+    const int first = PC(21) > 0.5 ? -1 : 0;
+    const ivec2 h0 = ivec2(floor(first < 0 ? h + 0.5 : h)), hmax = textureSize(src_a, 0) - 1;
+    float sum = 0.0, bright = 0.0, weight = 0.0;
+    for (int j = first; j <= 1; ++j)
+        for (int i = first; i <= 1; ++i) {
+            const ivec2 s = clamp(h0 + ivec2(i, j), ivec2(0), hmax);
+            const vec4 f = texelFetch(src_a, s, 0);
+            const vec2 d = vec2(h0 + ivec2(i, j)) - h;
+            const float w = exp(-dot(d, d) * 0.9) / (abs(f.g + f.b - z) / (0.02 * z + 0.05) + 0.05) + 1e-5;
+            sum += f.r * w, bright += f.a * w, weight += w;
+        }
+    const float hides = min(sum / weight, 0.68);
+    if (hides < 0.002) return;
+    const vec4 c = LoadTarget(q);
+    const vec2 cell = (vec2(at) + 0.5) / 16.0;
+    const vec3 light = textureLod(src_b, cell / vec2(textureSize(src_b, 0)), 0.0).rgb;
+    const vec3 grey = vec3(dot(light, Luma3()));
+    const vec3 fog = vec3(PC(17), PC(18), PC(19)) * (mix(grey, light, 0.5) * 2.1 + PC(20)) * bright / max(sum, 1e-4);
+    StoreTarget(q, vec4(mix(c.rgb, fog, hides), c.a));
 
 #elif PASS == PASS_SCENE_DEPTH
     // The scene's depth for what is drawn after (soft particles: gs.frag):

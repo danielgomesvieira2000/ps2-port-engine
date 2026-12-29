@@ -22,6 +22,10 @@
 #include "effects_14.h"
 #include "effects_15.h"
 #include "effects_16.h"
+#include "effects_17.h"
+#include "effects_18.h"
+#include "effects_19.h"
+#include "effects_20.h"
 
 namespace ps2gpu {
 
@@ -68,7 +72,9 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
         {spirv_effects_10, sizeof spirv_effects_10}, {spirv_effects_11, sizeof spirv_effects_11},
         {spirv_effects_12, sizeof spirv_effects_12}, {spirv_effects_13, sizeof spirv_effects_13},
         {spirv_effects_14, sizeof spirv_effects_14}, {spirv_effects_15, sizeof spirv_effects_15},
-        {spirv_effects_16, sizeof spirv_effects_16},
+        {spirv_effects_16, sizeof spirv_effects_16}, {spirv_effects_17, sizeof spirv_effects_17},
+        {spirv_effects_18, sizeof spirv_effects_18}, {spirv_effects_19, sizeof spirv_effects_19},
+        {spirv_effects_20, sizeof spirv_effects_20},
     };
     for (int i = 0; i < kPasses; ++i) {
         if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
@@ -371,6 +377,25 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t) {
             push.size[0] = std::int32_t(w);
             push.size[1] = std::int32_t(h);
             Dispatch(cmd, kSsrApply, Descriptors(t, nullptr, into.view, nullptr), push, w, h);
+            break;
+        }
+        case GsEffectId::kGroundFog: {
+            if (!t.depth_view) return;
+            Set& set = SetFor(w, h, cmd);
+            if (set.down.size() < 4) return;
+            const bool fine = push.p[21] > 0.5f;
+            const Scratch &small = set.down[3], &soft = set.up[3], &fog = fine ? set.half_a : set.down[1];
+            const auto pass = [&](Pass which, const Scratch* to, std::uint32_t div, gfx::View a, gfx::View b) {
+                const std::uint32_t tw = to ? to->w : w, th = to ? to->h : h;
+                push.size[0] = std::int32_t(tw), push.size[1] = std::int32_t(th), push.size[3] = std::int32_t(div);
+                Barrier(cmd);
+                Dispatch(cmd, which, Descriptors(t, to ? to->view : nullptr, a, b), push, tw, th);
+            };
+            const std::uint32_t div = fine ? set.ao_div : 4;
+            pass(kFogLight, &small, 16, nullptr, nullptr);              // how light it is, roughly,
+            pass(kFogLightBlur, &soft, 16, small.view, nullptr);        // and softly
+            pass(kFog, &fog, div, nullptr, nullptr);
+            pass(kFogApply, nullptr, div, fog.view, soft.view);
             break;
         }
         case GsEffectId::kSceneDepth:

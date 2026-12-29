@@ -255,6 +255,10 @@ enum class GsEffectId : std::uint32_t {
                            time, seconds going round at 4096 (0: the real one) */
     kLamps = 9,         /* what is drawn from here on stands in the light of scene::RoomLight number params[0] (0: no more);
                            params[4] to [12] the camera, as kShadows has it */
+    kGroundFog = 10,    /* a layer of fog over a floor, from the depth: params[0..3] the depth's mapping and the window, as kOcclusion's;
+                           [4..12] the camera in the world, as kShadows'; [13] how much 100 units of it hide at the floor, [14] the
+                           floor's height, [15] the layer's; [16] the time, seconds; [17..19] its colour, [20] a light of its own;
+                           [21] 1 fine, 0 at a quarter of the view's pixels each way, with fewer looks */
 };
 struct GsEffect {
     GsEffectId id = GsEffectId::kTint;

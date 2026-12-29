@@ -206,6 +206,14 @@
 #include "d3d_effects_15_dxbc.h"
 #include "effects_16.h"
 #include "d3d_effects_16_dxbc.h"
+#include "effects_17.h"
+#include "d3d_effects_17_dxbc.h"
+#include "effects_18.h"
+#include "d3d_effects_18_dxbc.h"
+#include "effects_19.h"
+#include "d3d_effects_19_dxbc.h"
+#include "effects_20.h"
+#include "d3d_effects_20_dxbc.h"
 
 namespace ps2gpu {
 namespace d3d11 {
@@ -865,6 +873,10 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_effects_14, dxbc_d3d_effects_14),
     PS2GPU_SHADER(spirv_effects_15, dxbc_d3d_effects_15),
     PS2GPU_SHADER(spirv_effects_16, dxbc_d3d_effects_16),
+    PS2GPU_SHADER(spirv_effects_17, dxbc_d3d_effects_17),
+    PS2GPU_SHADER(spirv_effects_18, dxbc_d3d_effects_18),
+    PS2GPU_SHADER(spirv_effects_19, dxbc_d3d_effects_19),
+    PS2GPU_SHADER(spirv_effects_20, dxbc_d3d_effects_20),
 };
 #undef PS2GPU_SHADER
 #undef PS2GPU_SHADER_FUSED
