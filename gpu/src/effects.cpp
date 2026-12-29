@@ -29,6 +29,13 @@
 #include "effects_20.h"
 #include "effects_21.h"
 #include "effects_22.h"
+#include "effects_23.h"
+#include "effects_24.h"
+#include "effects_25.h"
+#include "effects_26.h"
+#include "effects_27.h"
+#include "effects_28.h"
+#include "effects_29.h"
 
 namespace ps2gpu {
 
@@ -79,6 +86,13 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
         {spirv_effects_18, sizeof spirv_effects_18}, {spirv_effects_19, sizeof spirv_effects_19},
         {spirv_effects_20, sizeof spirv_effects_20}, {spirv_effects_21, sizeof spirv_effects_21},
         {spirv_effects_22, sizeof spirv_effects_22},
+        {spirv_effects_23, sizeof spirv_effects_23},
+        {spirv_effects_24, sizeof spirv_effects_24},
+        {spirv_effects_25, sizeof spirv_effects_25},
+        {spirv_effects_26, sizeof spirv_effects_26},
+        {spirv_effects_27, sizeof spirv_effects_27},
+        {spirv_effects_28, sizeof spirv_effects_28},
+        {spirv_effects_29, sizeof spirv_effects_29},
     };
     for (int i = 0; i < kPasses; ++i) {
         if (!(modules_[i] = g_.MakeShader(code[i].words, code[i].bytes))) return false;
@@ -181,7 +195,7 @@ GsEffects::Set& GsEffects::SetFor(std::uint32_t w, std::uint32_t h, gfx::Command
     // The occlusion at half the view's pixels, a third from 4x up: about
     // the PS2's own count or more - it is soft, and at 4x it was the
     // effects' dearest (2 ms of 4.5 on an RTX 4070 laptop).
-    set.ao_div = w >= 4u * 640u ? 3u : 2u;
+    set.ao_div = SceneBlurDiv(w);
     const std::uint32_t d = set.ao_div;
     MakeScratch(set.half_a, (w + d - 1) / d, (h + d - 1) / d, cmd);
     MakeScratch(set.half_b, (w + d - 1) / d, (h + d - 1) / d, cmd);
@@ -296,7 +310,7 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
     Dispatch(cmd, kBeamApply, Descriptors(t, nullptr, images[(beams.size() - 1) & 1]->view, nullptr), push, w, h);
 }
 
-void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, const scene::RoomLight* room) {
+void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, const scene::RoomLight* room, gfx::View motion) {
     if (!ready_ || !t.view) return;
     if (!dummy_.image) MakeScratch(dummy_, 1, 1, cmd);
     if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, gfx::Format::kR8Uint);
@@ -440,6 +454,50 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
         case GsEffectId::kBeams:
             if (t.depth_view && room) Beams(cmd, t, *room, w, h, push);
             break;
+        case GsEffectId::kFlares: {
+            Set& set = SetFor(w, h, cmd);
+            if (!t.depth_view || flares_.empty() || set.down.size() < 3) break;
+            const Scratch &rows = set.down[2], &small = set.half_a;
+            std::memcpy(push.p, flares_[0].params, sizeof push.p);
+            for (std::size_t n = 0; n < flares_.size(); ++n) {
+                std::memcpy(push.p, flares_[n].params, sizeof push.p);
+                push.p[21] = float(n);
+                if (!n) Barrier(cmd);
+                Dispatch(cmd, kFlareLamp, Descriptors(t, rows.view, nullptr, nullptr), push, 1, 1);
+            }
+            push.p[21] = float(flares_.size());
+            push.size[0] = std::int32_t(small.w), push.size[1] = std::int32_t(small.h), push.size[3] = std::int32_t(set.ao_div);
+            Barrier(cmd);
+            Dispatch(cmd, kFlare, Descriptors(t, small.view, rows.view, nullptr), push, small.w, small.h);
+            Barrier(cmd);
+            Dispatch(cmd, kFlareApply, Descriptors(t, nullptr, small.view, nullptr), push, w, h);
+            flares_.clear();
+            break;
+        }
+        case GsEffectId::kSceneBlur: {
+            Set& set = SetFor(w, h, cmd);
+            if (!t.depth_view || !(push.p[16] > 0.0f)) break;
+            // (the squares the farthest movement is looked for in: as large as half of the most there is)
+            std::size_t level = 3;
+            while (level < 6 && float(1u << level) < 0.5f * push.p[17] * float(h)) ++level;
+            if (set.down.size() < level) break;
+            const Scratch &moved = set.half_a, &tile = set.down[level - 1], &near_ = set.up[level - 1];
+            push.size[0] = std::int32_t(moved.w), push.size[1] = std::int32_t(moved.h), push.size[3] = std::int32_t(set.ao_div);
+            push.p[18] = motion ? 1.0f : 0.0f;
+            Barrier(cmd);
+            Dispatch(cmd, kMotion, Descriptors(t, moved.view, motion, nullptr), push, moved.w, moved.h);
+            push.p[18] = float(1u << level);
+            push.size[0] = std::int32_t(tile.w), push.size[1] = std::int32_t(tile.h);
+            Barrier(cmd);
+            Dispatch(cmd, kMotionTile, Descriptors(t, tile.view, moved.view, nullptr), push, tile.w, tile.h);
+            Barrier(cmd);
+            Dispatch(cmd, kMotionNear, Descriptors(t, near_.view, tile.view, nullptr), push, tile.w, tile.h);
+            Barrier(cmd);
+            Dispatch(cmd, kSceneBlur, Descriptors(t, set.full.view, moved.view, near_.view), push, w, h);
+            Barrier(cmd);
+            Dispatch(cmd, kCopy, Descriptors(t, nullptr, set.full.view, nullptr), push, w, h);
+            break;
+        }
         case GsEffectId::kGroundFog: {
             if (!t.depth_view) return;
             Set& set = SetFor(w, h, cmd);

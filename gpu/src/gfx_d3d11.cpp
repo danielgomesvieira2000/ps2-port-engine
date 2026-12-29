@@ -218,6 +218,24 @@
 #include "d3d_effects_21_dxbc.h"
 #include "effects_22.h"
 #include "d3d_effects_22_dxbc.h"
+#include "effects_23.h"
+#include "d3d_effects_23_dxbc.h"
+#include "effects_24.h"
+#include "d3d_effects_24_dxbc.h"
+#include "effects_25.h"
+#include "d3d_effects_25_dxbc.h"
+#include "effects_26.h"
+#include "d3d_effects_26_dxbc.h"
+#include "effects_27.h"
+#include "d3d_effects_27_dxbc.h"
+#include "effects_28.h"
+#include "d3d_effects_28_dxbc.h"
+#include "effects_29.h"
+#include "d3d_effects_29_dxbc.h"
+#include "figure_motion_vert.h"
+#include "figure_motion_frag.h"
+#include "d3d_figure_motion_vert_dxbc.h"
+#include "d3d_figure_motion_frag_dxbc.h"
 
 namespace ps2gpu {
 namespace d3d11 {
@@ -883,6 +901,15 @@ const KnownShader kShaders[] = {
     PS2GPU_SHADER(spirv_effects_20, dxbc_d3d_effects_20),
     PS2GPU_SHADER(spirv_effects_21, dxbc_d3d_effects_21),
     PS2GPU_SHADER(spirv_effects_22, dxbc_d3d_effects_22),
+    PS2GPU_SHADER(spirv_effects_23, dxbc_d3d_effects_23),
+    PS2GPU_SHADER(spirv_effects_24, dxbc_d3d_effects_24),
+    PS2GPU_SHADER(spirv_effects_25, dxbc_d3d_effects_25),
+    PS2GPU_SHADER(spirv_effects_26, dxbc_d3d_effects_26),
+    PS2GPU_SHADER(spirv_effects_27, dxbc_d3d_effects_27),
+    PS2GPU_SHADER(spirv_effects_28, dxbc_d3d_effects_28),
+    PS2GPU_SHADER(spirv_effects_29, dxbc_d3d_effects_29),
+    PS2GPU_SHADER(spirv_figure_motion_vert, dxbc_d3d_figure_motion_vert),
+    PS2GPU_SHADER(spirv_figure_motion_frag, dxbc_d3d_figure_motion_frag),
 };
 #undef PS2GPU_SHADER
 #undef PS2GPU_SHADER_FUSED

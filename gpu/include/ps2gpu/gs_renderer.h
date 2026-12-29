@@ -261,6 +261,15 @@ enum class GsEffectId : std::uint32_t {
                            [21] 1 fine, 0 at a quarter of the view's pixels each way, with fewer looks */
     kBeams = 11,        /* the air lit under the lamps of scene::RoomLight number params[0] that have a beam: [4..12] the camera, as kLamps';
                            [13..16] the depth's mapping and the window; [21] as kGroundFog's */
+    kFlares = 12,       /* a lens's flares of lamps: one effect a lamp, params[21] its number from 0 (nothing is drawn yet), then one with -1.
+                           [0..3] the depth's mapping and the window; [4], [5] where the lamp is (-1 to 1, down), [6] how far away, [7] how
+                           large; [8..10] its light, [11] its glow's size, [12], [13] its streak's length and angle, [14] a star's rays,
+                           [15] the rings, [16] half of a tube's length as it is seen; sizes in halves of the view's height */
+    kSceneBlur = 13,    /* a camera's blur of what moves, the scene's figures by their bones (src/scene_motion.h). params[0] is 0: none yet,
+                           the scene whose figures they are begins ([4..12] the camera, as kShadows'). Else [0..3] the depth's mapping and the
+                           window; [4..15] a place the camera sees now, to where it was from it in the last picture; [16] how much of the
+                           movement counts (0: this picture is only remembered), [17] the most of it, a share of the view's height; [19]
+                           whose view (0 to 4), [20] not 0: figures go as one piece, [21] not 0: nothing of the last picture counts */
 };
 struct GsEffect {
     GsEffectId id = GsEffectId::kTint;

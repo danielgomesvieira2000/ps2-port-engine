@@ -131,7 +131,8 @@ foreach(variant "world_vert world.vert -DCLIP" "world_noclip_vert world.vert -DN
                 "flat_under_frag flat.frag -DHOLES -DUNDER" "world_under_frag world.frag -DHOLES -DUNDER"
                 "world_noclip_under_frag world.frag -DHOLES -DUNDER -DNO_CLIP"
                 "world_soft_frag world.frag -DHOLES -DSOFT" "world_noclip_soft_frag world.frag -DHOLES -DSOFT -DNO_CLIP"
-                "scene_shadows_comp scene_shadows.comp -DSHADOW" "scene_shadows_light_comp scene_shadows.comp -DLIGHT")
+                "scene_shadows_comp scene_shadows.comp -DSHADOW" "scene_shadows_light_comp scene_shadows.comp -DLIGHT"
+                "figure_motion_vert figure_motion.vert -DMOTION" "figure_motion_frag figure_motion.frag -DMOTION")
     separate_arguments(parts UNIX_COMMAND "${variant}")
     list(GET parts 0 name)
     list(GET parts 1 shader)
@@ -192,7 +193,7 @@ add_custom_command(OUTPUT ${out}
     COMMENT "glslang gs.frag (blending in the shader)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # The PC's effects (effects.cpp): effects.comp once for each pass.
-foreach(pass RANGE 0 22)
+foreach(pass RANGE 0 29)
     set(out ${PS2GPU_SHADER_DIR}/effects_${pass}.h)
     add_custom_command(OUTPUT ${out}
         COMMAND ${GLSLANG} -V --target-env vulkan1.1 -DPASS=${pass} --vn spirv_effects_${pass}
@@ -282,6 +283,8 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_world_shadow_vert world_shadow.vert vs_5_0)
     ps2gpu_hlsl(d3d_thing_shadow_vert world_shadow.vert vs_5_0 -DTHING)
     ps2gpu_hlsl(d3d_world_shadow_frag world_shadow.frag ps_5_0)
+    ps2gpu_hlsl(d3d_figure_motion_vert figure_motion.vert vs_5_0)
+    ps2gpu_hlsl(d3d_figure_motion_frag figure_motion.frag ps_5_0)
     ps2gpu_hlsl(d3d_scene_shadows scene_shadows.comp cs_5_0)
     ps2gpu_hlsl(d3d_scene_shadows_light scene_shadows.comp cs_5_0 -DLIGHT)
     ps2gpu_hlsl(d3d_gs_vert gs.vert vs_5_0)
@@ -326,7 +329,7 @@ if(PS2GPU_D3D11)
     ps2gpu_hlsl(d3d_smaa_edges smaa_edges.comp cs_5_0)
     ps2gpu_hlsl(d3d_smaa_weights smaa_weights.comp cs_5_0)
     ps2gpu_hlsl(d3d_smaa_blend smaa_blend.comp cs_5_0)
-    foreach(pass RANGE 0 22)
+    foreach(pass RANGE 0 29)
         ps2gpu_hlsl(d3d_effects_${pass} effects.comp cs_5_0 -DPASS=${pass})
     endforeach()
 endif()
@@ -346,6 +349,7 @@ add_library(ps2gpu STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_renderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_renderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_shadows.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/scene_motion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/render_census.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/effects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/threaded_renderer.cpp)

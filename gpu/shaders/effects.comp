@@ -77,6 +77,13 @@ layout(push_constant) uniform Params {
 #define PASS_FOG_APPLY 20
 #define PASS_BEAM 21
 #define PASS_BEAM_APPLY 22
+#define PASS_FLARE_LAMP 23
+#define PASS_FLARE 24
+#define PASS_FLARE_APPLY 25
+#define PASS_MOTION 26
+#define PASS_MOTION_TILE 27
+#define PASS_MOTION_NEAR 28
+#define PASS_SCENE_BLUR 29
 
 #include "gs_depth.glsl"
 
@@ -739,6 +746,168 @@ void main() {
     if (max(lit.r, max(lit.g, lit.b)) < 0.002) return;
     const vec4 c = LoadTarget(q);
     StoreTarget(q, vec4(c.rgb + lit * (1.0 - c.rgb), c.a));
+
+#elif PASS == PASS_FLARE_LAMP
+    // One lamp's flare, a row of dst: how much of the lamp is seen (32 looks at the picture's depth round it), and all that is told
+    // of it. p4 p5 where it is (-1 to 1, down), p6 how far away, p7 how large it is seen, p8-10 its light, p11 its glow's size, p12
+    // its streak's length, p13 the streak's angle, p14 a star's rays, p15 the rings; sizes in halves of the view's height. p21 the row.
+    if (any(greaterThan(at, ivec2(0)))) return;
+    const vec2 size = vec2(pc.rect.zw - pc.rect.xy), middle = vec2(pc.rect.xy) + (vec2(PC(4), PC(5)) * 0.5 + 0.5) * size;
+    const vec2 round_ = max(vec2(PC(7) * PC(3) / PC(2), PC(7)) * 0.5 * size, vec2(1.5));
+    float seen = 0.0, much = 0.0, brightest = 0.0;
+    vec3 drawn = vec3(0.0);                                 // the lamp's colour on the picture: its light's own is often paler
+    for (int i = 0; i < 32; ++i) {
+        const float a = float(i) * 2.3999632, r = sqrt((float(i) + 0.5) / 32.0);
+        const vec2 look = middle + vec2(cos(a), sin(a)) * r * round_;
+        if (any(lessThan(look, vec2(pc.rect.xy))) || any(greaterThanEqual(look, vec2(pc.rect.zw)))) continue;
+        if (DepthAt(look) <= PC(6) * 0.97 - 22.0) continue;
+        seen += 1.0 / 32.0;
+        const vec3 c = texelFetch(target_tex, ivec2(middle + (look - middle) * 1.6), 0).rgb;
+        const float w = max(c.r, max(c.g, c.b));
+        drawn += c * w * w, much += w * w * w, brightest = max(brightest, w);
+    }
+    // (a lamp that is drawn dark is off, whatever its light is told to be)
+    seen = smoothstep(0.04, 0.8, seen) * smoothstep(0.30, 0.75, brightest);
+    const vec2 place = vec2(PC(4) * PC(2) / PC(3), PC(5)), coarse = floor(place * 64.0) / 64.0;
+    const int row = int(PC(21));
+    imageStore(dst, ivec2(0, row), vec4(coarse, place - coarse));           // (in two parts: a half float alone is too rough)
+    vec3 light = vec3(PC(8), PC(9), PC(10));
+    const float strong = max(light.r, max(light.g, light.b));
+    if (much > 0.001) light = mix(light, drawn / much * strong, 0.75);
+    imageStore(dst, ivec2(1, row), vec4(light * seen, PC(11)));
+    imageStore(dst, ivec2(2, row), vec4(PC(12), cos(PC(13)), sin(PC(13)), PC(14)));
+    imageStore(dst, ivec2(3, row), vec4(PC(15), PC(16), 0.0, 0.0));
+
+#elif PASS == PASS_FLARE
+    // The flares of all lamps (src_a: their rows, p21 how many), on black.
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    const vec2 here = ((vec2(at) + 0.5) * float(pc.size.w) / vec2(pc.rect.zw - pc.rect.xy) * 2.0 - 1.0) * vec2(PC(2) / PC(3), 1.0);
+    vec3 sum = vec3(0.0);
+    for (int n = 0; n < int(PC(21)); ++n) {
+        const vec4 light = texelFetch(src_a, ivec2(1, n), 0);
+        if (max(light.r, max(light.g, light.b)) < 0.002) continue;
+        const vec4 place = texelFetch(src_a, ivec2(0, n), 0), how = texelFetch(src_a, ivec2(2, n), 0);
+        const vec4 more = texelFetch(src_a, ivec2(3, n), 0);
+        const vec2 lamp = place.xy + place.zw, off = here - lamp;
+        const vec2 along = vec2(dot(off, how.yz), dot(off, vec2(-how.z, how.y)));
+        // (a tube glows along its length: more.y, half of it)
+        const float d = length(vec2(max(abs(along.x) - more.y, 0.0), along.y)), size = light.a, near_ = d / size;
+        float lit = exp(-near_ * near_ * 14.0) * 0.55;
+        if (near_ < 1.0) lit += 0.16 * (1.0 - near_) * (1.0 - near_) * (1.0 - near_);
+        if (abs(along.x) < how.x) {
+            const float left = 1.0 - abs(along.x) / how.x, thin = 0.004 + 0.035 * size * left;
+            lit += 0.34 * left * left * left * exp(-along.y * along.y / (thin * thin));
+        }
+        if (how.w > 0.0 && near_ < 1.5 && d > 1e-4) {
+            const float left = 1.0 - near_ / 1.5, ray = abs(cos(atan(off.y, off.x) * 3.0 + 0.5));
+            lit += how.w * 0.15 * left * left * pow(ray, 10.0 + 300.0 * near_);
+        }
+        sum += light.rgb * lit;
+        const float rings = more.x * smoothstep(0.06, 0.35, length(lamp));
+        if (rings > 0.0) {
+            const vec4 ring[5] = vec4[5](vec4(0.36, 0.075, 1.0, 0.55), vec4(0.72, 0.045, 0.5, 0.9), vec4(1.12, 0.15, 0.25, 0.45), vec4(1.55, 0.09, 0.75, 0.6), vec4(-0.42, 0.055, 0.1, 0.5));
+            for (int i = 0; i < 5; ++i) {
+                const float r = length(here + lamp * ring[i].x) / ring[i].y;
+                if (r > 1.0) continue;
+                const vec3 tint = mix(vec3(0.7, 0.85, 1.15), vec3(1.15, 0.95, 0.7), ring[i].z);
+                sum += light.rgb * tint * rings * ring[i].w * (0.35 + 0.65 * r * r) * (1.0 - smoothstep(0.86, 1.0, r));
+            }
+        }
+    }
+    imageStore(dst, at, vec4(sum, 1.0));
+
+#elif PASS == PASS_FLARE_APPLY
+    // The flares (src_a, one pixel for pc.size.w each way) over the picture.
+    const ivec2 q = pc.rect.xy + at;
+    if (any(greaterThanEqual(q, pc.rect.zw))) return;
+    vec3 lit = textureLod(src_a, (vec2(at) + 0.5) / float(pc.size.w) / vec2(textureSize(src_a, 0)), 0.0).rgb;
+    const float most = max(lit.r, max(lit.g, lit.b));
+    if (most < 0.0015) return;
+    lit *= 0.85 * (1.0 - exp(-most)) / most;                // (its hue kept)
+    const vec4 c = LoadTarget(q);
+    StoreTarget(q, vec4(clamp(c.rgb + lit * (1.0 - c.rgb) + (StillNoise(vec2(q)) - 0.5) / 255.0, 0.0, 1.0), c.a));
+
+#elif PASS == PASS_MOTION
+    // How far what each pixel shows has moved since the last picture (dst: x, y in the picture's pixels, z how far away it is): by the
+    // camera (p4-15: a place it sees now, to where it was from it before), and a figure's own (src_a: figure_motion.frag's, p18 not 0
+    // if there is one). p16: how much of that counts, p17 the most of it, as a share of the view's height.
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    const vec2 pixel = min(vec2(pc.rect.xy) + (vec2(at) + 0.5) * float(pc.size.w), vec2(pc.rect.zw) - 0.5);
+    const float z = min(DepthAt(pixel), 20000.0);
+    const vec4 v = vec4(ViewPos(pixel, z), 1.0);
+    const vec3 before = vec3(dot(v, vec4(PC(4), PC(5), PC(6), PC(7))), dot(v, vec4(PC(8), PC(9), PC(10), PC(11))),
+                             dot(v, vec4(PC(12), PC(13), PC(14), PC(15))));
+    vec2 by = before.z > 1.0 ? pixel - ToPixel(before) : vec2(0.0);
+    if (PC(18) != 0.0) {
+        const uvec4 f = uvec4(texelFetch(src_a, at, 0) * 255.0 + 0.5);
+        const float far = exp2((float(f.a) - 0.5) / 25.0 + 3.0);
+        if (f.a > 0u && abs(z - far) < 0.04 * far + 6.0)
+            by = (vec2(float(f.x | ((f.y & 15u) << 8)), float(f.z | ((f.y >> 4) << 8))) - 2048.0) / 8.0 * 0.7;        // (less than all of it: who is played stays easy to see)
+    }
+    by *= PC(16);
+    const float most = PC(17) * float(pc.rect.w - pc.rect.y), len = length(by);
+    if (len > most) by *= most / len;
+    imageStore(dst, at, vec4(by, z, 1.0));
+
+#elif PASS == PASS_MOTION_TILE
+    // The farthest of those (src_a) in each square of p18 pixels each way.
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    const float div = float(pc.size.w);
+    const ivec2 most_ = min(textureSize(src_a, 0), ivec2(ceil(vec2(pc.rect.zw - pc.rect.xy) / div))) - 1;
+    const ivec2 lo = ivec2(vec2(at) * PC(18) / div), hi = min(ivec2((vec2(at + 1) * PC(18) - 1.0) / div), most_);
+    vec2 best = vec2(0.0);
+    for (int y = lo.y; y <= hi.y; ++y)
+        for (int x = lo.x; x <= hi.x; ++x) {
+            const vec2 by = texelFetch(src_a, ivec2(x, y), 0).xy;
+            if (dot(by, by) > dot(best, best)) best = by;
+        }
+    imageStore(dst, at, vec4(best, 0.0, 1.0));
+
+#elif PASS == PASS_MOTION_NEAR
+    // ...and of the squares round each.
+    if (any(greaterThanEqual(at, pc.size.xy))) return;
+    vec2 best = vec2(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            const vec2 by = texelFetch(src_a, clamp(at + ivec2(x, y), ivec2(0), pc.size.xy - 1), 0).xy;
+            if (dot(by, by) > dot(best, best)) best = by;
+        }
+    imageStore(dst, at, vec4(best, 0.0, 1.0));
+
+#elif PASS == PASS_SCENE_BLUR
+    // The picture smeared along the farthest movement near each pixel (src_b, squares of p18 pixels), of what is there or passes over
+    // it (src_a: PASS_MOTION's): after McGuire, "A Reconstruction Filter for Plausible Motion Blur". Alpha below 0: left as it is.
+    const ivec2 q = pc.rect.xy + at;
+    if (any(greaterThanEqual(q, pc.rect.zw))) return;
+    const float div = float(pc.size.w), noise = StillNoise(vec2(q));
+    const ivec2 tiles = ivec2(ceil(vec2(pc.rect.zw - pc.rect.xy) / PC(18))) - 1;
+    // (which square: a little unsure near its edge, or the squares show)
+    const vec2 unsure = (vec2(noise, StillNoise(vec2(q.yx) + 31.0)) - 0.5) * 0.5;
+    const vec2 along = texelFetch(src_b, clamp(ivec2(vec2(at) / PC(18) + unsure), ivec2(0), tiles), 0).xy;
+    const float len = length(along);
+    if (len < 1.0) {
+        imageStore(dst, at, vec4(0.0, 0.0, 0.0, -1.0));
+        return;
+    }
+    const vec2 texel = 1.0 / vec2(TargetSize());
+    const ivec2 most_ = min(textureSize(src_a, 0), ivec2(ceil(vec2(pc.rect.zw - pc.rect.xy) / div))) - 1;
+    const vec4 own = texelFetch(src_a, min(ivec2(vec2(at) / div), most_), 0);
+    const vec4 here = texelFetch(target_tex, q, 0);
+    const float own_half = max(length(own.xy) * 0.5, 0.25);
+    const int looks = clamp(int(len / 3.0) + 4, 6, 14);
+    vec3 sum = here.rgb * (0.5 / own_half);
+    float weight = 0.5 / own_half;
+    for (int i = 0; i < looks; ++i) {
+        const float t = (float(i) + 0.5 + (noise - 0.5) * 0.95) / float(looks) - 0.5;
+        const vec2 to = clamp(vec2(at) + 0.5 + along * t, vec2(0.5), vec2(pc.rect.zw - pc.rect.xy) - 0.5);
+        const vec4 there = texelFetch(src_a, min(ivec2(to / div), most_), 0);
+        const float away = abs(t) * len, there_half = max(length(there.xy) * 0.5, 0.25), edge = 0.03 * own.z + 4.0;
+        const float front = clamp(1.0 - (there.z - own.z) / edge, 0.0, 1.0), behind = clamp(1.0 - (own.z - there.z) / edge, 0.0, 1.0);
+        const float w = front * clamp(1.0 - away / there_half, 0.0, 1.0) + behind * clamp(1.0 - away / own_half, 0.0, 1.0) +
+                        2.0 * (1.0 - smoothstep(0.95 * there_half, 1.05 * there_half, away)) * (1.0 - smoothstep(0.95 * own_half, 1.05 * own_half, away));
+        sum += textureLod(target_tex, (vec2(pc.rect.xy) + to) * texel, 0.0).rgb * w, weight += w;
+    }
+    imageStore(dst, at, vec4(sum / weight, 1.0));
 
 #elif PASS == PASS_SCENE_DEPTH
     // The scene's depth for what is drawn after (soft particles: gs.frag):

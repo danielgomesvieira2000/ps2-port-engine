@@ -40,6 +40,7 @@
 #include "gfx.h"
 #include "scene_renderer.h"
 #include "scene_shadows.h"
+#include "scene_motion.h"
 #include "gpu_shared.h"
 #include "effects.h"
 #include "whole_file.h"
@@ -1024,6 +1025,8 @@ private:
        drawn or asked (Flush, DrawTriangles) - it and pending_ never both hold something. */
     std::unique_ptr<SceneRenderer> scene_;
     std::unique_ptr<SceneShadows> scene_shadows_;
+    std::unique_ptr<SceneMotion> scene_motion_;
+    bool blur_waits_ = false;               // the figures are kept for the blur too
     std::uint64_t shadows_asked_ = 0;       // the picture they were asked for last (frame_)
     GsDrawState scene_state_;
     Image* scene_picture_ = nullptr;
@@ -2437,6 +2440,14 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
         scene_->KeepCasters(true, up), scene_->ForgetCasters(), shadows_asked_ = frame_ + 1;
         return;
     }
+    if (e.id == GsEffectId::kFlares && e.params[21] >= 0.0f) return effects_.Flare(e);
+    if (e.id == GsEffectId::kSceneBlur && e.params[0] == 0.0f) {
+        if (!scene_) return;
+        float up[3];
+        SceneShadows::Camera::From(e.params + 4).Up(up);
+        scene_->KeepCasters(true, up), scene_->ForgetCasters(), shadows_asked_ = frame_ + 1, blur_waits_ = true;
+        return;
+    }
     Flush();                                    // the draws before it, recorded
     if (e.id == GsEffectId::kLamps) {
         if (scene_) scene_->SetLamps(e.params[0] > 0.0f ? scene::FindRoomLight(std::uint32_t(e.params[0])) : nullptr, e.params + 4);
@@ -2485,6 +2496,23 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kCompute);
         }
         Transition(cmd, t, gfx::State::kStorage);
+        gfx::View motion = nullptr;
+        if (e.id == GsEffectId::kSceneBlur && scene_ && d) {
+            if (!scene_motion_) {
+                scene_motion_ = std::make_unique<SceneMotion>(g_);
+                if (!scene_motion_->Init(cache_)) std::fprintf(stderr, "[ps2gpu] no blur of the figures: something of theirs could not be made\n");
+            }
+            SceneMotion::How how;
+            how.view = int(e.params[19]), how.cut = e.params[21] != 0.0f, how.whole = e.params[20] != 0.0f, how.back = e.params + 4;
+            how.viewport[0] = t.own_x > 0 ? float(t.width) * t.own_x : float(t.pw());
+            how.viewport[1] = t.own_y > 0 ? float(t.height) * t.own_y : float(t.ph());
+            how.area = t.own_x > 0 ? view.area : gfx::Rect{{std::int32_t(e.x0 * view.scale), std::int32_t(e.y0 * view.scale)}, {std::uint32_t(e.x1 - e.x0) * view.scale, std::uint32_t(e.y1 - e.y0) * view.scale}};
+            const gfx::View was = scene_motion_->view();
+            motion = scene_motion_->Record(cmd, scene_->casters(), how, GsEffects::SceneBlurDiv(how.area.extent.width));
+            if (was && was != scene_motion_->view()) effects_.ForgetView(was);
+            blur_waits_ = false;
+            scene_->ForgetCasters();
+        }
         if (e.id == GsEffectId::kShadows) {
             SceneShadows::Target on;
             on.colour = t.view, on.depth = view.depth_view;
@@ -2494,9 +2522,9 @@ void VulkanGsRenderer::RunEffect(const GsEffect& e) {
             on.area = t.Pixels(e.x0, e.y0, e.x1, e.y1);
             on.width = t.pw(), on.height = t.ph();
             g_draws += scene_shadows_->Record(cmd, scene_->casters(), on, {e.params[0], e.params[1], e.params[3], e.params[13] != 0.0f, SceneShadows::Camera::From(e.params + 4)});
-            scene_->ForgetCasters();
+            if (!blur_waits_) scene_->ForgetCasters();
         } else {
-            effects_.Record(cmd, e, view, room.get());
+            effects_.Record(cmd, e, view, room.get(), motion);
         }
         MemoryBarrier(cmd);                     // (what it wrote, to the draws after: the scene's depth)
         ++g_dispatches;
@@ -5237,6 +5265,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     g_.Submit();
     g_.WaitIdle();
     scene_shadows_.reset();
+    scene_motion_.reset();
     scene_.reset();
     for (auto& [key, t] : levelled_) DestroyTexture(t);
     for (auto& [key, t] : targets_) DestroyImage(t);

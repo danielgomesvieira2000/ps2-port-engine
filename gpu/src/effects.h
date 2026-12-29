@@ -34,8 +34,14 @@ public:
         gfx::View stencil_view = nullptr;    // the depth buffer's stencil (bit 2: paint)
         gfx::Rect area{};                    // the effect's rectangle in image pixels, of a target with a size of its own
     };
-    /* `room`: kBeams' lamps. */
-    void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target, const scene::RoomLight* room = nullptr);
+    /* A lamp's flare for the next kFlares (GsEffectId::kFlares' with params[21] not below 0). */
+    void Flare(const GsEffect& e) {
+        if (e.params[21] < 0.5f) flares_.clear();
+        if (flares_.size() < 8) flares_.push_back(e);
+    }
+    /* `room`: kBeams' lamps. `motion`: kSceneBlur's figures (scene_motion.h), at SceneBlurDiv's size, or null. */
+    void Record(gfx::Commands* cmd, const GsEffect& effect, const Target& target, const scene::RoomLight* room = nullptr, gfx::View motion = nullptr);
+    static std::uint32_t SceneBlurDiv(std::uint32_t w) { return w >= 4u * 640u ? 3u : 2u; }     // (as SetFor)
     /* The first from_w by from_h pixels of `from` stretched over the first w by h of `to` (GsRenderer::EndWorld); both in
        kStorage, storage-capable. */
     void Stretch(gfx::Commands* cmd, gfx::View from, std::uint32_t from_w, std::uint32_t from_h, gfx::View to,
@@ -72,7 +78,8 @@ private:
         bool made = false;
     };
     enum Pass { kTint, kAo, kAoBlurX, kAoBlurY, kAoApply, kBlur, kCopy, kBloomDown, kBloomUp, kBloomApply, kGrade,
-                kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kBeam, kBeamApply, kPasses };
+                kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kBeam, kBeamApply,
+                kFlareLamp, kFlare, kFlareApply, kMotion, kMotionTile, kMotionNear, kSceneBlur, kPasses };
     struct Push {
         std::int32_t rect[4];
         std::int32_t size[4];
@@ -106,6 +113,7 @@ private:
     std::map<std::array<gfx::View, 6>, gfx::Set> descriptors_;
     std::uint32_t made_ = 0;                // descriptor sets of the pool's 1024
     std::uint32_t frame_ = 0;
+    std::vector<GsEffect> flares_;
 };
 
 }  // namespace ps2gpu
