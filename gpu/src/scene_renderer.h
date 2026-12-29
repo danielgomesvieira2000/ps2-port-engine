@@ -167,7 +167,7 @@ private:
         float middle[3] = {}, ambient[3] = {};
         scene::FigureLight three;               // for its shadow: the game's first, the two strongest lamps
         std::uint32_t count = 0;                // rows of three in `rows`
-        float rows[(1 + kMostLamps) * 12] = {};
+        float rows[(3 + kMostLamps) * 12] = {};
     };
     const FigureLamps& LampsOn(const Mesh& mesh, const scene::Draw& draw, const scene::Extra& extra);
     std::vector<FigureLamps> figure_lamps_;     // the last few figures'

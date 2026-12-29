@@ -618,6 +618,23 @@ const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const
     std::memcpy(to, extra.light->from[0], 12), to[3] = 0.0f;
     std::memcpy(to + 4, rest, 12);
     to += 12, f.count = 1;
+    // Its other two only as far as the lamps give less than they did: in a doorway no lamp reaches nobody is black.
+    const auto grey = [](const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; };
+    float before = 0.0f, now = 0.0f;
+    for (int i = 1; i < 3; ++i) before += grey(extra.light->angle[i]) + grey(extra.light->around[i]);
+    for (const Found& one : found) now += one.bright * 128.0f;
+    const float keep = before > 1.0f && room.figures_painted > 0.0f ? std::clamp(1.0f - now / before, 0.0f, 1.0f) * 0.9f : 0.0f;
+    int slot = 1;
+    for (int i = 1; i < 3 && keep > 0.02f; ++i) {
+        if (grey(extra.light->angle[i]) + grey(extra.light->around[i]) < 0.5f) continue;
+        std::memcpy(to, extra.light->from[i], 12), to[3] = extra.light->reach[i];
+        for (int l = 0; l < 3; ++l) to[4 + l] = extra.light->angle[i][l] * keep, to[8 + l] = extra.light->around[i][l] * keep;
+        if (keep > 0.5f && slot < 3) {
+            std::memcpy(f.three.from[slot], to, 12), f.three.reach[slot] = to[3];
+            std::memcpy(f.three.angle[slot], to + 4, 12), std::memcpy(f.three.around[slot], to + 8, 12), ++slot;
+        }
+        to += 12, ++f.count;
+    }
     for (std::size_t i = 0; i < found.size(); ++i, to += 12, ++f.count) {
         const auto& [lamp, bright, by, away] = found[i];
         const float share = by * (left_out > 0.0f ? std::max(bright - left_out, 0.0f) / bright : 1.0f) * 128.0f;
@@ -625,9 +642,9 @@ const SceneRenderer::FigureLamps& SceneRenderer::LampsOn(const Mesh& mesh, const
         // (nearer than some steps the light would grow without end on the side towards it)
         to[3] = std::max(away, 60.0f);
         for (int l = 0; l < 3; ++l) to[4 + l] = lamp->colour[l] * share * 0.75f, to[8 + l] = lamp->colour[l] * share * 0.25f;
-        if (i < 2) {
-            std::memcpy(f.three.from[i + 1], to, 12), f.three.reach[i + 1] = to[3];
-            std::memcpy(f.three.angle[i + 1], to + 4, 12), std::memcpy(f.three.around[i + 1], to + 8, 12);
+        if (slot < 3) {
+            std::memcpy(f.three.from[slot], to, 12), f.three.reach[slot] = to[3];
+            std::memcpy(f.three.angle[slot], to + 4, 12), std::memcpy(f.three.around[slot], to + 8, 12), ++slot;
         }
     }
     static const bool log = std::getenv("PS2HOST_LIGHTS_LOG") != nullptr;
@@ -650,7 +667,7 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     auto found = meshes_.find(draw.mesh);
     if (found == meshes_.end()) return;
     if (found->second.figure && scene::Reads(draw.material)) return;
-    if (found->second.figure && (!extra.light || !extra.bones || extra.bone_rows + (1 + kMostLamps) * 3 > kRows)) return;
+    if (found->second.figure && (!extra.light || !extra.bones || extra.bone_rows + (3 + kMostLamps) * 3 > kRows)) return;
     if (extra.index_count > kIndices) return;
     if (draw.casts > 0.0f && keep_casters_ && !found->second.figure) AddCasterThing(found->second, draw);
     if (draw.unseen) return;
@@ -720,6 +737,9 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
             rows_begin_ = std::uint32_t(at / 4);
         d.light = rows_begin_, d.bones = rows_begin_ + light_rows - draw.first_bone;
     } else if (lamps_ && lamps_->texels && mesh.in_light_map && !reads) {
+        static const bool log = std::getenv("PS2HOST_LIGHTS_LOG") != nullptr;
+        static unsigned told = 0;
+        if (log && told++ % 20000 == 0) std::fprintf(stderr, "[lamps] a room's mesh: ambient %.2f %.2f %.2f, tint %.2f, light %.2f, colour %.2f, unit %.1f\n", double(draw.thing.ambient[0]), double(draw.thing.ambient[1]), double(draw.thing.ambient[2]), double(draw.thing.tint[0]), double(draw.thing.light[0]), double(draw.thing.colour[0]), double(d.unit[0]));
         d.flags |= 1u << 13;
         std::memcpy(&d.light, &lamps_->painted, 4);
         d.bones = lamps_->slot * scene::RoomLight::kWidth * scene::RoomLight::kMostRows;

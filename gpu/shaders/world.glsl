@@ -71,7 +71,8 @@ vec3 LampTexel(uint base, ivec2 at) {
     return root * root * 4.0;
 }
 // What the painted light `c` (0 to 255, 128 the texture's own colour) is with the lamps' on it.
-vec3 Lamps(Draw d, vec3 tint, vec2 at, vec3 c) {
+// `dim`: what a corner painted 1 has: the game darkens a room by its own number, the lamps with it.
+vec3 Lamps(Draw d, vec3 dim, vec2 at, vec3 c) {
     const vec2 p = at - 0.5, f = fract(p);
     const ivec2 i = ivec2(floor(p));
     vec3 lamps = mix(mix(LampTexel(d.bones, i), LampTexel(d.bones, i + ivec2(1, 0)), f.x),
@@ -79,7 +80,7 @@ vec3 Lamps(Draw d, vec3 tint, vec2 at, vec3 c) {
     // (what the place is painted in - a warm corner, a cold one - the lamps' light there has too, by more than half)
     const float grey = dot(c, vec3(0.3, 0.59, 0.11));
     lamps *= mix(vec3(1.0), min(c / max(grey, 1.0), vec3(2.0)), 0.7 * smoothstep(2.0, 16.0, grey));
-    c = c * uintBitsToFloat(d.light) + lamps * 128.0 * tint;
+    c = c * uintBitsToFloat(d.light) + lamps * dim;
     // (brighter than the texture is itself, by degrees: nothing is burnt out beside a lamp)
     const vec3 over = max(c - 100.0, vec3(0.0));
     return min(c, vec3(100.0)) + 95.0 * (1.0 - exp(-over / 95.0));

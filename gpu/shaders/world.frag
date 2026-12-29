@@ -146,7 +146,7 @@ void main() {
     const vec4 at_vertices = round(t.light_place.w < 0.0 ? shade * gl_FragCoord.w : shade);
     vec4 c = vec4(t.light_place.w > 0.0 ? Lit(t, d.light, d.flags) : at_vertices.rgb, at_vertices.a);
 #ifndef FIGURE
-    if ((d.flags & kInLightMap) != 0u) c.rgb = Lamps(d, t.tint.rgb, light_at, c.rgb);
+    if ((d.flags & kInLightMap) != 0u) c.rgb = Lamps(d, t.ambient.rgb * t.tint.rgb, light_at, c.rgb);
 #endif
     if ((d.flags & kTextured) != 0u) {
         const vec4 texel = Texel(d);
