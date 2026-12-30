@@ -118,7 +118,7 @@ Options for finding out why boot stops, passed after `run --`:
 | `PS2HOST_SOUND_NATIVE=1` | with native sound drivers: the port's own mixer in the SPU2's place (also the setting `native_sound=1`; docs/SOUND.md); `=check=<prefix>` both side by side, compared (`tools/sound_check.py`) |
 | `PS2HOST_NATIVE_ONLY` (a build option, CMake's; `port.py build --native-only`) | the program without the emulated IOP, SPU2, IPU, card service, vector units and GS, for a port that does all of it natively (docs/NATIVE_ONLY.md); the options here that ask for them (`--iop-trace`, `PS2HOST_SPU2_TRACE`, `PS2HOST_RPC_TRACE`, `PS2HOST_SOUND_NATIVE=0`, `--gs-replay`) then do nothing |
 | `PS2HOST_SOUND_TIME=1` | the sound worker's processor time and the game's thread's on the sound, as the program ends |
-| `PS2HOST_SCENE_CAPTURE=FILE`, `PS2HOST_SCENE_MATCH=1`, `PS2HOST_SCENE_WORLD=1` (File #2) | the native renderer's: every model drawn captured as a draw item (FILE, for `scene_census.py` and `scene_meshes.py`); the VU1 draws matched to their items; the pictures between steps drawn from world state (docs/native/RENDERER.md) - `PS2HOST_SCENE_WORLD_CHECK=1` sets the world's rows against the VU's at each step |
+| `PS2HOST_SCENE_CAPTURE=FILE`, `PS2HOST_SCENE_MATCH=1`, `PS2HOST_SCENE_WORLD=1` (File #2) | the native renderer's: every model drawn captured as a draw item (FILE, for `scene_census.py` and `scene_meshes.py`); the VU1 draws matched to their items; the pictures between steps drawn from world state (docs/design/RENDERER.md) - `PS2HOST_SCENE_WORLD_CHECK=1` sets the world's rows against the VU's at each step |
 | `--timeout S` | the time limit (30 s); `--budget N` makes a run deterministic |
 
 The guest's own debug output (`kputs`) appears as `[guest]` lines.
@@ -543,7 +543,7 @@ stopped it.
 ### Drawing from world state (hooks for a port)
 
 A port moving a game's drawing to world state (Outbreak's
-docs/native/RENDERER.md) has two engine hooks:
+docs/design/RENDERER.md) has two engine hooks:
 
 - **`ps2host::SetVu1RunHook`** (`vu_native.h`) gives the port VU1's data
   memory before every VU1 run, native or microcode, to change what the run

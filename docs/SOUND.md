@@ -6,7 +6,7 @@ SIF, and drive the SPU2 - 48 voices of ADPCM with envelopes and reverb, and a
 sound-data input for streamed PCM. The host interprets those IOP modules
 (`iop_vm.cpp`) and emulates the SPU2 (`spu2.cpp`) - faithfully, but at a
 cost (File #2: IOP 5.5%, SPU2 4.6%, polling 4.4% of the game thread), and
-bound to what the console could play. The aim (P2 of docs/native/ROADMAP.md):
+bound to what the console could play. The aim (P2 of docs/plans/ROADMAP.md):
 the game's sound answered natively at its libraries' boundaries, as its
 movies are (MOVIES.md).
 

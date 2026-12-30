@@ -179,7 +179,7 @@ constexpr std::uint32_t kDepthTop = 0xFF800000u;
 constexpr double kDepthTopAt = 0.4990234375;    // kDepthTop / 2^33
 
 /* A draw that only clears its whole target, first in its pass: made the pass's own clear (its load operation), which a GPU
-   does without touching the pixels. PS2HOST_PASS_CLEARS=1 (docs/native/RENDERER.md 19). */
+   does without touching the pixels. PS2HOST_PASS_CLEARS=1 (docs/design/RENDERER.md 19). */
 inline bool PassClears() {
     static const bool on = [] {
         const char* e = std::getenv("PS2HOST_PASS_CLEARS");

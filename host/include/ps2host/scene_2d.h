@@ -1,7 +1,7 @@
 #pragma once
 /*
  * A game's 2D drawn natively (a port's native renderer; Outbreak File #2's
- * docs/native/RENDERER.md, section 15): the sprites, fills and glyphs a game
+ * docs/design/RENDERER.md, section 15): the sprites, fills and glyphs a game
  * sends as small GIF packets of their own.
  *
  * The port says, as the game makes such a packet, what it means: the image

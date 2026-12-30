@@ -1,6 +1,6 @@
 #pragma once
 /*
- * The own renderer (Outbreak's docs/native/RENDERER.md, section 22): a game's
+ * The own renderer (Outbreak's docs/design/RENDERER.md, section 22): a game's
  * scene drawn from ps2gpu/scene.h's things and materials, on gfx.h alone -
  * nothing of the console's graphics chip in it.
  *

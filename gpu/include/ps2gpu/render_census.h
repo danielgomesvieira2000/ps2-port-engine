@@ -2,7 +2,7 @@
  * What the renderer is asked to draw, counted (PS2HOST_RENDER_CENSUS=1): the
  * materials, the targets, the draws, what is bound and uploaded, by picture
  * and in all. For the plan of a renderer of the game's own (Outbreak File #2's
- * docs/native/RENDERER.md, 7.2). Off, a test of one bool a call; on, the
+ * docs/design/RENDERER.md, 7.2). Off, a test of one bool a call; on, the
  * pictures are the same. The renderer's thread.
  */
 

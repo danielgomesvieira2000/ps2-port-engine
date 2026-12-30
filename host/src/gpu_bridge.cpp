@@ -3564,7 +3564,7 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
    shadows' pass alone (0x00395240, 0x003954D0): its buffer cleared to grey, the volumes' faces added and taken, 0x40 added
    and 0xC0 taken over all of it, and what is left - nothing, where no face was - taken from the picture. Outside the reach
    that leaves the picture's colour as it is and its alpha 0, which is all that is then done there (DrawPass;
-   docs/native/RENDERER.md 19). False: not that pass to the letter, or a payload not whole. */
+   docs/design/RENDERER.md 19). False: not that pass to the letter, or a payload not whole. */
 bool PassReach(const gs::Gs::NativeCall& call, std::int32_t reach[4]) {
     static const bool on = [] {
         const char* e = std::getenv("PS2HOST_SHADOW_REACH");

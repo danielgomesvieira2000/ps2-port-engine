@@ -1,7 +1,7 @@
 #pragma once
 /*
  * A game's own images and materials for its native draws (a port's native
- * renderer; Outbreak File #2's docs/native/RENDERER.md, section 14): a mesh
+ * renderer; Outbreak File #2's docs/design/RENDERER.md, section 14): a mesh
  * drawn natively (gs::Gs::Native, GsNative) can carry the material the game's
  * state means - the image from the game's memory, how it is sampled, blended,
  * tested - instead of taking the GS's registers at that point of the stream.

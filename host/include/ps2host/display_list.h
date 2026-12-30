@@ -322,7 +322,7 @@ void ApplyListBlend(const ListBlendPlan& plan, float t, std::vector<u32>& words,
 /* The view the plan shows its world rows through at `t` (the older view
    moved along the camera's screw that far: column-major, as `view_a`), for
    a port drawing things from world state between steps in step with them
-   (Outbreak's native renderer, docs/native/RENDERER.md R2). False: the plan
+   (Outbreak's native renderer, docs/design/RENDERER.md R2). False: the plan
    has no cameras (nothing blended in the world). */
 bool ListBlendViewAt(const ListBlendPlan& plan, float t, float view[16]);
 /* Camera `camera` (of world_cameras, by its place there) as the plan shows

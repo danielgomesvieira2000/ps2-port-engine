@@ -1,7 +1,7 @@
 # Native rendering for the engine's games
 
 Branch `native-renderer`. 2026-11-06. The first game is Resident Evil
-Outbreak (`games/re_outbreak2/docs/NATIVE_RENDERER.md` has its plan and its
+Outbreak (its own docs/design/RENDERER.md has its plan and its
 measurements).
 
 The goal is **performance and flexibility for every game the engine runs**,
@@ -150,4 +150,4 @@ once. An image not known: the GS's texture is drawn, as before.
 
 `PS2HOST_SCENE_CHECK=1` sets each material against the registers at its draw,
 and its image against the texture in local memory. First used by RE Outbreak
-File #2 (its docs/native/RENDERER.md, section 14).
+File #2 (its docs/design/RENDERER.md, section 14).
