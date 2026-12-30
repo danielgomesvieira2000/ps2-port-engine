@@ -19,14 +19,14 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/kernel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/devices.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/ipu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mpeg_video.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/media_file.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mpeg_audio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/adx.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/hsyn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mixer.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/sound_check.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/sound_clock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/rpc_servers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vif1_worker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/fiber.cpp
@@ -35,7 +35,6 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/world_scale.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/display_list.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_blend.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/iop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/iop_census.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/sdk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/system_census.cpp
@@ -45,19 +44,11 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/first_start.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/custom_songs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/disc.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/cdvd.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/fileio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/drive_time.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vif.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dma.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/loadfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dbc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mc2.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/mcserv.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/iop_vm.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/iop_libs.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/iop_inet.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/iopheap.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/spu2.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/audio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/music.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/presence.cpp
@@ -84,6 +75,20 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_own.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/phone_log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/profile.cpp)
+
+# PS2HOST_NATIVE_ONLY: a build whose port does natively all that the console's
+# second processor, its sound chip, its film decoder and its file, module and
+# memory card services did - these are then not compiled at all (docs/SOUND.md,
+# "A build without the console's parts"). Off, both ways are there, and a run
+# chooses. A port with a module of its game's to interpret needs it off.
+option(PS2HOST_NATIVE_ONLY "Leave out the emulated second processor, sound chip, film decoder and card service" OFF)
+if(PS2HOST_NATIVE_ONLY)
+    target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/without_iop.cpp)
+    target_compile_definitions(ps2host PUBLIC PS2HOST_NATIVE_ONLY=1)
+else()
+    foreach(name iop cdvd fileio loadfile iopheap mcserv iop_vm iop_libs iop_inet spu2 sound_check ipu)
+        target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/${name}.cpp)
+    endforeach()
 # The IOP interpreter names library functions from engine/data/iop_exports.csv,
 # built in (iop_exports.inc: a line of it a string), so that the executable
 # reads nothing from where it was built.
@@ -99,6 +104,7 @@ configure_file(${CMAKE_CURRENT_BINARY_DIR}/generated/iop_exports.inc.new
                ${CMAKE_CURRENT_BINARY_DIR}/generated/iop_exports.inc COPYONLY)     # (touched only when it changes)
 target_include_directories(ps2host PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS2_ENGINE_DIR}/data/iop_exports.csv)
+endif()
 target_include_directories(ps2host PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)
 target_link_libraries(ps2host PUBLIC ps2rt)
 
@@ -207,7 +213,7 @@ if(MSVC)
     target_link_libraries(ps2host PRIVATE dbghelp winmm)  # ...which resolves them; 1 ms sleeps
 endif()
 if(WIN32)
-    target_link_libraries(ps2host PRIVATE ws2_32)         # the IOP's inet (iop_inet.cpp)
+    target_link_libraries(ps2host PRIVATE ws2_32)         # sockets (libnet.cpp, iop_inet.cpp)
     target_link_libraries(ps2host PRIVATE iphlpapi)       # this PC's networks (networks.cpp)
     target_link_libraries(ps2host PRIVATE winhttp bcrypt) # the update check (updater.cpp)
     target_link_libraries(ps2host PRIVATE mfplat mfreadwrite mfuuid)  # a movie of the player's (media_file.cpp)

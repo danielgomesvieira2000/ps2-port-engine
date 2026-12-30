@@ -66,7 +66,7 @@ movies are (MOVIES.md).
 ## The sound off the game's thread (2026-12-19)
 
 With no IOP code driving the SPU2, a sound worker mixes it
-(`libsd::RunOffThread`, `iop_libs.cpp`). The game's thread only:
+(`libsd::RunOffThread`, `sound_clock.cpp`). The game's thread only:
 
 - counts the samples due at each IOP run (`Spu2::Due`, the clock's same
   arithmetic) and takes the host's streams, the movie's sound and the music
@@ -202,6 +202,26 @@ the mixer off and on. The recorded sound with it off is the same bytes as
 before the mixer was made (zoo_street, dt_licker, items_pick). A player's movie
 with its own sound track: the same with both. Not tried: a sound device, File
 #1, Linux and Android builds, play over the network.
+
+### A build without the console's parts
+
+`PS2HOST_NATIVE_ONLY` (CMake, off unless asked for; `port.py build --native-only`, which builds in
+`build/port/cmake-native`) leaves out of the program what a wholly native port no longer runs: the IOP's interpreter,
+its libraries and its servers (`iop_vm`, `iop_libs`, `iop_inet`, `iop`, `cdvd`, `fileio`, `loadfile`, `iopheap`,
+`mcserv`), the SPU2 (`spu2`, and `sound_check`, which measures against it) and the IPU (`ipu`). They are not compiled.
+
+- The sound needs none of them. In native play nothing is written to the SPU2's registers and nothing read back, so
+  there is no store of them either: `mixer::Native()` is always true, and the driver's libsd calls are empty.
+- What the driver still needs is `sound_clock.cpp`, in both builds: the sound worker, the 240 Hz ticks and the count of
+  the samples due. With the IOP in the build its loop (`iop::Run`) calls the ticks and the mixing between its own
+  steps; without it `sound_clock::Run` is the loop, in the same order.
+- `without_iop.cpp` answers what the scheduler and the devices ask of the IOP: nothing waits, nothing comes. The
+  controllers' server (`dbc.cpp`) and a port's own (`RegisterRpcServer`) stay, called where the game asks
+  (`BoundRpcServer`, `AnswerRpc`, `rpc_servers.cpp`).
+- The port must do the rest natively: files, streams, movies, the sound driver, the memory card. One that runs a
+  module of its game's (`iop::RunModule`) does not link in this build. `native_sound=0` and `PS2HOST_SOUND_NATIVE=0` or
+  `=check` are said in the log and passed over.
+- The host's tests of the left out parts are left out too.
 
 ### Several of them at once: parts
 

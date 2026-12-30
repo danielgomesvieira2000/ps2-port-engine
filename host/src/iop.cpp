@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "rpc_servers.h"
 #include "ps2host/host.h"
 #include "ps2host/iop_census.h"
 #include "ps2host/iop_vm.h"
@@ -41,10 +42,6 @@ namespace {
 constexpr u32 kChangeSaddr = 0x80000000u, kSetSreg = 0x80000001u, kReset = 0x80000003u;
 constexpr u32 kRpcEnd = 0x80000008u, kRpcBind = 0x80000009u, kRpcCall = 0x8000000Au;
 constexpr u32 kSif0Channel = 5;
-// Where the host pretends each bound server lives in IOP memory: never read by
-// the EE, only compared with zero (bound or not) and handed back on calls.
-constexpr u32 kServerBase = 0x00180000u;
-
 struct Reply {
     std::vector<u8> packet;
     u64 due_ns = 0;                      // not before (ClockNs); 0: at once
@@ -53,7 +50,6 @@ struct Reply {
 struct Iop {
     u32 receive_buffer = 0;              // the EE's, from command 0x80000000
     std::map<u32, u32> sregs;            // software registers, command 0x80000001
-    std::map<u32, u32> servers;          // server id -> pretended IOP address
     std::deque<Reply> replies;           // packets for the EE, not yet delivered
     u64 next_delay_ns = 0;               // DelayRpcReply's, for the next RPC end
 };
@@ -61,11 +57,6 @@ struct Iop {
 Iop& I() {
     static Iop iop;
     return iop;
-}
-
-std::map<u32, RpcServer>& Servers() {
-    static std::map<u32, RpcServer> servers;
-    return servers;
 }
 
 u32 Word(const std::vector<u8>& bytes, std::size_t at) {
@@ -115,67 +106,6 @@ std::string Hex(u32 value) {
     return text;
 }
 
-// An RPC server's number and, for the census, whose it is.
-std::string ServerName(u32 sid) {
-    const char* name = "";
-    switch (sid) {
-        case 0x80000001u: name = "files (fileio)"; break;
-        case 0x80000003u: name = "IOP memory (iopheap)"; break;
-        case 0x80000006u: name = "modules (loadfile)"; break;
-        case 0x80000592u: name = "the drive's start"; break;
-        case 0x80000593u: name = "the drive's S-commands"; break;
-        case 0x80000595u: name = "the drive's N-commands"; break;
-        case 0x80000597u: name = "the drive's file search"; break;
-        case 0x8000059Au: case 0x8000059Cu: name = "the drive's readiness"; break;
-        case 0x80000400u: name = "memory cards (mcserv)"; break;
-        case 0x80000211u: name = "a USB keyboard"; break;
-        case 0x80001300u: name = "controllers (dbcman)"; break;
-        case 0x90000200u: name = "CRI's sound driver"; break;
-        case 0x00000000u: name = "the game's sound driver"; break;
-        case 0x00000001u: name = "the game's sound driver, questions"; break;
-    }
-    return Hex(sid) + (*name ? std::string(" ") + name : std::string());
-}
-
-// Where a server of the host's pretends to live, given one when first bound.
-u32 ServerAddress(u32 sid) {
-    Iop& iop = I();
-    u32& server = iop.servers[sid];
-    if (!server) server = kServerBase + 0x400 * u32(iop.servers.size());
-    return server;
-}
-
-// A call to a server of the host's: what it returns written to the EE.
-void Answer(const char* counted, u32 server, u32 procedure, const std::vector<u8>& data, u32 receive, u32 receive_size) {
-    Iop& iop = I();
-    u32 sid = 0;
-    for (const auto& [id, address] : iop.servers)
-        if (address == server) sid = id;
-    if (iop_census::On())
-        iop_census::Count(counted, ServerName(sid) + " procedure " + Hex(procedure), data.size() + receive_size);
-    std::vector<u8> reply;
-    auto implemented = Servers().find(sid);
-    if (implemented != Servers().end()) {
-        reply = implemented->second(procedure, data);
-    } else {
-        // Who called: the library function behind the RPC, for naming it.
-        std::string callers;
-        const std::vector<u32>& calls = CurrentCalls();
-        for (std::size_t i = calls.size() > 4 ? calls.size() - 4 : 0; i < calls.size(); ++i)
-            callers += " " + Hex(calls[i]);
-        Note("call " + Hex(sid) + " " + std::to_string(procedure),
-             "SIF: call to IOP server " + Hex(sid) + ", procedure " +
-             std::to_string(procedure) + ", " + std::to_string(data.size()) +
-             " bytes sent (no host implementation: answered with zeros); from" + callers);
-    }
-    Memory& m = GuestMemory();
-    if (receive && receive_size) {
-        std::vector<u8> answer(receive_size, 0);
-        std::memcpy(answer.data(), reply.data(), std::min<std::size_t>(reply.size(), receive_size));
-        m.WriteBytes(receive, answer.data(), answer.size());
-    }
-}
-
 void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
     Iop& iop = I();
     const u32 command = Word(packet, 8);
@@ -207,7 +137,7 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
         }
         case kRpcBind: {
             const u32 sid = Word(packet, 32);
-            if (iop_census::On()) iop_census::Count("RPC servers bound", ServerName(sid));
+            if (iop_census::On()) iop_census::Count("RPC servers bound", RpcServerName(sid));
             u32 vm_server = 0, buffer = 0, cbuffer = 0;
             if (iop::RpcServer(sid, &vm_server, &buffer, &cbuffer)) {
                 Note("bind " + Hex(sid), "SIF: bound to IOP server " + Hex(sid) +
@@ -215,9 +145,9 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
                 QueueEnd(packet, kRpcBind, vm_server, buffer, cbuffer);
                 return;
             }
-            const u32 server = ServerAddress(sid);
+            const u32 server = RpcServerAddress(sid);
             Note("bind " + Hex(sid), "SIF: bound to IOP server " + Hex(sid) +
-                 (Servers().count(sid) ? "" : " (no host implementation yet)"));
+                 (HasRpcServer(sid) ? "" : " (no host implementation yet)"));
             QueueEnd(packet, kRpcBind, server, server + 0x100, server + 0x200);
             return;
         }
@@ -227,9 +157,7 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
             const u32 procedure = Word(packet, 32), receive = Word(packet, 40);
             const u32 receive_size = Word(packet, 44), server = Word(packet, 52);
             if (census::On()) {
-                u32 id = server;                // (a module's own server by its address: sceSifBindRpc's note names it)
-                for (const auto& [known, address] : iop.servers)
-                    if (address == server) id = known;
+                const u32 id = BoundRpcId(server, server);  // (a module's own server by its address: sceSifBindRpc's note names it)
                 census::Count(census::Kind::Rpc, id, procedure);
             }
             if (iop::OwnsServer(server)) {
@@ -238,7 +166,7 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
                 iop::RpcCall(server, procedure, Word(packet, 36), receive, receive_size, packet);
                 return;
             }
-            Answer("RPC calls", server, procedure, data, receive, receive_size);
+            CallRpcServer("RPC calls", server, procedure, data, receive, receive_size);
             QueueEnd(packet, kRpcCall, server, server + 0x100, server + 0x200);
             return;
         }
@@ -260,20 +188,6 @@ void Command(const std::vector<u8>& packet, const std::vector<u8>& data) {
 }
 
 }  // namespace
-
-void RegisterRpcServer(u32 sid, RpcServer server) { Servers()[sid] = std::move(server); }
-
-u32 BoundRpcServer(u32 sid) {
-    u32 server = 0, buffer = 0, cbuffer = 0;
-    if (iop::RpcServer(sid, &server, &buffer, &cbuffer)) return 0;
-    if (iop_census::On()) iop_census::Count("servers bound without the SIF", ServerName(sid));
-    return ServerAddress(sid);
-}
-
-void AnswerRpc(u32 server, u32 procedure, const std::vector<u8>& data, u32 receive, u32 receive_size) {
-    Answer("calls answered without the SIF", server, procedure, data, receive, receive_size);
-    I().next_delay_ns = 0;
-}
 
 // SifSetDma: the transfers the EE queues for the IOP. A command packet is the
 // one that starts with a header naming a SIF command; a transfer before it in
@@ -306,7 +220,7 @@ void SifDma(u32 transfers, u32 count) {
             // for the host's own servers is bound for their pretended
             // addresses, above any module's memory.
             const u32 physical = dest & 0x1FFFFFFFu;
-            if (physical < kServerBase)
+            if (physical < kRpcServerBase)
                 m.WriteBytes(kIopRamBase + physical, bytes.data(), size);
             static const bool sif_log = std::getenv("PS2HOST_SIF_LOG") != nullptr;
             if (sif_log)

@@ -8,7 +8,7 @@
  * SD_S_KON | core, SD_VA_SSA | voice << 1 | core, ...
  *
  * And the IOP's clock for it: AddHostTimer runs a function every `period_us`
- * of the IOP's time, where the IOP's own hardware timers fire (iop_vm.cpp) -
+ * of the IOP's time, where the IOP's own hardware timers fire (sound_clock.cpp) -
  * a driver's 240 Hz tick at the moments the module's thread was woken.
  */
 #pragma once
@@ -21,6 +21,23 @@ namespace ps2host::libsd {
 using u32 = std::uint32_t;
 using s32 = std::int32_t;
 
+#if PS2HOST_NATIVE_ONLY
+/* A native-only build has no model of the sound chip to write: the mixer
+   (mixer.h) is all that plays, and nothing asks for one (mixer::Spu2 is
+   false). */
+inline void Init() {}
+inline void SetParam(u32, u32) {}
+inline u32 GetParam(u32) { return 0; }
+inline void SetSwitch(u32, u32) {}
+inline u32 GetSwitch(u32) { return 0; }
+inline void SetAddr(u32, u32) {}
+inline u32 GetAddr(u32) { return 0; }
+inline void SetCoreAttr(u32, u32) {}
+inline void SetEffectAttr(u32, u32, s32, s32, u32, u32) {}
+inline void Write(u32, const std::uint8_t*, u32) {}
+inline void SetNativeMix(bool) {}
+inline void SetOffEffectIdle(bool) {}
+#else
 /* sceSdInit(0): every voice of both cores mixed dry and into the effect. */
 void Init();
 void SetParam(u32 entry, u32 value);
@@ -33,8 +50,6 @@ void SetCoreAttr(u32 entry, u32 value);
 /* sceSdSetEffectAttr(core, {mode, depth L/R, delay, feedback}); mode | 0x100
    clears the effect's work area as libsd does. */
 void SetEffectAttr(u32 core, u32 mode, s32 depth_left, s32 depth_right, u32 delay, u32 feedback);
-/* sceSdNote2Pitch(center note, center fine, note, fine). */
-u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine);
 /* Sound memory written (a sceSdVoiceTrans's effect). */
 void Write(u32 spu_address, const std::uint8_t* data, u32 size);
 
@@ -45,6 +60,10 @@ void SetNativeMix(bool on);
    write zeros at its work area's end - inside the other core's when a game
    gives both the same end (Outbreak: clicks in the reverb, now and then). */
 void SetOffEffectIdle(bool on);
+#endif
+
+/* sceSdNote2Pitch(center note, center fine, note, fine). */
+u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine);
 
 /* A function run every `period_us` of the IOP's time, from the IOP's timer
    service, until the program ends. */

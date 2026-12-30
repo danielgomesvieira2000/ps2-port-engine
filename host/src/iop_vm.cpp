@@ -19,6 +19,7 @@
  */
 
 #include "iop_vm_internal.h"
+#include "sound_clock.h"
 #include "ps2host/libsd.h"
 
 #include <chrono>
@@ -142,8 +143,7 @@ u32 Vm::LargestFree() const {
 }
 
 u64 Vm::NowUs() const {
-    static const u64 start = ClockNs();
-    return (ClockNs() - start) / 1000;
+    return sound_clock::NowUs();
 }
 
 Vm& TheVm() {
@@ -398,7 +398,7 @@ void Run(u64 slice) {
     // (With no IOP code left - the sound's drivers native - the SPU2 still
     // plays from the start, as it did beside the modules' threads.)
     if (vm.threads.empty() && vm.alarms.empty() && vm.completions.empty() &&
-        vm.hard_timers.empty() && vm.host_timers.empty() && !SoundEnabled()) return;
+        vm.hard_timers.empty() && !sound_clock::HasTicks() && !SoundEnabled()) return;
     const u64 start = vm.instructions;
     bool idle = !g_iop_held;        // nothing to run since the last Run: the sound may catch up
     for (;;) {
@@ -430,11 +430,7 @@ void Run(u64 slice) {
             timer.compare = next;
             timer.due_us = std::max(timer.due_us + HardTimerPeriodUs(timer), now);
         }
-        for (Vm::HostTimer& timer : vm.host_timers) {
-            if (now < timer.due_us) continue;
-            libsd::Post(timer.tick);        // on the sound worker, in order with the samples (or here)
-            timer.due_us = std::max(timer.due_us + timer.period_us, now);
-        }
+        sound_clock::Ticks(now);        // a native driver's (libsd::AddHostTimer)
         Thread* best = nullptr;
         for (auto& [id, t] : vm.threads)
             if (t.ready && (!best || t.priority < best->priority ||
@@ -814,10 +810,3 @@ std::string Report() {
 
 }  // namespace iop
 }  // namespace ps2host
-
-namespace ps2host::libsd {
-void AddHostTimer(std::uint64_t period_us, std::function<void()> tick) {
-    iop::Vm& vm = iop::TheVm();
-    vm.host_timers.push_back({period_us, vm.NowUs() + period_us, std::move(tick)});
-}
-}  // namespace ps2host::libsd

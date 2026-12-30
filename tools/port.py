@@ -370,16 +370,21 @@ def pgo_profile(game) -> str:
     return os.path.abspath(game.path(os.path.join(game.build, "port", "pgo.profdata")))
 
 
-def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
+def build(game, generated: str, sse4: bool = False, pgo: str = "", native_only: bool = False) -> str:
     """Configure and build the port; returns the executable's path. `sse4`:
     the build for processors without AVX2 (PS2HOST_AVX2=OFF), in a folder of
     its own, copied beside the main build as <name>-sse4.exe - which the main
     build starts on such a processor (engine/host/src/cpu_check.cpp). The
     compiler: clang-cl when installed (_clang_cl), else MSVC's. `pgo`:
     "generate" for the build that counts (a folder of its own: pgo below),
-    "off" for none; by default the profile `pgo` made, if there is one."""
+    "off" for none; by default the profile `pgo` made, if there is one.
+    `native_only`: without the emulated second processor and what belongs to
+    it (PS2HOST_NATIVE_ONLY, host/CMakeLists.txt), in cmake-native - its sse4
+    build in cmake-sse4-native, copied beside it."""
     source = game.path("port")
     folder = "cmake-pgo-generate" if pgo == "generate" else "cmake-sse4" if sse4 else "cmake"
+    if native_only:
+        folder += "-native"
     binary = game.path(os.path.join(game.build, "port", folder))
     os.makedirs(binary, exist_ok=True)
     cmake = _visual_studio_tool("CMake", "bin", "cmake.exe")
@@ -405,9 +410,9 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
         handle.write('@echo off\ncall "%s" >nul\n' % cppcheck.find_vcvars())
         handle.write('"%s" -S "%s" -B "%s" -G Ninja -DCMAKE_BUILD_TYPE=Release '
                      '-DCMAKE_MAKE_PROGRAM="%s" -DPS2_GENERATED_DIR="%s" -DPS2HOST_AVX2=%s "-DPS2HOST_PGO=%s"'
-                     ' -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d%s >nul || exit /b 1\n'
+                     ' -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d -DPS2HOST_NATIVE_ONLY=%s%s >nul || exit /b 1\n'
                      % (cmake, source, binary, ninja, generated.replace("\\", "/"), "OFF" if sse4 else "ON",
-                        profile, lto, _build_jobs(), compilers))
+                        profile, lto, _build_jobs(), "ON" if native_only else "OFF", compilers))
         handle.write('"%s" --build "%s" -j %d || exit /b 1\n' % (cmake, binary, _build_jobs()))
     result = subprocess.run(["cmd", "/c", script], capture_output=True, text=True)
     if result.returncode:
@@ -427,12 +432,13 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "") -> str:
     if result.returncode:
         raise SystemExit("the host's own tests failed")
     if sse4:
-        beside = game.path(os.path.join(game.build, "port", "cmake", target + "-sse4.exe"))
+        beside = game.path(os.path.join(game.build, "port", "cmake-native" if native_only else "cmake", target + "-sse4.exe"))
         os.makedirs(os.path.dirname(beside), exist_ok=True)
         shutil.copyfile(executable, beside)
         executable = beside
-    print("built %s (%s%s%s)" % (executable, "clang-cl" if clang else "MSVC",
-                                 ", profile-guided" if profile else "", ", ThinLTO" if lto == "ON" else ""))
+    print("built %s (%s%s%s%s)" % (executable, "clang-cl" if clang else "MSVC",
+                                 ", profile-guided" if profile else "", ", ThinLTO" if lto == "ON" else "",
+                                 ", native only" if native_only else ""))
     return executable
 
 
@@ -537,6 +543,9 @@ def main(argv=None) -> int:
                         help="build: the build for processors without AVX2 (<name>-sse4.exe beside the main one)")
     parser.add_argument("--no-pgo", action="store_true",
                         help="build: without the profile `pgo` made (build/port/pgo.profdata)")
+    parser.add_argument("--native-only", action="store_true",
+                        help="build: without the emulated second processor, sound chip, film decoder and card service "
+                             "(PS2HOST_NATIVE_ONLY; build/port/cmake-native)")
     parser.add_argument("--rounds", type=int, default=60,
                         help="build-and-run rounds to translate code found at run time")
     # The port's own options follow "--"; port.py's own (--sse4, --no-pgo ...)
@@ -553,7 +562,7 @@ def main(argv=None) -> int:
         executable = game.path(os.path.join(game.build, "port", "cmake", target + ".exe"))
         return run(game, executable, extra)
     if args.action == "build":
-        build(game, generate(game), sse4=args.sse4, pgo="off" if args.no_pgo else "")
+        build(game, generate(game), sse4=args.sse4, pgo="off" if args.no_pgo else "", native_only=args.native_only)
         return 0
     if args.action == "pgo":
         pgo(game, generate(game))

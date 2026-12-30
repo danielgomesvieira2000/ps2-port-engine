@@ -204,7 +204,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--game", required=True, help="the game's directory (with game.json)")
     parser.add_argument("--platform", default="windows", choices=("windows", "linux"))
+    parser.add_argument("--native-only", action="store_true",
+                        help="windows: the builds of port.py build --native-only")
     args = parser.parse_args()
+    if args.native_only and args.platform != "windows":
+        fail("--native-only: the Windows package alone")
     game = os.path.abspath(args.game)
     root = os.path.normpath(os.path.join(ENGINE, ".."))
     target = os.path.basename(os.path.normpath(game))
@@ -214,7 +218,7 @@ def main():
     version = spec.get("version", "0.0.0")
     release = spec.get("release") or {}
     build = os.path.join(game, "build")
-    cmake = os.path.join(build, "port", "cmake")
+    cmake = os.path.join(build, "port", "cmake-native" if args.native_only else "cmake")
     if args.platform == "linux":
         return package_linux(game, target, title, version, release, build, cmake, root)
     exe = os.path.join(cmake, target + ".exe")

@@ -33,9 +33,11 @@
 #include "ps2host/settings.h"
 #include "ps2host/run.h"
 #include "ps2host/scene_2d.h"
+#if !PS2HOST_NATIVE_ONLY            // (their tests go with them: a native-only build has none of the three)
 #include "ps2host/ipu.h"
 #include "iop_vm_internal.h"
 #include "spu2.h"
+#endif
 #include "ps2host/mixer.h"
 #include "ps2host/music.h"
 #include "ps2host/mc2.h"
@@ -1496,6 +1498,7 @@ void VuFlagsOfAResultIntoVf0() {
     Check(vu.regs.vf[0][0] == 0 && vu.regs.vf[0][2] == 0 && vu.regs.vf[0][3] == f(1), "VU: VF0 stays 0, 0, 0, 1");
 }
 
+#if !PS2HOST_NATIVE_ONLY
 // The IPU: FDEC and VDEC on known bits, and BDEC on two intra macroblocks of
 // flat blocks (DC only), the second split over the input FIFO's quadwords
 // so that it runs out of data after its first block's DC - retried, the
@@ -1558,6 +1561,7 @@ void IpuDecodesAndRetriesCleanly() {
     Check(((m.Read(0x10002010u, 4) >> 15) & 1) && u32(m.Read(0x10002030u, 4)) == 0x000001B3u,
           "IPU: BDEC goes over a slice's stuffing to the start code (SCD)");
 }
+#endif
 
 // MAX and MINI hand back an operand as it is: Burnout 3's car microcode
 // builds its GIF tag's REGS (0x412, a denormal as a float) with LOI and MAXI;
@@ -1632,6 +1636,7 @@ void VuMaxKeepsADenormal() {
     Check(vu.regs.vf[1][2] == 0x412 && vu.regs.vf[2][2] == 0, "VU: MAXI and MINII compare and keep the bits");
 }
 
+#if !PS2HOST_NATIVE_ONLY
 // The IOP interpreter against emu.py, the verified R5900 interpreter: one MIPS I
 // instruction per vector (engine/tools/iop_vectors.py).
 struct CpuVector {
@@ -1673,6 +1678,7 @@ void IopInstructionsMatchTheR5900() {
     }
     Check(failures == 0, "every IOP instruction vector matches");
 }
+#endif
 
 // ---- a port's own save files (save_file.h)
 
@@ -1872,6 +1878,7 @@ void PanelOpensUnlessLeftOut() {
 
 }  // namespace
 
+#if !PS2HOST_NATIVE_ONLY
 // A core's sound-data input (a block transfer's PCM): heard at its BVOL in the
 // dry mix MMIX lets it into; silent at BVOL 0, and once stopped.
 void SpuPlaysItsSoundDataInput() {
@@ -2243,6 +2250,7 @@ void SpuDecodesAdpcmAndPlaysAVoice() {
     Check(loud_late > 100, "SPU2: the reverb's tail, long after the sound ended");
     Check(wet.SetEffectAttr(0, 10, 0, 0, 0, 0) == -1, "SPU2: no eleventh preset");
 }
+#endif
 
 // Two overlays loaded at the same address: a call runs the function of the one
 // whose code is in memory, and FlushCache makes a call look again.
@@ -2782,6 +2790,7 @@ void WorldScaleFollowsTheGpu() {
     }
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void MixerPlaysAsTheSpu2() {
     using ps2host::iop::Spu2;
     namespace mixer = ps2host::mixer;
@@ -2935,6 +2944,7 @@ void MixerPlaysAsTheSpu2() {
         Check(level > -45 && wrong < -80 && most < 0.003, "mixer: the SPU2's sound, within its rounding");
     }
 }
+#endif
 
 // The console's gap in the echo (Reverb::Beside) is not in the game's sound:
 // the same as with bus 0's reverb in memory of its own, for as long as 5 turns
@@ -3206,6 +3216,7 @@ int main(int argc, char** argv) {
     VuFlagsOfAResultIntoVf0();
     VuMaxKeepsADenormal();
     MmiLanesAreScalar();
+#if !PS2HOST_NATIVE_ONLY
     IpuDecodesAndRetriesCleanly();
     IopInstructionsMatchTheR5900();
     SpuDecodesAdpcmAndPlaysAVoice();
@@ -3214,8 +3225,11 @@ int main(int argc, char** argv) {
     SpuReverbHasNoImage();
     SpuInterpolatesAsTheHardware();
     SpuRoutesCore0ThroughCore1();
+#endif
     WorldScaleFollowsTheGpu();
+#if !PS2HOST_NATIVE_ONLY
     MixerPlaysAsTheSpu2();
+#endif
     EchoHasNoGap();
     MixerTakesTheHostsInputs();
     PartsOfTheMixer();

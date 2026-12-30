@@ -224,8 +224,14 @@ void UsePath(Path path);
    registered before they are (the host calls SettingsLoaded). */
 void ChooseWith(std::function<Path()> choose);
 void SettingsLoaded();
+#if PS2HOST_NATIVE_ONLY
+/* (a native-only build has no model: Native, whatever is asked - and said in the log) */
+constexpr bool Native() { return true; }
+constexpr bool Spu2() { return false; }
+#else
 bool Native();                  // the mixer plays (Native, Check)
 bool Spu2();                    // the SPU2's model is driven (Spu2, Check)
+#endif
 /* The mixer that is heard: the part's in use. */
 Mixer& Main();
 

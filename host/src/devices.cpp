@@ -1020,7 +1020,9 @@ void InstallDevices() {
     m.OnRead(0x1000F000u, [](u32, u64) { return u64(IntcStat()); });     // INTC_STAT
     m.OnWrite(0x1000F000u, [](u32, u64 value) { ClearIntcStat(u32(value) & 0x7FFFu); });
     InstallTimers();
+#if !PS2HOST_NATIVE_ONLY
     InstallIpu();
+#endif
 }
 
 }  // namespace ps2host

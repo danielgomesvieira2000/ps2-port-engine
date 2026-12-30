@@ -197,17 +197,4 @@ void Compare(std::uint64_t first, std::uint32_t count) {
 
 void Close() { C().Close(); }
 
-double ThreadSeconds() {
-#ifdef _WIN32
-    FILETIME a, b, kernel, user;
-    GetThreadTimes(GetCurrentThread(), &a, &b, &kernel, &user);
-    const auto seconds = [](const FILETIME& t) { return double(std::uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime) / 1e7; };
-    return seconds(kernel) + seconds(user);
-#else
-    timespec t{};
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-    return double(t.tv_sec) + double(t.tv_nsec) / 1e9;
-#endif
-}
-
 }  // namespace ps2host::sound_check

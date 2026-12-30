@@ -579,13 +579,27 @@ void Mixer::Mix(u64 first, std::size_t count, const MixTaken* inputs, float* out
 // ---------------------------------------------------------------- which plays
 
 namespace {
-Path g_path = Path::Spu2;
 std::function<Path()> g_choose;
 }
 
 void ChooseWith(std::function<Path()> choose) { g_choose = std::move(choose); }
 void SettingsLoaded() {
     if (g_choose) UsePath(g_choose());
+}
+
+#if PS2HOST_NATIVE_ONLY
+Path AskedPath() {
+    const char* asked = std::getenv("PS2HOST_SOUND_NATIVE");
+    const std::string value = asked ? asked : Setting("native_sound", "1");
+    if (value != "1" && value != "on")
+        std::fprintf(stderr, "[sound] %s=%s: this build does not have the sound chip's model; the port's own mixer plays\n",
+                     asked ? "PS2HOST_SOUND_NATIVE" : "native_sound", value.c_str());
+    return Path::Native;
+}
+void UsePath(Path) {}
+#else
+namespace {
+Path g_path = Path::Spu2;
 }
 
 Path AskedPath() {
@@ -604,6 +618,7 @@ void UsePath(Path path) {
 }
 bool Native() { return g_path != Path::Spu2; }
 bool Spu2() { return g_path != Path::Native; }
+#endif
 
 namespace {
 struct Part {

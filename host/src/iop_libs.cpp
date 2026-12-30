@@ -21,12 +21,7 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <deque>
-#include <mutex>
-#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +38,7 @@
 #include "ps2host/libsd.h"
 #include "ps2host/mixer.h"
 #include "sound_check.h"
+#include "sound_clock.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
@@ -1103,10 +1099,7 @@ Outcome SdGetCoreAttr(Vm&, Context& c) { return Ret(c, S().spu.GetCoreAttr(c.r[4
 
 // Pitch: 0x1000 plays a sample at its recorded rate; a semitone is 2^(1/12).
 Outcome SdNote2Pitch(Vm&, Context& c) {
-    const double semitones = (double(s32(c.r[6] & 0xFFFF)) - double(c.r[4] & 0xFFFF)) +
-                             (double(s16(c.r[7] & 0xFFFF)) - double(c.r[5] & 0xFFFF)) / 128.0;
-    const double pitch = 4096.0 * std::pow(2.0, semitones / 12.0);
-    return Ret(c, u32(pitch > 0x3FFF ? 0x3FFF : pitch));
+    return Ret(c, libsd::Note2Pitch(c.r[4], c.r[5], c.r[6], c.r[7]));
 }
 
 Outcome SdPitch2Note(Vm&, Context& c) {
@@ -1403,52 +1396,15 @@ bool SoundEnabled() { return S().spu.HasOutput(); }
 
 void EnableSound() {
     S().spu.SetOutput([](const Spu2::s16* frames, u32 count) { AudioFrames(frames, count); });
+    sound_clock::Hear();
 }
-
-namespace {
-/* The port's own mixer in the SPU2's place (mixer::Native): the samples due
-   counted here, the host's inputs taken for them, the mixing posted. */
-bool MixerRun(Sound& s, u64 now) {
-    static mixer::SampleClock clock;
-    u64 first = 0;
-    const u32 count = clock.Due(now, &first);
-    if (count) {
-        auto taken = std::make_shared<MixTaken>();
-        const bool heard = s.spu.HasOutput();
-        if (heard) *taken = AudioTake(count, true);
-        libsd::Post([first, count, taken, heard] {
-            Timed timed(Section::Spu2);
-            static thread_local std::vector<float> frames;      // (the worker's: it outlives the program's end)
-            frames.assign(2 * std::size_t(count), 0.0f);
-            if (mixer::Spu2()) sound_check::Mix(S().spu, first, count, *taken);     // (the reference, for the same frames)
-            mixer::MixParts(first, count, taken->loading ? nullptr : taken.get(), frames.data());
-            if (taken->loading) std::fill(frames.begin(), frames.end(), 0.0f);
-            if (mixer::Spu2()) sound_check::Compare(first, count);
-            if (heard) AudioFramesMixed(frames.data(), count);
-        });
-        libsd::Flush();
-    }
-    return clock.PlayedUs() + 21 < now;
-}
-/* PS2HOST_SOUND_TIME=1: the game's thread's time spent on the sound, and (as
-   the program ends) the sound worker's processor time. */
-bool g_time_sound = false;
-u64 g_sound_ns = 0;
-struct GameThreadTime {
-    std::chrono::steady_clock::time_point begun;
-    GameThreadTime() { if (g_time_sound) begun = std::chrono::steady_clock::now(); }
-    ~GameThreadTime() {
-        if (g_time_sound) g_sound_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begun).count());
-    }
-};
-}  // namespace
 
 // Due sound interrupts: a voice transfer's completion, a block transfer's
 // half-buffer. Called by the interpreter's scheduler (iop_vm.cpp).
 bool SoundInterrupts(Vm& vm, bool idle) {
     Sound& s = S();
-    const GameThreadTime timed_here;
-    if (mixer::Native()) return MixerRun(s, vm.NowUs());
+    const sound_clock::GameThreadTime timed_here;
+    if (mixer::Native()) return sound_clock::Mix(vm.NowUs());      // the port's own mixer in the SPU2's place
     if (libsd::OffThread()) {
         // No IOP code drives the SPU2: the samples due counted here, the
         // host's streams taken for them, the mixing posted to the worker.
@@ -1587,108 +1543,13 @@ std::string SoundIrqTrace() {
 
 // ---------------------------------------------------------------- libsd for native code (ps2host/libsd.h)
 
+namespace ps2host::sound_clock {
+void MixReference(std::uint64_t first, std::uint32_t count, const MixTaken& taken) { sound_check::Mix(iop::S().spu, first, count, taken); }
+void MakeReference() { (void)iop::S(); }
+}  // namespace ps2host::sound_clock
+
 namespace ps2host::libsd {
 using iop::S;
-
-namespace {
-// The sound worker: a queue run in order on its own thread. Kept for the
-// process's life (never destroyed: it is drained at exit, before the audio
-// device and the SPU2 go).
-struct Worker {
-    std::mutex lock;
-    std::condition_variable wake, done;
-    std::deque<std::vector<std::function<void()>>> queue;    // batches
-    bool busy = false;
-    std::vector<std::function<void()>> gathering;            // the IOP's thread's, not yet handed over
-};
-Worker& W() {
-    static Worker* worker = new Worker;
-    return *worker;
-}
-std::atomic<bool> g_off_thread{false};
-thread_local bool t_worker = false;
-constexpr std::size_t kMostQueued = 1024;    // batches ahead of the worker (seconds of sound): the IOP's thread waits
-
-void WorkerLoop() {
-    t_worker = true;
-    Worker& w = W();
-    for (;;) {
-        std::vector<std::function<void()>> batch;
-        {
-            std::unique_lock<std::mutex> hold(w.lock);
-            w.wake.wait(hold, [&] { return !w.queue.empty(); });
-            batch = std::move(w.queue.front());
-            w.queue.pop_front();
-            w.busy = true;
-        }
-        for (auto& work : batch) work();
-        {
-            std::lock_guard<std::mutex> hold(w.lock);
-            w.busy = false;
-        }
-        w.done.notify_all();
-    }
-}
-
-void DrainAtExit() {
-    Finish();
-    g_off_thread = false;               // what comes after (nothing, as a rule) runs where it is
-}
-}  // namespace
-
-void Finish() {
-    if (iop::g_time_sound)
-        Post([] {
-            std::fprintf(stderr, "[sound] the worker's processor time %.2f s; the game's thread on the sound %.2f s\n",
-                         sound_check::ThreadSeconds(), double(iop::g_sound_ns) / 1e9);
-        });
-    iop::g_time_sound = false;
-    Drain();
-}
-
-void RunOffThread(bool on) {
-    if (!on || g_off_thread) return;
-    // The audio device and the SPU2 made before the exit hook is set: their
-    // destructors then run after it (the worker drained into them).
-    (void)AudioActive();
-    (void)S();
-    iop::g_time_sound = std::getenv("PS2HOST_SOUND_TIME") != nullptr;
-    std::thread(WorkerLoop).detach();
-    std::atexit(DrainAtExit);
-    g_off_thread = true;
-}
-
-bool OffThread() { return g_off_thread && !t_worker; }
-
-void Post(std::function<void()> work) {
-    if (!OffThread()) {
-        work();
-        return;
-    }
-    // Gathered; handed over a batch at a time (Flush: each IOP run's samples).
-    W().gathering.push_back(std::move(work));
-}
-
-void Flush() {
-    if (!OffThread()) return;
-    Worker& w = W();
-    if (w.gathering.empty()) return;
-    {
-        std::unique_lock<std::mutex> hold(w.lock);
-        w.done.wait(hold, [&] { return w.queue.size() < kMostQueued; });
-        w.queue.push_back(std::move(w.gathering));
-    }
-    w.gathering.clear();
-    w.wake.notify_one();
-}
-
-void Drain() {
-    if (!OffThread()) return;
-    Flush();
-    Worker& w = W();
-    std::unique_lock<std::mutex> hold(w.lock);
-    w.done.wait(hold, [&] { return w.queue.empty() && !w.busy; });
-}
 
 void Init() {
     // As sceSdInit is answered (SdInit): every voice of both cores mixed, dry and into the effect.
@@ -1706,13 +1567,6 @@ u32 GetAddr(u32 entry) { Drain(); return S().spu.GetAddr(entry & 0xFFFF); }
 void SetCoreAttr(u32 entry, u32 value) { Post([=] { S().spu.SetCoreAttr(entry & 0xFFFF, value); }); }
 void SetEffectAttr(u32 core, u32 mode, s32 depth_left, s32 depth_right, u32 delay, u32 feedback) {
     Post([=] { S().spu.SetEffectAttr(core, mode, depth_left, depth_right, delay, feedback); });
-}
-u32 Note2Pitch(u32 center_note, u32 center_fine, u32 note, u32 fine) {
-    // As the modules' sceSdNote2Pitch is answered (SdNote2Pitch).
-    const double semitones = (double(s32(note & 0xFFFF)) - double(center_note & 0xFFFF)) +
-                             (double(std::int16_t(fine & 0xFFFF)) - double(center_fine & 0xFFFF)) / 128.0;
-    const double pitch = 4096.0 * std::pow(2.0, semitones / 12.0);
-    return u32(pitch > 0x3FFF ? 0x3FFF : pitch);
 }
 void Write(u32 spu_address, const std::uint8_t* data, u32 size) {
     if (!OffThread()) {

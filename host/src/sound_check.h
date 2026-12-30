@@ -29,6 +29,12 @@ class Spu2;
 
 namespace ps2host::sound_check {
 
+#if PS2HOST_NATIVE_ONLY
+/* (no model to compare with in a native-only build) */
+inline void Started(int, int, int, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
+inline void Same(const char*, int, int, int, int) {}
+inline void Close() {}
+#else
 /* Before the first note, with mixer::UsePath(Check). */
 void Open(const std::string& prefix);
 void Started(int core, int voice, int bank, std::uint32_t sample, std::uint32_t pitch, std::uint32_t left, std::uint32_t right);
@@ -39,9 +45,7 @@ void Compare(std::uint64_t first, std::uint32_t count);
 
 /* The files finished, the values read back counted in the log. */
 void Close();
-
-/* This thread's processor time so far. */
-double ThreadSeconds();
+#endif
 
 }  // namespace ps2host::sound_check
 
