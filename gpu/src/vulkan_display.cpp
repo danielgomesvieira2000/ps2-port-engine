@@ -189,6 +189,8 @@ private:
     void StopDoneWatch();
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    bool had_swapchain_ = false;            // one was made: a surface that goes is made again (CreateSwapchain)
+    bool lose_present_ = false;             // (PS2HOST_SURFACE_LOST's: this present's)
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     std::uint32_t family_ = 0;
@@ -553,10 +555,24 @@ void VulkanDisplay::MakeStamps() {
 }
 
 bool VulkanDisplay::CreateSwapchain() {
-    VkSurfaceCapabilitiesKHR caps;
+    VkSurfaceCapabilitiesKHR caps{};
 #ifdef __ANDROID__
-    // The app was in the background: its surface is gone with the window it had; one for the window there now. None yet:
-    // nothing shown, and asked again at the next picture.
+    const bool may_wait = true;
+#else
+    // (the first one ever has to be made: where Vulkan cannot show anything, another way to draw is taken)
+    const bool may_wait = had_swapchain_;
+#endif
+    // The surface went (Android: the window's in the background; a PC: the driver or the screen changed under it): another of the
+    // same window. As long as there is none, nothing is shown, and it is asked for again at the next picture.
+    const auto gone = [&](const char* what, VkResult r) {
+        if (!may_wait) return Check(r, what);
+        if (r == VK_ERROR_DEVICE_LOST) NoteResult(r);
+        static int told = 0;
+        if (told++ < 10) std::fprintf(stderr, "[display] the window's surface went (%s, VkResult %d): made again\n", what, int(r));
+        DestroySwapchain();
+        surface_gone_ = stale_ = true;
+        return true;
+    };
     if (surface_gone_.exchange(false) || !surface_) {
         DestroySwapchain();
         if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
@@ -566,13 +582,8 @@ bool VulkanDisplay::CreateSwapchain() {
             return true;
         }
     }
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps) != VK_SUCCESS) {
-        surface_gone_ = true;
-        return true;
-    }
-#else
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps);
-#endif
+    if (const VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); r != VK_SUCCESS)
+        return gone("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r);
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     extent_ = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent
@@ -661,18 +672,12 @@ bool VulkanDisplay::CreateSwapchain() {
     latency.latencyModeEnable = VK_TRUE;
     if (low_latency_) sci.pNext = &latency;
     VkSwapchainKHR created = VK_NULL_HANDLE;
-#ifdef __ANDROID__
     if (const VkResult made = vkCreateSwapchainKHR(device_, &sci, nullptr, &created);
         made == VK_ERROR_SURFACE_LOST_KHR || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || made == VK_ERROR_INITIALIZATION_FAILED) {
-        DestroySwapchain();
-        surface_gone_ = true;
-        return true;
+        return gone("vkCreateSwapchainKHR", made);
     } else if (!Check(made, "vkCreateSwapchainKHR")) {
         return false;
     }
-#else
-    if (!Check(vkCreateSwapchainKHR(device_, &sci, nullptr, &created), "vkCreateSwapchainKHR")) return false;
-#endif
     DestroySwapchain();
     swapchain_ = created;
     ApplyBoost();
@@ -683,7 +688,7 @@ bool VulkanDisplay::CreateSwapchain() {
     rendered_.resize(n);
     for (auto& s : rendered_)
         if (!Check(vkCreateSemaphore(device_, &semaphore, nullptr, &s), "vkCreateSemaphore")) return false;
-    stale_ = false;
+    stale_ = false, had_swapchain_ = true;
     return true;
 }
 
@@ -836,7 +841,14 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     t0 = stamp();
     VkFence acquire_fence = acquire_fences_[next];
     vkResetFences(device_, 1, &acquire_fence);
-    VkResult r = vkAcquireNextImageKHR(device_, swapchain_, limit, acquireds_[next], acquire_fence, index);
+    // PS2HOST_SURFACE_LOST=n (a test): at the n-th picture and each n on the surface taken as lost, every second time as it is presented.
+    static const int lose_every = std::getenv("PS2HOST_SURFACE_LOST") ? std::atoi(std::getenv("PS2HOST_SURFACE_LOST")) : 0;
+    static int asked = 0;
+    const bool lose = lose_every > 0 && ++asked % (2 * lose_every) == lose_every;
+    lose_present_ = lose_every > 0 && asked % (2 * lose_every) == 0;
+    if (lose || lose_present_) std::fprintf(stderr, "[display] a test: the surface lost (%s)\n", lose ? "at the acquire" : "at the present");
+    VkResult r = lose ? VK_ERROR_SURFACE_LOST_KHR
+                      : vkAcquireNextImageKHR(device_, swapchain_, limit, acquireds_[next], acquire_fence, index);
     over("vkAcquireNextImageKHR", t0);
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
         ++skipped_;
@@ -850,12 +862,10 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
         stale_ = true;
         return miss("the swapchain out of date", r);
     }
-#ifdef __ANDROID__
     if (r == VK_ERROR_SURFACE_LOST_KHR) {
         surface_gone_ = stale_ = true;
         return miss("the surface gone", r);
     }
-#endif
     if (r != VK_SUBOPTIMAL_KHR && !Check(r, "vkAcquireNextImageKHR")) {
         *ok = false;
         return false;
@@ -2313,6 +2323,7 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
         std::lock_guard<std::mutex> hold(g_queue_lock);
         if (!Check(vkQueueSubmit(queue_, 1, &submit, fence_), "vkQueueSubmit")) return false;
         r = vkQueuePresentKHR(queue_, &present);
+        if (lose_present_) r = VK_ERROR_SURFACE_LOST_KHR;
         // The GPU done with it: an empty submit's fence (after the copy, and
         // all drawn before on this queue), for SetGpuDoneObserver.
         const std::uint64_t tag = present_tag_.exchange(0);
@@ -2372,12 +2383,10 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
     // Android says SUBOPTIMAL for every picture of a turned screen not
     // pre-rotated (the compositor turns it): shown, and not a reason to make
     // the swapchain again.
-    const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR;
-    if (r == VK_ERROR_SURFACE_LOST_KHR) surface_gone_ = true;
     if (r == VK_SUBOPTIMAL_KHR) return true;
-#else
-    const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR;
 #endif
+    if (r == VK_ERROR_SURFACE_LOST_KHR) surface_gone_ = true;
+    const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_SURFACE_LOST_KHR;
     if (remake) stale_ = true;
     else if (!Check(r, "vkQueuePresentKHR")) return false;
     return true;
