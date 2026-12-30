@@ -83,7 +83,6 @@ private:
         bool kept_now = false;
         std::uint32_t ao_div = 2;
         std::vector<Scratch> down, up;      // the glow's chain
-        bool made = false;
     };
     enum Pass { kTint, kAo, kAoBlurX, kAoBlurY, kAoApply, kBlur, kCopy, kBloomDown, kBloomUp, kBloomApply, kGrade,
                 kSceneDepth, kDof, kSsr, kSsrApply, kAoDepth, kStretch, kFogLight, kFogLightBlur, kFog, kFogApply, kBeam, kBeamApply,
@@ -95,11 +94,13 @@ private:
     };
     static_assert(sizeof(Push) <= 128, "push constants");
 
+    /* False: no memory, `s` empty; then no other is tried for the next kWait effects. */
     bool MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, gfx::Commands* cmd,
                      gfx::Format format = gfx::Format::kRgba16Float);
     void DestroyScratch(Scratch& s);
     void Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLight& room, std::uint32_t w, std::uint32_t h, Push push);
-    Set& SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd);
+    /* The view's images, all of them; null: there is no memory for them. */
+    Set* SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd);
     gfx::Set Descriptors(const Target& t, gfx::View dst, gfx::View a, gfx::View b);
     void Dispatch(gfx::Commands* cmd, Pass pass, gfx::Set set, const Push& push, std::uint32_t w,
                   std::uint32_t h);
@@ -125,6 +126,8 @@ private:
     std::map<std::array<gfx::View, 6>, gfx::Set> descriptors_;
     std::uint32_t made_ = 0;                // descriptor sets of the pool's 1024
     std::uint32_t frame_ = 0;
+    static constexpr std::uint32_t kWait = 600;     // (some seconds of pictures)
+    std::uint32_t wait_ = 0;
     std::vector<GsEffect> flares_;
 };
 

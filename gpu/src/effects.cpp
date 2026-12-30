@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "effects_0.h"
@@ -114,16 +116,26 @@ bool GsEffects::Init(gfx::PipelineCache cache) {
 }
 
 bool GsEffects::MakeScratch(Scratch& s, std::uint32_t w, std::uint32_t h, gfx::Commands* cmd, gfx::Format format) {
-    s.w = std::max(1u, w);
-    s.h = std::max(1u, h);
+    s = Scratch{};
+    if (wait_ && std::max(w, h) > 1) return false;
     gfx::ImageDesc desc;
-    desc.width = s.w;
-    desc.height = s.h;
+    desc.width = std::max(1u, w);
+    desc.height = std::max(1u, h);
     desc.format = format;
     desc.use = format == gfx::Format::kRgba16Float ? gfx::kUseStorage | gfx::kUseSampled : gfx::kUseSampled;
     desc.alone = true;                      // (as long-lived as the resolution)
-    if (g_.MakeImage(desc, &s.image) != gfx::Made::kYes) return false;
-    if (!(s.view = g_.MakeView(s.image, format, gfx::kColour, 1))) return false;
+    // PS2HOST_EFFECT_IMAGES_NONE=n (a test): the first n of the views' images not made, as with the GPU's memory full.
+    static int none = std::getenv("PS2HOST_EFFECT_IMAGES_NONE") ? std::atoi(std::getenv("PS2HOST_EFFECT_IMAGES_NONE")) : 0;
+    const bool made = !(w > 192 && none > 0 && none--) && g_.MakeImage(desc, &s.image) == gfx::Made::kYes;
+    if (!made || !(s.view = g_.MakeView(s.image, format, gfx::kColour, 1))) {
+        g_.Destroy(s.image);
+        s = Scratch{};
+        wait_ = kWait;
+        static int told = 0;
+        if (told++ < 5) std::fprintf(stderr, "[ps2gpu] no memory for an effect's image (%u x %u): its effects left out for a while\n", desc.width, desc.height);
+        return false;
+    }
+    s.w = desc.width, s.h = desc.height;
     // kStorage from the start, for good: written and read by the passes alike.
     cmd->Move(s.image, gfx::kColour, 1, gfx::State::kUndefined, gfx::State::kStorage, gfx::kComputeStage);
     return true;
@@ -176,6 +188,7 @@ void GsEffects::Stretch(gfx::Commands* cmd, gfx::View from, std::uint32_t from_w
     if (!ready_ || !from || !to) return;
     if (!dummy_.image) MakeScratch(dummy_, 1, 1, cmd);
     if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, gfx::Format::kR8Uint);
+    if (!dummy_.view || !dummy_mask_.view) return;
     Target t;
     t.view = to;
     Push push{};
@@ -193,29 +206,31 @@ void GsEffects::ForgetView(gfx::View view) {
     }
 }
 
-GsEffects::Set& GsEffects::SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd) {
-    Set& set = sets_[std::uint64_t(w) << 32 | h];
-    if (set.made) return set;
-    set.made = true;
-    MakeScratch(set.full, w, h, cmd);
+GsEffects::Set* GsEffects::SetFor(std::uint32_t w, std::uint32_t h, gfx::Commands* cmd) {
+    const std::uint64_t key = std::uint64_t(w) << 32 | h;
+    if (const auto found = sets_.find(key); found != sets_.end()) return &found->second;
+    Set set;
+    bool whole = MakeScratch(set.full, w, h, cmd);
     // The occlusion at half the view's pixels, a third from 4x up: about
     // the PS2's own count or more - it is soft, and at 4x it was the
     // effects' dearest (2 ms of 4.5 on an RTX 4070 laptop).
     set.ao_div = SceneBlurDiv(w);
     const std::uint32_t d = set.ao_div;
-    MakeScratch(set.half_a, (w + d - 1) / d, (h + d - 1) / d, cmd);
-    MakeScratch(set.half_b, (w + d - 1) / d, (h + d - 1) / d, cmd);
-    MakeScratch(set.kept, (w + d - 1) / d, (h + d - 1) / d, cmd);
+    for (Scratch* s : {&set.half_a, &set.half_b, &set.kept}) whole = whole && MakeScratch(*s, (w + d - 1) / d, (h + d - 1) / d, cmd);
     std::uint32_t lw = w, lh = h;
-    for (int i = 0; i < kBloomLevels && lw >= 8 && lh >= 8; ++i) {
+    for (int i = 0; whole && i < kBloomLevels && lw >= 8 && lh >= 8; ++i) {
         lw = (lw + 1) / 2;
         lh = (lh + 1) / 2;
         set.down.emplace_back();
-        MakeScratch(set.down.back(), lw, lh, cmd);
         set.up.emplace_back();
-        MakeScratch(set.up.back(), lw, lh, cmd);
+        whole = MakeScratch(set.down.back(), lw, lh, cmd) && MakeScratch(set.up.back(), lw, lh, cmd);
     }
-    return set;
+    if (whole) return &sets_.emplace(key, std::move(set)).first->second;
+    // (all of them or none: those made are in the commands already)
+    std::vector<Scratch> made{set.full, set.half_a, set.half_b, set.kept};
+    made.insert(made.end(), set.down.begin(), set.down.end()), made.insert(made.end(), set.up.begin(), set.up.end());
+    g_.AfterSubmit([this, made]() mutable { for (Scratch& s : made) DestroyScratch(s); });
+    return nullptr;
 }
 
 gfx::Set GsEffects::Descriptors(const Target& t, gfx::View dst, gfx::View a, gfx::View b) {
@@ -299,8 +314,9 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
     if (beams.empty()) return;
     std::sort(beams.begin(), beams.end(), [](const Beam& x, const Beam& y) { return x.score > y.score; });
     if (beams.size() > most) beams.resize(most);
-    Set& set = SetFor(w, h, cmd);
-    if (set.down.size() < 2) return;
+    Set* const whole = SetFor(w, h, cmd);
+    if (!whole || whole->down.size() < 2) return;
+    Set& set = *whole;
     const Scratch* images[2] = {fine ? &set.half_a : &set.down[1], fine ? &set.half_b : &set.up[1]};
     const std::uint32_t div = fine ? set.ao_div : 4;
     std::copy(map, map + 4, push.p);
@@ -322,7 +338,7 @@ void GsEffects::Beams(gfx::Commands* cmd, const Target& t, const scene::RoomLigh
     // (its first row the bodies, then a row a beam: where its rays end)
     const bool cut = std::any_of(beams.begin(), beams.end(), [](const Beam& b) { return b.cut; });
     if (any || cut) {
-        if (!bodies_image_.image) MakeScratch(bodies_image_, 17, std::uint32_t(most) + 1, cmd);
+        if (!bodies_image_.image && !MakeScratch(bodies_image_, 17, std::uint32_t(most) + 1, cmd)) return;
         Barrier(cmd);
     }
     for (std::size_t n = 0; n < beams.size(); ++n) {
@@ -366,9 +382,11 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
     if (!ready_ || !t.view) return;
     if (!dummy_.image) MakeScratch(dummy_, 1, 1, cmd);
     if (!dummy_mask_.image) MakeScratch(dummy_mask_, 1, 1, cmd, gfx::Format::kR8Uint);
+    if (!dummy_.view || !dummy_mask_.view) return;
     // (each effect a frame - the noise turned for each - but the reflections:
     // turned on, they would change the blur's and the occlusion's noise)
     if (e.id != GsEffectId::kReflections) ++frame_;
+    if (wait_) --wait_;
     const std::uint32_t k = t.scale;
     std::uint32_t x0 = std::min(std::uint32_t(std::max(e.x0, 0)) * k, t.pw);
     std::uint32_t y0 = std::min(std::uint32_t(std::max(e.y0, 0)) * k, t.ph);
@@ -398,7 +416,9 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
             break;
         case GsEffectId::kOcclusion: {
             if (!t.depth_view) return;
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             const std::uint32_t hw = set.half_a.w, hh = set.half_a.h;
             push.size[0] = std::int32_t(hw);
             push.size[1] = std::int32_t(hh);
@@ -428,14 +448,18 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
         }
         case GsEffectId::kMotionBlur: {
             if (!t.depth_view) return;
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             Dispatch(cmd, kBlur, Descriptors(t, set.full.view, nullptr, nullptr), push, w, h);
             Barrier(cmd);
             Dispatch(cmd, kCopy, Descriptors(t, nullptr, set.full.view, nullptr), push, w, h);
             break;
         }
         case GsEffectId::kBloom: {
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             const std::size_t n = set.down.size();
             if (!n) return;
             for (std::size_t i = 0; i < n; ++i) {
@@ -468,18 +492,21 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
             break;
         }
         case GsEffectId::kGrade:
-            if (push.p[17] > 0.0f || push.p[18] > 0.0f) {
-                Set& set = SetFor(w, h, cmd);
+            if (Set* const whole = push.p[17] > 0.0f || push.p[18] > 0.0f ? SetFor(w, h, cmd) : nullptr) {
+                Set& set = *whole;
                 Dispatch(cmd, kGrade, Descriptors(t, set.full.view, nullptr, nullptr), push, w, h);
                 Barrier(cmd);
                 Dispatch(cmd, kCopy, Descriptors(t, nullptr, set.full.view, nullptr), push, w, h);
             } else {
+                push.p[17] = push.p[18] = 0.0f;         // (no image to do these two by: the rest of the grade all the same)
                 Dispatch(cmd, kGrade, Descriptors(t, nullptr, nullptr, nullptr), push, w, h);
             }
             break;
         case GsEffectId::kDepthOfField: {
             if (!t.depth_view) return;
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             Dispatch(cmd, kDof, Descriptors(t, set.full.view, nullptr, nullptr), push, w, h);
             Barrier(cmd);
             Dispatch(cmd, kCopy, Descriptors(t, nullptr, set.full.view, nullptr), push, w, h);
@@ -487,7 +514,9 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
         }
         case GsEffectId::kReflections: {
             if (!t.depth_view) return;
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             Barrier(cmd);       // (the occlusion's images, used just before)
             push.p[15] = float(k);      // (the target's scale: the normal's footprint)
             // p16: traced at the full resolution (HIGH), else the occlusion's (LOW)
@@ -507,7 +536,9 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
             if (t.depth_view && room) Beams(cmd, t, *room, w, h, push);
             break;
         case GsEffectId::kFlares: {
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             if (!t.depth_view || flares_.empty() || set.down.size() < 3) break;
             const Scratch &rows = set.down[2], &small = set.half_a;
             std::memcpy(push.p, flares_[0].params, sizeof push.p);
@@ -527,7 +558,9 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
             break;
         }
         case GsEffectId::kSceneBlur: {
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             if (!t.depth_view || !(push.p[16] > 0.0f)) break;
             // (the squares the farthest movement is looked for in: as large as half of the most there is)
             std::size_t level = 3;
@@ -552,7 +585,9 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
         }
         case GsEffectId::kGroundFog: {
             if (!t.depth_view) return;
-            Set& set = SetFor(w, h, cmd);
+            Set* const whole = SetFor(w, h, cmd);
+            if (!whole) return;
+            Set& set = *whole;
             if (set.down.size() < 4) return;
             const bool fine = push.p[21] > 0.5f;
             const Scratch &small = set.down[3], &soft = set.up[3], &fog = fine ? set.half_a : set.down[1];
@@ -570,6 +605,7 @@ void GsEffects::Record(gfx::Commands* cmd, const GsEffect& e, const Target& t, c
                 constexpr std::uint32_t kCells = 192;
                 for (Scratch& s : wake_)
                     if (!s.image) MakeScratch(s, kCells, kCells, cmd);
+                if (!wake_[0].view || !wake_[1].view) break;
                 Push stamp = push;
                 stamp.size[0] = stamp.size[1] = std::int32_t(kCells);
                 std::memcpy(stamp.p, wakes_[n].params, sizeof stamp.p);
