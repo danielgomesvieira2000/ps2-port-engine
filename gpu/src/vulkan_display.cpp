@@ -94,6 +94,7 @@ public:
     VkPipelineLayout label_layout_ = VK_NULL_HANDLE;
     VkPipeline label_pipeline_ = VK_NULL_HANDLE;
     bool labels_failed_ = false;
+    std::uint32_t labels_wait_ = 0;
     bool EnsureLabels(std::uint32_t width, std::uint32_t height, std::size_t pixels);
     void DestroyLabelImage();
     void DestroyLabels();
@@ -150,6 +151,12 @@ private:
     void DestroySwapchain();
     bool EnsurePicture(std::uint32_t width, std::uint32_t height);
     void DestroyPicture();
+    std::uint32_t picture_wait_ = 0, paced_wait_ = 0;       // (no memory for one: so many pictures before the next try)
+    /* Something could not be made: false until `wait` (kAskAgain at the failure) has run out - then the GPU is past all
+       it was given, and what is half made can go. */
+    bool AskAgain(std::uint32_t& wait);
+    /* A fence nothing will signal (its submission failed) in place of which there is one signalled. */
+    void SignalledFence(VkFence& fence);
     std::uint32_t FindMemory(std::uint32_t bits, VkMemoryPropertyFlags wanted) const;
     // PresentImageAt's: pictures copied and waiting, and the thread that
     // shows them when they are due.
@@ -294,11 +301,13 @@ private:
     VkPipelineLayout post_layout_ = VK_NULL_HANDLE;
     VkPipeline fxaa_pipeline_ = VK_NULL_HANDLE, downsample_pipeline_ = VK_NULL_HANDLE;
     std::uint32_t post_in_width_ = 0, post_in_height_ = 0, post_out_width_ = 0, post_out_height_ = 0;
-    bool post_failed_ = false;              // the passes could not be made: pictures shown as drawn
+    bool post_failed_ = false;              // the passes could not be made: pictures shown as drawn, for a while
+    std::uint32_t post_wait_ = 0;
     /* The pipelines (once) and the images at these sizes; false when there are none. */
     bool EnsurePost(std::uint32_t in_width, std::uint32_t in_height, std::uint32_t out_width,
                     std::uint32_t out_height);
     void DestroyPostImages();
+    void DestroyPost();
     /* `source` (TRANSFER_SRC, width x height) through `pipeline` into post_out_ (left
        TRANSFER_SRC), in cmd_. */
     void RecordPost(VkImage source, std::uint32_t width, std::uint32_t height, VkPipeline pipeline);
@@ -320,6 +329,7 @@ private:
     VkBuffer smaa_staging_ = VK_NULL_HANDLE;
     VkDeviceMemory smaa_staging_memory_ = VK_NULL_HANDLE;
     bool smaa_tables_sent_ = false, smaa_failed_ = false;
+    std::uint32_t smaa_wait_ = 0;
     std::uint32_t smaa_width_ = 0, smaa_height_ = 0;
     VkImageView smaa_for_in_ = VK_NULL_HANDLE;      // post_in_'s view its sets were written with
     bool MakeSmaaImage(int which, VkFormat format, std::uint32_t width, std::uint32_t height, VkImageUsageFlags usage);
@@ -727,6 +737,22 @@ void VulkanDisplay::DestroyPicture() {
     picture_width_ = picture_height_ = 0;
 }
 
+bool VulkanDisplay::AskAgain(std::uint32_t& wait) {
+    if (wait && --wait) return false;
+    std::lock_guard<std::mutex> hold(g_queue_lock);
+    WaitIdle(device_);
+    return true;
+}
+
+void VulkanDisplay::SignalledFence(VkFence& fence) {
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    VkFence made = VK_NULL_HANDLE;
+    if (vkCreateFence(device_, &fci, nullptr, &made) != VK_SUCCESS) return;
+    vkDestroyFence(device_, fence, nullptr);
+    fence = made;
+}
+
 bool VulkanDisplay::EnsurePicture(std::uint32_t width, std::uint32_t height) {
     if (width == picture_width_ && height == picture_height_ && picture_) return true;
     {
@@ -734,6 +760,7 @@ bool VulkanDisplay::EnsurePicture(std::uint32_t width, std::uint32_t height) {
         WaitIdle(device_);
     }
     DestroyPicture();
+    if (NoMemory("picture")) return false;
     const VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes;
@@ -748,7 +775,10 @@ bool VulkanDisplay::EnsurePicture(std::uint32_t width, std::uint32_t height) {
     if (!Check(vkAllocateMemory(device_, &mai, nullptr, &staging_memory_), "vkAllocateMemory (staging)"))
         return false;
     vkBindBufferMemory(device_, staging_, staging_memory_, 0);
-    vkMapMemory(device_, staging_memory_, 0, bytes, 0, &mapped_);
+    if (!Check(vkMapMemory(device_, staging_memory_, 0, bytes, 0, &mapped_), "vkMapMemory (staging)")) {
+        mapped_ = nullptr;
+        return false;
+    }
 
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1048,9 +1078,13 @@ void VulkanDisplay::DestroyLabels() {
 
 /* The picture's image width x height, and room for `pixels` of labels in each slot's part of the buffer. */
 bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height, std::size_t pixels) {
-    if (labels_failed_ || !width || !height) return false;
+    if (!width || !height) return false;
+    if (labels_failed_) {
+        if (!AskAgain(labels_wait_)) return false;
+        DestroyLabels();
+    }
     if (labelled_ && width == labelled_width_ && height == labelled_height_ && pixels <= label_room_) return true;
-    labels_failed_ = true;                  // until it is all made
+    labels_failed_ = true, labels_wait_ = kAskAgain;        // until it is all made
     if (!label_pipeline_) {
         VkDescriptorSetLayoutBinding bindings[2] = {};
         for (std::uint32_t i = 0; i < 2; ++i) {
@@ -1136,6 +1170,7 @@ bool VulkanDisplay::EnsureLabels(std::uint32_t width, std::uint32_t height, std:
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (NoMemory("labels")) return false;
     if (!Check(vkCreateImage(device_, &ici, nullptr, &labelled_), "vkCreateImage (labels)")) return false;
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device_, labelled_, &req);
@@ -1436,15 +1471,38 @@ void VulkanDisplay::DestroyPostImages() {
     post_in_ = post_out_ = VK_NULL_HANDLE;
     post_in_memory_ = post_out_memory_ = VK_NULL_HANDLE;
     post_in_width_ = post_in_height_ = post_out_width_ = post_out_height_ = 0;
+    smaa_for_in_ = VK_NULL_HANDLE;          // (another may come by the same handle)
+}
+
+/* The images and the passes. */
+void VulkanDisplay::DestroyPost() {
+    if (!device_) return;
+    DestroyPostImages();
+    if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
+    if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
+    if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);
+    if (post_descriptors_) vkDestroyDescriptorPool(device_, post_descriptors_, nullptr);
+    if (post_set_layout_) vkDestroyDescriptorSetLayout(device_, post_set_layout_, nullptr);
+    if (post_sampler_) vkDestroySampler(device_, post_sampler_, nullptr);
+    fxaa_pipeline_ = downsample_pipeline_ = VK_NULL_HANDLE;
+    post_layout_ = VK_NULL_HANDLE;
+    post_descriptors_ = VK_NULL_HANDLE;
+    post_set_layout_ = VK_NULL_HANDLE;
+    post_sampler_ = VK_NULL_HANDLE;
+    post_set_ = VK_NULL_HANDLE;
+    post_failed_ = false;
 }
 
 bool VulkanDisplay::EnsurePost(std::uint32_t width, std::uint32_t height, std::uint32_t out_width,
                                std::uint32_t out_height) {
-    if (post_failed_) return false;
+    if (post_failed_) {
+        if (!AskAgain(post_wait_)) return false;
+        DestroyPost();
+    }
     if (width == post_in_width_ && height == post_in_height_ && out_width == post_out_width_ &&
         out_height == post_out_height_ && post_out_)
         return true;
-    post_failed_ = true;                    // until it is all made
+    post_failed_ = true, post_wait_ = kAskAgain;            // until it is all made
     if (!fxaa_pipeline_) {
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -1513,6 +1571,7 @@ bool VulkanDisplay::EnsurePost(std::uint32_t width, std::uint32_t height, std::u
         WaitIdle(device_);
     }
     DestroyPostImages();
+    if (NoMemory("anti-aliasing")) return false;
     struct Made { VkImage* image; VkDeviceMemory* memory; VkImageView* view; VkImageUsageFlags usage;
                   std::uint32_t width, height; };
     const Made made[2] = {
@@ -1647,13 +1706,20 @@ void VulkanDisplay::DestroySmaa() {
     smaa_point_ = VK_NULL_HANDLE;
     smaa_staging_ = VK_NULL_HANDLE;
     smaa_staging_memory_ = VK_NULL_HANDLE;
+    for (VkDescriptorSet& set : smaa_sets_) set = VK_NULL_HANDLE;
+    smaa_tables_sent_ = smaa_failed_ = false;
+    smaa_width_ = smaa_height_ = 0;
+    smaa_for_in_ = VK_NULL_HANDLE;
 }
 
 bool VulkanDisplay::EnsureSmaa(std::uint32_t width, std::uint32_t height) {
-    if (smaa_failed_) return false;
+    if (smaa_failed_) {
+        if (!AskAgain(smaa_wait_)) return false;
+        DestroySmaa();
+    }
     if (width == smaa_width_ && height == smaa_height_ && smaa_for_in_ == post_in_view_ && smaa_image_[kSmaaEdges])
         return true;
-    smaa_failed_ = true;                    // until it is all made
+    smaa_failed_ = true, smaa_wait_ = kAskAgain;            // until it is all made
     if (!smaa_pipelines_[0]) {
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
@@ -1743,6 +1809,7 @@ bool VulkanDisplay::EnsureSmaa(std::uint32_t width, std::uint32_t height) {
         std::lock_guard<std::mutex> hold(g_queue_lock);
         WaitIdle(device_);
     }
+    if (NoMemory("smaa")) return false;
     for (int which : {int(kSmaaEdges), int(kSmaaWeights)}) {
         if (smaa_view_[which]) vkDestroyImageView(device_, smaa_view_[which], nullptr);
         if (smaa_image_[which]) vkDestroyImage(device_, smaa_image_[which], nullptr);
@@ -1917,13 +1984,19 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
 bool VulkanDisplay::Present(const std::uint32_t* pixels, std::uint32_t width, std::uint32_t height) {
     if (!width || !height) return !closed_;
     std::lock_guard<std::mutex> hold(present_lock_);
+    if (closed_) return false;
+    if (Lost()) return true;            // (as BeginPresent: nothing shown until it is made again)
+    // Its picture before the swapchain's image is taken and the slot's fence reset: with no memory for it this one is
+    // not shown and the next goes on as if it had not been.
+    if (picture_wait_ && --picture_wait_) return true;
+    if (!EnsurePicture(width, height)) {
+        picture_wait_ = 30;
+        return true;
+    }
+    picture_wait_ = 0;
     std::uint32_t index = 0;
     bool ok = true;
     if (!BeginPresent(&index, &ok)) return ok;
-    if (!EnsurePicture(width, height)) {
-        vkEndCommandBuffer(cmd_);
-        return false;
-    }
     // One staging buffer and picture for all: what an earlier present still
     // copies from goes first.
     for (int i = 0; i < kInFlight; ++i)
@@ -1994,6 +2067,7 @@ bool VulkanDisplay::EnsurePaced(std::uint32_t width, std::uint32_t height) {
         WaitIdle(device_);
     }
     DestroyPaced();
+    if (NoMemory("paced")) return false;
     if (!copy_pool_) {
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -2053,7 +2127,12 @@ int VulkanDisplay::CopyPaced(std::uint64_t image, int layout, std::uint32_t widt
     if (!width || !height || !image) return closed_ ? -2 : -1;
     if (closed_) return -2;
     if (Lost()) return -1;              // (nothing copied on a lost device: made again first, ResetDevice)
-    if (!EnsurePaced(width, height)) return Lost() ? -1 : -2;
+    if (paced_wait_ && --paced_wait_) return -1;
+    if (!EnsurePaced(width, height)) {
+        paced_wait_ = 30;               // (no memory: not shown, asked for again in a while)
+        return -1;
+    }
+    paced_wait_ = 0;
     // A picture neither waiting to be shown nor being shown - or, with all
     // of them waiting, the oldest waiting (its turn is lost: the shown
     // picture keeps no more than two frames behind). What the GPU still
@@ -2107,7 +2186,11 @@ int VulkanDisplay::CopyPaced(std::uint64_t image, int layout, std::uint32_t widt
     submit.pCommandBuffers = &p.copy;
     {
         std::lock_guard<std::mutex> hold(g_queue_lock);
-        if (!Check(vkQueueSubmit(queue_, 1, &submit, p.copied), "vkQueueSubmit (paced)")) return Lost() ? -1 : -2;
+        const VkResult sent = NoMemory("paced-submit") ? VK_ERROR_OUT_OF_HOST_MEMORY : vkQueueSubmit(queue_, 1, &submit, p.copied);
+        if (!Check(sent, "vkQueueSubmit (paced)")) {
+            if (!Lost()) SignalledFence(p.copied);          // (this picture is not shown; the next waits for nothing)
+            return -1;
+        }
     }
     p.width = width;
     p.height = height;
@@ -2321,7 +2404,25 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
     VkResult r;
     {
         std::lock_guard<std::mutex> hold(g_queue_lock);
-        if (!Check(vkQueueSubmit(queue_, 1, &submit, fence_), "vkQueueSubmit")) return false;
+        const VkResult sent = NoMemory("submit") ? VK_ERROR_OUT_OF_HOST_MEMORY : vkQueueSubmit(queue_, 1, &submit, fence_);
+        if (!Check(sent, "vkQueueSubmit")) {
+            if (Lost()) return false;
+            // This picture is not shown. What waited for its submission as if it had never been: the slot's fence
+            // signalled, its semaphore another (the acquired image's signal is in it), the image given back with its
+            // swapchain, what was copied with it sent again.
+            SignalledFence(fences_[slot_]);
+            fence_ = fences_[slot_];
+            VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            VkSemaphore made = VK_NULL_HANDLE;
+            if (vkCreateSemaphore(device_, &semaphore, nullptr, &made) == VK_SUCCESS) {
+                vkDestroySemaphore(device_, acquireds_[slot_], nullptr);
+                acquireds_[slot_] = acquired_ = made;
+            }
+            stale_ = true;
+            page_sent_ = 0;
+            smaa_tables_sent_ = false;
+            return true;
+        }
         r = vkQueuePresentKHR(queue_, &present);
         if (lose_present_) r = VK_ERROR_SURFACE_LOST_KHR;
         // The GPU done with it: an empty submit's fence (after the copy, and
@@ -2517,27 +2618,11 @@ bool VulkanDisplay::ResetDevice() {
     if (copy_pool_) vkDestroyCommandPool(device_, copy_pool_, nullptr);
     copy_pool_ = VK_NULL_HANDLE;
     DestroyPicture();
-    DestroyPostImages();
     DestroySmaa();
+    DestroyPost();
     DestroyLabels();
     DestroyPage();
-    smaa_tables_sent_ = smaa_failed_ = false;
-    smaa_width_ = smaa_height_ = 0;
-    smaa_for_in_ = VK_NULL_HANDLE;
-    for (VkDescriptorSet& set : smaa_sets_) set = VK_NULL_HANDLE;
-    if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
-    if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
-    if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);
-    if (post_descriptors_) vkDestroyDescriptorPool(device_, post_descriptors_, nullptr);
-    if (post_set_layout_) vkDestroyDescriptorSetLayout(device_, post_set_layout_, nullptr);
-    if (post_sampler_) vkDestroySampler(device_, post_sampler_, nullptr);
-    fxaa_pipeline_ = downsample_pipeline_ = VK_NULL_HANDLE;
-    post_layout_ = VK_NULL_HANDLE;
-    post_descriptors_ = VK_NULL_HANDLE;
-    post_set_layout_ = VK_NULL_HANDLE;
-    post_sampler_ = VK_NULL_HANDLE;
-    post_set_ = VK_NULL_HANDLE;
-    post_failed_ = false;
+    picture_wait_ = paced_wait_ = 0;
     if (overlay_buffer_) vkDestroyBuffer(device_, overlay_buffer_, nullptr);
     if (overlay_memory_) vkFreeMemory(device_, overlay_memory_, nullptr);
     overlay_buffer_ = VK_NULL_HANDLE;
@@ -2600,16 +2685,10 @@ VulkanDisplay::~VulkanDisplay() {
     DestroyPaced();
     if (copy_pool_) vkDestroyCommandPool(device_, copy_pool_, nullptr);
     DestroyPicture();
-    DestroyPostImages();
     DestroySmaa();
+    DestroyPost();
     DestroyLabels();
     DestroyPage();
-    if (fxaa_pipeline_) vkDestroyPipeline(device_, fxaa_pipeline_, nullptr);
-    if (downsample_pipeline_) vkDestroyPipeline(device_, downsample_pipeline_, nullptr);
-    if (post_layout_) vkDestroyPipelineLayout(device_, post_layout_, nullptr);
-    if (post_descriptors_) vkDestroyDescriptorPool(device_, post_descriptors_, nullptr);
-    if (post_set_layout_) vkDestroyDescriptorSetLayout(device_, post_set_layout_, nullptr);
-    if (post_sampler_) vkDestroySampler(device_, post_sampler_, nullptr);
     if (overlay_buffer_) vkDestroyBuffer(device_, overlay_buffer_, nullptr);
     if (overlay_memory_) vkFreeMemory(device_, overlay_memory_, nullptr);
     if (reticle_buffer_) vkDestroyBuffer(device_, reticle_buffer_, nullptr);

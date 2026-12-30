@@ -164,13 +164,17 @@ private:
         ID3D11ShaderResourceView* srv = nullptr;
         ID3D11UnorderedAccessView* uav = nullptr;
         std::uint32_t width = 0, height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     };
-    bool EnsurePostImage(PostImage& image, std::uint32_t width, std::uint32_t height, bool uav);
+    bool EnsurePostImage(PostImage& image, std::uint32_t width, std::uint32_t height, bool uav,
+                         DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM);
     void ReleasePostImage(PostImage& image);
     void Dispatch(ID3D11ComputeShader* shader, std::initializer_list<ID3D11ShaderResourceView*> srvs,
                   ID3D11UnorderedAccessView* uav, UINT uav_slot, const void* params, std::uint32_t width,
                   std::uint32_t height);
+    void LetGoSmooth();                     // the passes and their images
     bool post_made_ = false, post_failed_ = false;
+    std::uint32_t post_wait_ = 0;           // (failed: so many pictures before they are asked for again)
     ID3D11ComputeShader* fxaa_ = nullptr;
     ID3D11ComputeShader* downsample_ = nullptr;
     ID3D11ComputeShader* smaa_[3] = {};
@@ -774,15 +778,16 @@ void D3D11Display::DrawOverlay(std::uint32_t target_width, std::uint32_t target_
     c->Draw(3, 0);
 }
 
-bool D3D11Display::EnsurePostImage(PostImage& image, std::uint32_t width, std::uint32_t height, bool uav) {
-    if (image.texture && image.width == width && image.height == height) return true;
+bool D3D11Display::EnsurePostImage(PostImage& image, std::uint32_t width, std::uint32_t height, bool uav,
+                                   DXGI_FORMAT format) {
+    if (image.texture && image.width == width && image.height == height && image.format == format) return true;
     ReleasePostImage(image);
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
     td.Height = height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Format = format;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
@@ -794,7 +799,24 @@ bool D3D11Display::EnsurePostImage(PostImage& image, std::uint32_t width, std::u
     }
     image.width = width;
     image.height = height;
+    image.format = format;
     return true;
+}
+
+void D3D11Display::LetGoSmooth() {
+    ReleasePostImage(post_in_);
+    ReleasePostImage(post_out_);
+    ReleasePostImage(smaa_edges_);
+    ReleasePostImage(smaa_weights_);
+    for (int i = 0; i < 2; ++i) {
+        Release(smaa_table_views_[i]);
+        Release(smaa_tables_[i]);
+    }
+    for (ID3D11ComputeShader*& s : smaa_) Release(s);
+    Release(fxaa_);
+    Release(downsample_);
+    Release(post_params_);
+    post_made_ = post_failed_ = false;
 }
 
 void D3D11Display::ReleasePostImage(PostImage& image) {
@@ -835,7 +857,11 @@ bool D3D11Display::Smooth(ID3D11ShaderResourceView** picture, std::uint32_t* wid
 #ifdef PS2GPU_D3D11
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
     const bool larger = *width > shown_width || *height > shown_height;
-    if (mode == AntiAliasing::kOff || (mode == AntiAliasing::kDownsample && !larger) || post_failed_) return false;
+    if (mode == AntiAliasing::kOff || (mode == AntiAliasing::kDownsample && !larger)) return false;
+    if (post_failed_) {
+        if (post_wait_ && --post_wait_) return false;
+        LetGoSmooth();
+    }
     ID3D11Device* dev = gpu_.device;
     if (!post_made_) {
         post_made_ = true;
@@ -846,7 +872,7 @@ bool D3D11Display::Smooth(ID3D11ShaderResourceView** picture, std::uint32_t* wid
         bd.ByteWidth = 16;
         bd.Usage = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        bool ok = cs(dxbc_d3d_fxaa, sizeof dxbc_d3d_fxaa, &fxaa_) &&
+        bool ok = !NoMemory("anti-aliasing") && cs(dxbc_d3d_fxaa, sizeof dxbc_d3d_fxaa, &fxaa_) &&
                   cs(dxbc_d3d_downsample, sizeof dxbc_d3d_downsample, &downsample_) &&
                   cs(dxbc_d3d_smaa_edges, sizeof dxbc_d3d_smaa_edges, &smaa_[0]) &&
                   cs(dxbc_d3d_smaa_weights, sizeof dxbc_d3d_smaa_weights, &smaa_[1]) &&
@@ -871,14 +897,18 @@ bool D3D11Display::Smooth(ID3D11ShaderResourceView** picture, std::uint32_t* wid
                  SUCCEEDED(dev->CreateShaderResourceView(smaa_tables_[i], nullptr, &smaa_table_views_[i]));
         }
         if (!ok) {
-            post_failed_ = true;
+            post_failed_ = true, post_wait_ = kAskAgain;
             std::fprintf(stderr, "[display] anti-aliasing's passes could not be made: pictures shown as drawn\n");
             return false;
         }
     }
     const std::uint32_t w = *width, h = *height;
-    // The picture's used part, alone, as the passes read it.
-    if (!EnsurePostImage(post_in_, w, h, false)) return false;
+    // The picture's used part, alone, as the passes read it: in its own order of colours (the renderer's are RGBA, one of
+    // the processor's BGRA), or the copy would not be made.
+    D3D11_SHADER_RESOURCE_VIEW_DESC seen{};
+    (*picture)->GetDesc(&seen);
+    if (!EnsurePostImage(post_in_, w, h, false, seen.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? seen.Format : DXGI_FORMAT_R8G8B8A8_UNORM))
+        return false;
     ID3D11Resource* source = nullptr;
     (*picture)->GetResource(&source);
     const D3D11_BOX box{0, 0, 0, w, h, 1};
@@ -1165,18 +1195,7 @@ void D3D11Display::LetGoParts() {
     Release(reticle_view_);
     Release(reticle_texture_);
     Release(alpha_blend_);
-    ReleasePostImage(post_in_);
-    ReleasePostImage(post_out_);
-    ReleasePostImage(smaa_edges_);
-    ReleasePostImage(smaa_weights_);
-    for (int i = 0; i < 2; ++i) {
-        Release(smaa_table_views_[i]);
-        Release(smaa_tables_[i]);
-    }
-    for (ID3D11ComputeShader*& s : smaa_) Release(s);
-    Release(fxaa_);
-    Release(downsample_);
-    Release(post_params_);
+    LetGoSmooth();
     Release(picture_view_);
     Release(picture_);
     Release(linear_);
@@ -1194,7 +1213,7 @@ void D3D11Display::LetGoParts() {
     picture_width_ = picture_height_ = overlay_texture_width_ = overlay_texture_height_ = 0;
     reticle_texture_width_ = reticle_texture_height_ = back_width_ = back_height_ = 0;
     overlay_uploaded_ = reticle_uploaded_ = page_made_ = 0;
-    post_made_ = post_failed_ = false, not_sized_ = 0;
+    not_sized_ = 0;
 }
 
 }  // namespace

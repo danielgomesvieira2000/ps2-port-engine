@@ -318,7 +318,8 @@ struct Caps {
     /* A pass clears its images whole, whatever its area (Direct3D 11). */
     bool clears_whole_images = false;
     bool labels = false;                    // Commands::LabelBegin is shown somewhere
-    std::uint64_t local_memory = 0;         // the largest heap of the GPU's own, bytes
+    std::uint64_t local_memory = 0;         // the largest heap of the GPU's own, bytes (Direct3D 11: a number for all)
+    std::uint64_t card_memory = 0;          // what the GPU has, as the system says it (0: not known)
 };
 
 class Device {

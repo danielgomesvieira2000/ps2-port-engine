@@ -1005,14 +1005,15 @@ void VulkanGsRenderer::LetGoLevels(std::uint64_t key) {
 }
 
 void VulkanGsRenderer::EvictReplacements() {
-    if (replacement_bytes_ <= kReplacementBudget) return;
+    const std::uint64_t budget = ReplacementBudget();
+    if (replacement_bytes_ <= budget) return;
     // The longest undrawn first, down to three quarters of the budget; none
     // drawn this frame or the one before.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> by_age;     // last_used, id
     for (const auto& [id, texture] : replacements_) by_age.emplace_back(texture.last_used, id);
     std::sort(by_age.begin(), by_age.end());
     for (const auto& [used, id] : by_age) {
-        if (replacement_bytes_ <= kReplacementBudget / 4 * 3 || used + 2 > frame_) break;
+        if (replacement_bytes_ <= budget / 4 * 3 || used + 2 > frame_) break;
         auto found = replacements_.find(id);
         replacement_bytes_ -= found->second.bytes;
         DestroyTexture(found->second);

@@ -4,6 +4,7 @@
 #ifndef PS2GPU_GPU_SHARED_H
 #define PS2GPU_GPU_SHARED_H
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,35 @@ class Device;
    reset it): DeviceLost (gs_renderer.h) says so until the device is made again (Display::ResetDevice). */
 inline std::atomic<bool> g_device_lost{false};
 inline bool Lost() { return g_device_lost.load(std::memory_order_relaxed); }
+
+/* How many pictures go by before what there was no memory for is asked for again. */
+constexpr std::uint32_t kAskAgain = 600;
+
+/* PS2HOST_NO_MEMORY=<what>:<times>,... (a test): so many times there is no memory for it. What: picture, paced, submit,
+   paced-submit, anti-aliasing, smaa, labels, motion, lamps. Any thread. */
+inline bool NoMemory(const char* what) {
+    static const char* const asked = std::getenv("PS2HOST_NO_MEMORY");
+    if (!asked) return false;
+    static std::mutex lock;
+    static std::unordered_map<std::string, int> left = [] {
+        std::unordered_map<std::string, int> out;
+        const std::string all = asked;
+        for (std::size_t at = 0; at < all.size();) {
+            const std::size_t end = std::min(all.find(',', at), all.size());
+            const std::string one = all.substr(at, end - at);
+            const std::size_t colon = one.find(':');
+            out[one.substr(0, colon)] = colon == std::string::npos ? 1 : std::atoi(one.c_str() + colon + 1);
+            at = end + 1;
+        }
+        return out;
+    }();
+    std::lock_guard<std::mutex> hold(lock);
+    const auto found = left.find(what);
+    if (found == left.end() || found->second <= 0) return false;
+    --found->second;
+    std::fprintf(stderr, "[gpu] a test: no memory for %s\n", what);
+    return true;
+}
 /* SubmitStats: submissions, the time spent waiting for the GPU, and what
    waited (a read-back of which kind, a resize, a full ring). */
 inline std::uint64_t g_submits = 0;

@@ -1,4 +1,5 @@
 #include "scene_renderer.h"
+#include "gpu_shared.h"
 
 #include "world_vert.h"
 #include "world_frag.h"
@@ -566,14 +567,16 @@ void SceneRenderer::SetLamps(std::shared_ptr<const scene::RoomLight> light, cons
     for (int l = 0; l < 3; ++l) c[2][l] = c[0][(l + 1) % 3] * c[1][(l + 2) % 3] - c[0][(l + 2) % 3] * c[1][(l + 1) % 3];
     if (!lamps_->texels || lamps_->texels->empty() || lamps_->slot >= scene::RoomLight::kSlots) return;
     constexpr std::uint64_t kSlot = std::uint64_t(scene::RoomLight::kWidth) * scene::RoomLight::kMostRows * 4;
-    if (!lights_whole_) {
+    if (!lights_ready_ && (!lights_wait_ || !--lights_wait_)) {
         // (the first one ever: the buffer they are all in, in place of a few bytes)
         g_.Submit("lamps");
         g_.WaitIdle();
-        const gfx::Buffer whole = g_.MakeBuffer(kSlot * scene::RoomLight::kSlots, gfx::kUseStorage | gfx::kUseCopyTo, gfx::Memory::kGpu);
-        lights_whole_ = true;
-        if (!whole) std::fprintf(stderr, "[ps2gpu] no memory for the rooms' light maps\n");
-        else {
+        const gfx::Buffer whole = NoMemory("lamps") ? nullptr : g_.MakeBuffer(kSlot * scene::RoomLight::kSlots, gfx::kUseStorage | gfx::kUseCopyTo, gfx::Memory::kGpu);
+        if (!whole) {
+            lights_wait_ = kAskAgain;
+            static int told = 0;
+            if (told++ < 5) std::fprintf(stderr, "[ps2gpu] no memory for the rooms' light maps: without them for a while\n");
+        } else {
             g_.Destroy(lights_);
             lights_ = whole;
             for (Ring& ring : rings_)

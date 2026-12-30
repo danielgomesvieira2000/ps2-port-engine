@@ -1735,8 +1735,12 @@ void PresentFrame() {
             pixels = std::move(both), w = page_w, h = page_h, got = true;
         }
         // (A lost device is no closed window: made again at the frame's start, gpu_bridge's RecoverLostGpu.)
-        if (got && !g_display->Present(pixels.data(), w, h) && !ps2gpu::DeviceLost()) {
-            std::fprintf(stderr, "[window] a picture could not be shown: the window closed\n");
+        // (One not shown - no memory for it - is left out; a window that shows none any more counts as closed.)
+        static int missed = 0;
+        if (!got || g_display->Present(pixels.data(), w, h) || ps2gpu::DeviceLost()) {
+            missed = 0;
+        } else if (++missed >= 100) {
+            std::fprintf(stderr, "[window] %d pictures could not be shown one after another: the window closed\n", missed);
             g_closed = true;
         }
         return;

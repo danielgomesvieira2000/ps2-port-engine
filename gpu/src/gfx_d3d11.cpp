@@ -2673,6 +2673,12 @@ public:
         caps_.store_none = true;                        // (nothing stored or not here: harmless)
         caps_.copies_host_memory = caps_.clears_whole_images = true;
         caps_.local_memory = std::uint64_t(4) << 30;
+        // (a GPU on the processor has little of its own and draws from the PC's)
+        DXGI_ADAPTER_DESC1 card{};
+        if (gpu.adapter && SUCCEEDED(gpu.adapter->GetDesc1(&card)))
+            caps_.card_memory = card.DedicatedVideoMemory >= (SIZE_T(1) << 30)
+                                    ? card.DedicatedVideoMemory
+                                    : std::max(card.DedicatedVideoMemory, card.SharedSystemMemory);
         timestamps_.queries.assign(2 * kSlots, nullptr);                    // (made as first written)
         timestamps_.of.resize(2 * kSlots);
         profiling_ = std::getenv("PS2HOST_GPU_PROFILE") != nullptr;

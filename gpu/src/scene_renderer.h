@@ -174,7 +174,8 @@ private:
     std::shared_ptr<const scene::RoomLight> lamps_;
     float lamps_camera_[4][3] = {};             // across, up, behind; where the world's middle is
     gfx::Buffer lights_ = nullptr;              // the maps, a slot after the other (or a few bytes, as long as there is none)
-    bool lights_whole_ = false, lights_ready_ = false;
+    bool lights_ready_ = false;
+    std::uint32_t lights_wait_ = 0;             // (no memory for them: so often before it is asked for again)
     struct HeldLight {
         std::uint64_t number = 0;
         std::shared_ptr<const std::vector<std::uint32_t>> texels;

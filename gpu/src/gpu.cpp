@@ -159,6 +159,7 @@ void VulkanGpu::FillCaps(const VkPhysicalDeviceFeatures& features, bool dual_sou
     for (std::uint32_t i = 0; i < mp.memoryHeapCount; ++i)
         if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
             caps_.local_memory = std::max<std::uint64_t>(caps_.local_memory, mp.memoryHeaps[i].size);
+    caps_.card_memory = caps_.local_memory;
 }
 
 /* The command pool, the slots' command buffers and fences, the spare's, the timestamps. */

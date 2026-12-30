@@ -1,4 +1,5 @@
 #include "scene_motion.h"
+#include "gpu_shared.h"
 
 #include "figure_motion_vert.h"
 #include "figure_motion_frag.h"
@@ -71,6 +72,7 @@ SceneMotion::Chunk* SceneMotion::Room() {
 
 gfx::View SceneMotion::Record(gfx::Commands* cmd, const SceneRenderer::Casters& casters, const How& how, std::uint32_t div) {
     Before& before = before_[std::clamp(how.view, 0, 4)];
+    if (wait_ && --wait_) return nullptr;
     if (!ready_ || casters.meshes.empty() || !how.area.extent.width || !how.area.extent.height) {
         before = Before{};
         return nullptr;
@@ -118,9 +120,11 @@ gfx::View SceneMotion::Record(gfx::Commands* cmd, const SceneRenderer::Casters& 
         image.alone = true;
         gfx::ImageDesc deep = image;
         deep.format = gfx::Format::kDepth32Stencil8, deep.use = gfx::kUseDepth;
-        if (g_.MakeImage(image, &image_) != gfx::Made::kYes || g_.MakeImage(deep, &depth_) != gfx::Made::kYes ||
+        if (NoMemory("motion") || g_.MakeImage(image, &image_) != gfx::Made::kYes || g_.MakeImage(deep, &depth_) != gfx::Made::kYes ||
             !(view_ = g_.MakeView(image_, image.format, gfx::kColour, 1)) || !(depth_view_ = g_.MakeView(depth_, deep.format, gfx::kDepth | gfx::kStencil, 1))) {
-            ready_ = false, failed_ = true;
+            Forget();                       // (what was made of them: nothing has drawn with it yet)
+            for (Before& b : before_) b = Before{};
+            wait_ = kAskAgain;
             return nullptr;
         }
     }

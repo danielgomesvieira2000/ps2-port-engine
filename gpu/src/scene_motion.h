@@ -67,6 +67,7 @@ private:
 
     gfx::Device& g_;
     bool ready_ = false, failed_ = false;
+    std::uint32_t wait_ = 0;                // (no memory for the images: so many pictures before they are asked for again)
     gfx::Shader vertex_ = nullptr, pixel_ = nullptr;
     gfx::SetLayout rows_layout_ = nullptr;
     gfx::PipelineLayout layout_ = nullptr;

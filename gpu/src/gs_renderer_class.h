@@ -877,7 +877,7 @@ private:
     std::map<Key, Image> depths_;   /* by (ZBP or a target's own, width, height) */
     std::map<std::uint64_t, Texture> textures_;
     /* A texture pack's replacements, by id (UploadReplacement); those not
-       drawn for the longest go when they come to over kReplacementBudget. */
+       drawn for the longest go when they come to over ReplacementBudget(). */
     std::unordered_map<std::uint64_t, Texture> replacements_;
     std::unordered_map<std::uint64_t, std::uint64_t> materials_;     // a replacement's surface detail (UseMaterial)
     struct Surface {
@@ -896,6 +896,14 @@ private:
     }
     std::uint64_t frame_ = 0;
     static constexpr std::uint64_t kReplacementBudget = std::uint64_t(1536) << 20;
+    /* The smaller of kReplacementBudget and a third of the GPU's memory, no less than 256 MB.
+       PS2HOST_REPLACEMENT_BUDGET_MB to test another. */
+    std::uint64_t ReplacementBudget() const {
+        static const char* const mb = std::getenv("PS2HOST_REPLACEMENT_BUDGET_MB");
+        if (mb) return std::uint64_t(std::max(0, std::atoi(mb))) << 20;
+        const std::uint64_t card = g_.caps().card_memory;
+        return card ? std::clamp<std::uint64_t>(card / 3, std::uint64_t(256) << 20, kReplacementBudget) : kReplacementBudget;
+    }
     void EvictReplacements();
     void DestroyTexture(Texture texture);
     Texture blank_;                 /* bound when nothing is textured */

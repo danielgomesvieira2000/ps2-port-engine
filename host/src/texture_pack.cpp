@@ -259,7 +259,7 @@ void Halve(const std::vector<u32>& from, u32 w, u32 h, std::vector<u32>* to, u32
         }
 }
 
-std::atomic<bool> g_block_compression{false};
+std::atomic<bool> g_block_compression{false}, g_whole_blocks{false};
 
 /* RGBA levels (largest first) as one image; more made by halving, down to
    1 x 1 or 8 in all, when there are fewer. */
@@ -503,7 +503,11 @@ std::shared_ptr<Image> LoadDds(const std::vector<u8>& file) {
         hh = std::max(1u, hh / 2);
     }
     if (spans.empty()) return nullptr;
-    if (bc > 0 && g_block_compression) {
+    // (a side that is no multiple of 4 where the GPU does not take it: decoded, as without block compression)
+    const bool taken = !g_whole_blocks || (width % 4 == 0 && height % 4 == 0);
+    if (bc > 0 && g_block_compression && !taken)
+        std::fprintf(stderr, "[texture pack] a compressed image of %u x %u, no multiple of 4: decoded\n", unsigned(width), unsigned(height));
+    if (bc > 0 && g_block_compression && taken) {
         auto image = std::make_shared<Image>();
         image->format = u32(bc);
         image->width = width;
@@ -813,7 +817,7 @@ std::size_t Open(const std::vector<std::string>& directories) {
 }
 
 std::size_t Count() { return g_count; }
-void SetBlockCompression(bool on) { g_block_compression = on; }
+void SetBlockCompression(bool on, bool whole_blocks) { g_block_compression = on, g_whole_blocks = whole_blocks; }
 bool Enabled() { return g_enabled; }
 void SetEnabled(bool on) {
     if (g_enabled.exchange(on) != on) ++g_generation;

@@ -4508,11 +4508,13 @@ bool TexturesThere() {
     return false;
 }
 
+static bool g_whole_blocks = false;        // the GPU's API takes block-compressed images of whole blocks only
+
 void OpenTexturePack() {
     const std::vector<std::string> all = TextureFolders();
     if (all.empty() && !texture_pack::Count()) return;
     texture_pack::SetEnabled(SettingOn("texture_pack", true));
-    texture_pack::SetBlockCompression(g_bridge->renderer->BlockCompression());
+    texture_pack::SetBlockCompression(g_bridge->renderer->BlockCompression(), g_whole_blocks);
     const std::size_t files = texture_pack::Open(all);
     if (files)
         std::fprintf(stderr, "[texture pack] %zu textures in %s%s (%s; Tab turns it on and off)\n", files, all.front().c_str(),
@@ -4631,6 +4633,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             bridge.renderer = ps2gpu::CreateGsRenderer(*device, &made_error);
             preparing = false;
         };
+        g_whole_blocks = device->api() == ps2gpu::Gpu::Api::kD3D11;
         if (device->api() == ps2gpu::Gpu::Api::kD3D11) {
             make();                     // (Direct3D 11's context: one thread at a time, the display's too)
             WaitForGpuPipelines();

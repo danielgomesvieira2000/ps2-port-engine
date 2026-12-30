@@ -51,8 +51,9 @@ struct Image {
 enum Format : std::uint32_t { kRgba8 = 0, kBc1 = 1, kBc2 = 2, kBc3 = 3, kBc7 = 4 };
 
 /* Whether the GPU takes block-compressed images; if not, DDS files are
-   decoded to RGBA8 as they are read. */
-void SetBlockCompression(bool on);
+   decoded to RGBA8 as they are read. `whole_blocks`: it takes only those
+   whose sides are multiples of 4 (Direct3D 11); the others are decoded. */
+void SetBlockCompression(bool on, bool whole_blocks = false);
 
 /* Which texture: PCSX2's TextureName, as its file names spell it. */
 struct Name {
