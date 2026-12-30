@@ -125,16 +125,17 @@ def pgo_profile(game) -> str:
     return game.path(os.path.join(game.build, "port", "android-pgo.profdata"))
 
 
-def build_library(game, generated: str, abi: str, t, pgo: str = "") -> str:
+def build_library(game, generated: str, abi: str, t, pgo: str = "", native_only: bool = False) -> str:
     """lib<target>.so for one ABI; returns its path. `pgo`: "generate" (a
     counting build, a folder of its own), else the profile of android.py pgo
-    when there is one."""
+    when there is one. `native_only`: without the emulated second processor
+    and what belongs to it (PS2HOST_NATIVE_ONLY), in a folder of its own."""
     host_glslang = os.path.join(pc_build(game), "_deps", "glslang-build", "StandAlone",
                                 "glslang.exe" if os.name == "nt" else "glslang")
     if not os.path.isfile(host_glslang):
         raise SystemExit("android: the PC build first (port.py build): its glslang compiles the shaders")
     binary = game.path(os.path.join(game.build, "port", "android-" + {"arm64-v8a": "arm64"}.get(abi, abi)
-                                    + ("-pgo-generate" if pgo == "generate" else "")))
+                                    + ("-pgo-generate" if pgo == "generate" else "") + ("-native" if native_only else "")))
     if not pgo and os.path.isfile(pgo_profile(game)):
         pgo = os.path.abspath(pgo_profile(game))
     os.makedirs(binary, exist_ok=True)
@@ -147,7 +148,8 @@ def build_library(game, generated: str, abi: str, t, pgo: str = "") -> str:
          "-DANDROID_ABI=" + abi, "-DANDROID_PLATFORM=android-%d" % MIN_SDK,
          "-DCMAKE_BUILD_TYPE=Release", "-DPS2_GENERATED_DIR=" + slash(generated),
          "-DPS2HOST_AVX2=OFF", "-DPS2_HOST_GLSLANG=" + slash(host_glslang),
-         "-DPS2HOST_LTO_JOBS=%d" % port._build_jobs(), "-DPS2HOST_PGO=" + slash(pgo)])
+         "-DPS2HOST_LTO_JOBS=%d" % port._build_jobs(), "-DPS2HOST_PGO=" + slash(pgo),
+         "-DPS2HOST_NATIVE_ONLY=" + ("ON" if native_only else "OFF")])
     run([cmake, "--build", binary, "--target", target_name(game), "-j", str(port._build_jobs())])
     library = os.path.join(binary, "lib%s.so" % target_name(game))
     if not os.path.isfile(library):
@@ -390,6 +392,9 @@ def main(argv=None) -> int:
     parser.add_argument("action", nargs="?", default="apk", choices=("build", "apk", "install", "pgo"))
     parser.add_argument("--abi", default="arm64-v8a",
                         help="ABIs, by commas: arm64-v8a (phones), x86_64 (the emulator)")
+    parser.add_argument("--native-only", action="store_true",
+                        help="without the emulated second processor, sound chip, film decoder and card service "
+                             "(PS2HOST_NATIVE_ONLY)")
     args = parser.parse_args(argv)
     game = game_config.from_args(args)
     t = tools()
@@ -397,7 +402,7 @@ def main(argv=None) -> int:
     if args.action == "pgo":
         pgo(game, generated, t)
         return 0
-    libraries = {abi: build_library(game, generated, abi, t) for abi in args.abi.split(",")}
+    libraries = {abi: build_library(game, generated, abi, t, native_only=args.native_only) for abi in args.abi.split(",")}
     if args.action == "build":
         return 0
     package = apk(game, libraries, t)

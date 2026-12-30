@@ -111,14 +111,17 @@ def port_target(game) -> str:
     return os.path.basename(os.path.normpath(game.directory))
 
 
-def build(game, jobs: int, sse4: bool = False):
+def build(game, jobs: int, sse4: bool = False, native_only: bool = False):
     """`sse4`: the build for processors without AVX2 (PS2HOST_AVX2=OFF),
     <target>-sse4 beside the main one - which starts it on such a processor
-    (host/src/cpu_check.cpp)."""
+    (host/src/cpu_check.cpp). `native_only`: without the emulated second
+    processor and what belongs to it (PS2HOST_NATIVE_ONLY), built apart but
+    put where the normal build is: the one of the two built last is there."""
     generated = port.generate(game)
     root = root_of(game)
     target = port_target(game)
     folder = target + ("-sse4" if sse4 else "")
+    tree = folder + ("-native" if native_only else "")
     out = game.path(os.path.join(game.build, "linux"))
     os.makedirs(out, exist_ok=True)
     # ThinLTO where the game asks for it (game.json's "lto", as port.py's;
@@ -129,11 +132,11 @@ def build(game, jobs: int, sse4: bool = False):
     script = " && ".join([
         "cmake -S %s -B /build/%s -G Ninja -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 "
         "-DCMAKE_BUILD_TYPE=Release -DPS2_GENERATED_DIR=%s -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d "
-        "-DPS2HOST_AVX2=%s '-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc' > /build/configure.log"
-        % (inside(root, game.path("port")), folder, inside(root, generated), "ON" if lto else "OFF",
-           max(1, jobs // 2), "OFF" if sse4 else "ON"),
-        "cmake --build /build/%s -j %d" % (folder, jobs),
-        "cp /build/%s/%s %s/%s" % (folder, target, inside(root, out), folder),
+        "-DPS2HOST_AVX2=%s -DPS2HOST_NATIVE_ONLY=%s '-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc' > /build/configure.log"
+        % (inside(root, game.path("port")), tree, inside(root, generated), "ON" if lto else "OFF",
+           max(1, jobs // 2), "OFF" if sse4 else "ON", "ON" if native_only else "OFF"),
+        "cmake --build /build/%s -j %d" % (tree, jobs),
+        "cp /build/%s/%s %s/%s" % (tree, target, inside(root, out), folder),
     ])
     container(game, script)
     print("built %s%s" % (os.path.join(out, folder), " (ThinLTO)" if lto else ""))
@@ -164,11 +167,14 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=6, help="build: compile jobs (the container's memory: ~1 GB each)")
     parser.add_argument("--sse4", action="store_true",
                         help="build: the build for processors without AVX2 (<target>-sse4 beside the main one)")
+    parser.add_argument("--native-only", action="store_true",
+                        help="build: without the emulated second processor, sound chip, film decoder and card service "
+                             "(PS2HOST_NATIVE_ONLY)")
     args = parser.parse_args(argv)
     game = game_config.from_args(args)
     image()
     if args.action == "build":
-        build(game, args.jobs, args.sse4)
+        build(game, args.jobs, args.sse4, args.native_only)
     elif args.action == "test":
         test(game, args.runs, args.gpu, args.renderer)
     else:
