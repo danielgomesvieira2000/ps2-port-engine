@@ -1256,6 +1256,15 @@ struct Exec {
     UINT ib_bound_offset = ~0u;
     DescriptorSet* stage_sets[4] = {};      // the graphics stages' resources as bound from these
     Pipeline* stage_pipeline = nullptr;
+    // ...register by register, of the vertex and the pixel stage: what is there is not set again. (Nowhere: not known.)
+    static constexpr UINT kRegisters = 28;
+    ID3D11ShaderResourceView* stage_views[2][kRegisters];
+    ID3D11SamplerState* stage_samplers[2][kRegisters];
+    void ForgetStages() {
+        stage_pipeline = nullptr;
+        std::memset(stage_views, 0xFF, sizeof stage_views), std::memset(stage_samplers, 0xFF, sizeof stage_samplers);
+    }
+    Exec() { ForgetStages(); }
     ID3D11PixelShader* ps_applied = nullptr;
     std::uint64_t stage_version = 0;
     ID3D11DepthStencilState* depth_bound = nullptr;
@@ -1272,7 +1281,7 @@ struct Exec {
             vb_bound[i] = nullptr;
             vb_offset[i] = vb_stride[i] = ~0u;
         }
-        stage_pipeline = nullptr;
+        ForgetStages();
         ib_bound = nullptr;
         dynamic_bound = ~0u;
         depth_bound = nullptr;
@@ -1417,11 +1426,12 @@ const Descriptor* Find(DescriptorSet* const* sets, std::uint32_t reg) {
     return found == set->bindings.end() ? nullptr : &found->second;
 }
 
-/* A stage's resources from the bound sets, by its reflection. */
+/* A stage's resources from the bound sets, by its reflection; `unchanged`: the sets whose are there already. */
 template <typename SetSrvs, typename SetSamplers>
 void BindStage(DescriptorSet* const* sets, const std::vector<Slot>& slots, SetSrvs set_srv, SetSamplers set_sampler,
-               ID3D11UnorderedAccessView** uavs, UINT* uav_count) {
+               ID3D11UnorderedAccessView** uavs, UINT* uav_count, const bool* unchanged = nullptr) {
     for (const Slot& s : slots) {
+        if (unchanged && unchanged[std::min<std::uint32_t>(s.reg / 7, 3)]) continue;
         const Descriptor* d = Find(sets, s.reg);
         switch (s.type) {
             case D3D_SIT_TEXTURE: {
@@ -1554,15 +1564,24 @@ void ApplyGraphics(Exec& x) {
     // dispatch - forgets them: Direct3D 11 unbinds what becomes an output).
     if (x.stage_pipeline != p || x.stage_version != version ||
         !std::equal(std::begin(x.stage_sets), std::end(x.stage_sets), x.sets[0])) {
+        // (Only the sets that are others, for the same pipeline - most often one image; and of any, only what is not there.)
+        bool unchanged[4] = {};
+        if (x.stage_pipeline == p && x.stage_version == version)
+            for (int i = 0; i < 4; ++i) unchanged[i] = x.stage_sets[i] == x.sets[0][i];
         x.stage_pipeline = p;
         x.stage_version = version;
         std::copy(x.sets[0], x.sets[0] + 4, x.stage_sets);
+        const auto other = [](auto& bound, UINT reg, auto* now) {
+            if (reg >= Exec::kRegisters) return true;
+            if (bound[reg] == now) return false;
+            return bound[reg] = now, true;
+        };
         BindStage(x.sets[0], p->vs_slots,
-                  [&](UINT reg, ID3D11ShaderResourceView* v) { c->VSSetShaderResources(reg, 1, &v); },
-                  [&](UINT reg, ID3D11SamplerState* s) { c->VSSetSamplers(reg, 1, &s); }, nullptr, nullptr);
+                  [&](UINT reg, ID3D11ShaderResourceView* v) { if (other(x.stage_views[0], reg, v)) c->VSSetShaderResources(reg, 1, &v); },
+                  [&](UINT reg, ID3D11SamplerState* s) { if (other(x.stage_samplers[0], reg, s)) c->VSSetSamplers(reg, 1, &s); }, nullptr, nullptr, unchanged);
         BindStage(x.sets[0], plain ? p->plain_slots : p->ps_slots,
-                  [&](UINT reg, ID3D11ShaderResourceView* v) { c->PSSetShaderResources(reg, 1, &v); },
-                  [&](UINT reg, ID3D11SamplerState* s) { c->PSSetSamplers(reg, 1, &s); }, nullptr, nullptr);
+                  [&](UINT reg, ID3D11ShaderResourceView* v) { if (other(x.stage_views[1], reg, v)) c->PSSetShaderResources(reg, 1, &v); },
+                  [&](UINT reg, ID3D11SamplerState* s) { if (other(x.stage_samplers[1], reg, s)) c->PSSetSamplers(reg, 1, &s); }, nullptr, nullptr, unchanged);
     }
     PushConstants(x, false);
     if (x.dynamic_at != x.dynamic_bound) BindDynamic(x);       // (cheap: a native draw changes it, others do not)
@@ -1659,7 +1678,7 @@ void RunCompute(Exec& x, std::uint32_t gx, std::uint32_t gy, std::uint32_t gz) {
     Pipeline* p = x.compute;
     if (!p || !p->cs) return;
     ID3D11DeviceContext* c = g_gpu->context;
-    x.stage_pipeline = nullptr;             // (its outputs unbound from the draws' inputs)
+    x.ForgetStages();                       // (its outputs unbound from the draws' inputs)
     c->CSSetShader(p->cs, nullptr, 0);
     PushConstants(x, true);
     ID3D11UnorderedAccessView* uavs[8] = {};
@@ -2128,7 +2147,7 @@ void CommandBuffer::BeginPass(const gfx::Pass& pass) {
         // (What a draw sampled may be drawn into now: unbound first.)
         ID3D11ShaderResourceView* none[16] = {};
         c->PSSetShaderResources(0, 16, none);
-        x.stage_pipeline = nullptr;
+        x.ForgetStages();
         ID3D11RenderTargetView* rtv = RtvOf(colour);
         ID3D11DepthStencilView* dsv = DsvOf(depth);
         // (Direct3D 11 binds a depth buffer only with a target of its own size, where Vulkan draws where both are: a
@@ -2270,7 +2289,7 @@ void CommandBuffer::CopyToImage(gfx::Buffer from, gfx::Image to, const gfx::Buff
             }
             if (!s->host()) {
                 if (!CopyBufferWordsToImage(s, img, r)) Unsupported("a GPU buffer copied into a non-RGBA8 image");
-                x.stage_pipeline = nullptr;
+                x.ForgetStages();
                 continue;
             }
             const std::uint32_t row_texels = r.row ? r.row : r.width;
