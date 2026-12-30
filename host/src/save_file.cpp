@@ -537,13 +537,10 @@ Status File::Load(Value* data) {
     return found == Found::kBad || second == Found::kBad ? Status::kDamaged : Status::kNone;
 }
 
-bool PutWhole(const fs::path& file, const std::string& text, const fs::path& backup) {
-    const fs::path fresh = fs::path(file) += ".new";
-    if (!WriteAll(fresh, text)) {
-        std::error_code error;
-        fs::remove(fresh, error);
-        return false;
-    }
+namespace {
+
+/* `fresh`, whole on the disk, in `file`'s place, and that one the backup (none: ""). `old`: a name for a copy on the way. */
+bool InPlace(const fs::path& fresh, const fs::path& file, const fs::path& backup, const fs::path& old) {
     std::error_code error;
     if (!backup.empty() && fs::exists(file, error)) {
 #ifdef _WIN32
@@ -561,11 +558,22 @@ bool PutWhole(const fs::path& file, const std::string& text, const fs::path& bac
         }
 #else
         std::string before;
-        const fs::path old = fs::path(file) += ".old";
         if (!ReadAll(file, &before) || !WriteAll(old, before) || !MoveOver(old, backup)) return false;
 #endif
     }
     return MoveOver(fresh, file);
+}
+
+}  // namespace
+
+bool PutWhole(const fs::path& file, const std::string& text, const fs::path& backup) {
+    const fs::path fresh = fs::path(file) += ".new";
+    if (!WriteAll(fresh, text)) {
+        std::error_code error;
+        fs::remove(fresh, error);
+        return false;
+    }
+    return InPlace(fresh, file, backup, fs::path(file) += ".old");
 }
 
 /* The data to a new file, the file to the backup, the new file in its place. Called with the lock held. */
@@ -586,29 +594,7 @@ bool File::Store(const Value& data) {
     }
     if (Fault("new", fresh)) PowerGone("the new file not in its place");
     if (Fault("moved", fresh) && fs::exists(file, error) && MoveOver(file, backup)) PowerGone("the old file moved, the new one not");
-#ifdef _WIN32
-    if (fs::exists(file, error)) {
-        for (int i = 0; i < 50; ++i) {
-            if (ReplaceFileW(file.c_str(), fresh.c_str(), backup.c_str(), REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr,
-                             nullptr))
-                return true;
-            // (the file may have become the backup already: the new one then only has to take its name)
-            if (GetLastError() == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 || !fs::exists(file, error)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        if (fs::exists(file, error)) {
-            // A drive without ReplaceFile (some network and card file systems).
-            if (!CopyFileW(file.c_str(), backup.c_str(), FALSE)) return false;
-        }
-    }
-#else
-    if (fs::exists(file, error)) {
-        std::string text;
-        const fs::path old = folder / Utf8Path(name_ + ".old.json");
-        if (!ReadAll(file, &text) || !WriteAll(old, text) || !MoveOver(old, backup)) return false;
-    }
-#endif
-    return MoveOver(fresh, file);
+    return InPlace(fresh, file, backup, folder / Utf8Path(name_ + ".old.json"));
 }
 
 Status File::Read(Value* data) {

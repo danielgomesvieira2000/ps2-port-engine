@@ -36,6 +36,9 @@
  * PS2HOST_AUDIO_LATENCY_MS=n: the ring's target, 20 to 250 ms.
  * PS2HOST_AUDIO_WAVEOUT=1: the wave device even where WASAPI would open.
  *
+ * The sound follows the system's default output, asked for once a second; with
+ * no output at all it is tried again every five.
+ *
  * Elsewhere (Android), SDL's audio stream: AAudio's low-latency output, its
  * callback taking the ring's samples as WASAPI's event does.
  */
@@ -138,6 +141,11 @@ struct Device {
     bool dry = false;                   // buffering after running dry (not the start's)
     unsigned long long dry_frames = 0;  // ...for so many device frames
 
+    /* A device plays (the audio thread's word): from now on it is given sound. */
+    void Opened() {
+        open = true;
+        opened = 1;
+    }
     ~Device() { Close(); }
     void Close() {
         stop = true;
@@ -346,9 +354,32 @@ void Release(T*& p) {
     p = nullptr;
 }
 
+std::wstring DeviceId(IMMDevice* device) {
+    LPWSTR text = nullptr;
+    std::wstring id;
+    if (SUCCEEDED(device->GetId(&text)) && text) id = text;
+    CoTaskMemFree(text);
+    return id;
+}
+
+/* The system's default output has changed since `id` was opened: a stream
+   stays with the device it was opened on. (PS2HOST_AUDIO_TEST_MOVED=SECONDS,
+   a test's: once, as if it had.) */
+bool DefaultMoved(IMMDeviceEnumerator* enumerator, const std::wstring& id) {
+    static const char* const test = std::getenv("PS2HOST_AUDIO_TEST_MOVED");
+    static const auto began = std::chrono::steady_clock::now();
+    static bool tested = false;
+    if (test && !tested && std::chrono::steady_clock::now() - began > std::chrono::duration<double>(std::atof(test))) return tested = true;
+    IMMDevice* device = nullptr;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) return false;    // (none now: as long as it plays)
+    const std::wstring now = DeviceId(device);
+    Release(device);
+    return !now.empty() && now != id;
+}
+
 // Plays until stopped; false if the device could not be opened at all (the
-// caller falls back to waveOut). A device that goes away (headphones pulled)
-// is opened again - the default one, whatever it now is.
+// caller falls back to waveOut). A device that goes away (headphones pulled),
+// or is the default one no longer, is left for the default one there is now.
 bool RunWasapi(Device& d) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -364,6 +395,8 @@ bool RunWasapi(Device& d) {
                   SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
                   SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              reinterpret_cast<void**>(&client)));
+        const std::wstring id = ok ? DeviceId(device) : std::wstring();
+        bool moved = false;
         UINT32 buffer_frames = 0;
         if (ok) {
             // 48 kHz float stereo, the system converting to its mix format
@@ -400,14 +433,23 @@ bool RunWasapi(Device& d) {
                                  1000.0 * buffer_frames / kRate, d.target_frames * 1000 / kRate, 100.0 * level);
             }
             ever = true;
-            d.opened.store(1);
+            d.Opened();
             BYTE* out = nullptr;
             if (SUCCEEDED(render->GetBuffer(buffer_frames, &out)))
                 render->ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
             ok = SUCCEEDED(client->Start());
         }
+        auto looked = std::chrono::steady_clock::now();
         while (ok && !d.stop) {
             WaitForSingleObject(event, 100);
+            if (const auto now = std::chrono::steady_clock::now(); now - looked > std::chrono::seconds(1)) {
+                looked = now;
+                if (DefaultMoved(enumerator, id)) {
+                    std::fprintf(stderr, "[audio] the default output is another one now: the sound goes there\n");
+                    moved = true;
+                    break;
+                }
+            }
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) break;      // the device went away
             const UINT32 room = buffer_frames - padding;
@@ -424,7 +466,7 @@ bool RunWasapi(Device& d) {
         Release(device);
         Release(enumerator);
         if (!ever) break;                   // never opened: waveOut instead
-        if (!d.stop) std::this_thread::sleep_for(std::chrono::milliseconds(500));   // a new default device
+        if (!d.stop && !moved) std::this_thread::sleep_for(std::chrono::milliseconds(500));   // a new default device
     }
     CloseHandle(event);
     CoUninitialize();
@@ -433,7 +475,8 @@ bool RunWasapi(Device& d) {
 
 // ---------------------------------------------------------------- waveOut
 
-void RunWaveOut(Device& d) {
+/* Plays until stopped; false: no device. */
+bool RunWaveOut(Device& d) {
     constexpr int kBuffers = 4;
     constexpr unsigned kFrames = 480;           // 10 ms each
     WAVEFORMATEX format = {};
@@ -447,11 +490,10 @@ void RunWaveOut(Device& d) {
     HWAVEOUT out = nullptr;
     if (waveOutOpen(&out, WAVE_MAPPER, &format, DWORD_PTR(event), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
         CloseHandle(event);
-        d.opened.store(-1);
-        return;
+        return false;
     }
     std::fprintf(stderr, "[audio] playing (waveOut, %u ms target)\n", d.target_frames * 1000 / kRate);
-    d.opened.store(1);
+    d.Opened();
     WAVEHDR headers[kBuffers] = {};
     std::vector<short> data[kBuffers];
     std::vector<float> scratch(kFrames * 2);
@@ -480,15 +522,16 @@ void RunWaveOut(Device& d) {
         if (h.dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(out, &h, sizeof h);
     waveOutClose(out);
     CloseHandle(event);
+    return true;
 }
 #else
 // ---------------------------------------------------------------- SDL
 
-void RunSdl(Device& d) {
+/* Plays until stopped (SDL follows the default device by itself); false: no device. */
+bool RunSdl(Device& d) {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        std::fprintf(stderr, "[audio] no audio: %s\n", SDL_GetError());
-        d.opened.store(-1);
-        return;
+        if (!d.opened) std::fprintf(stderr, "[audio] no audio: %s\n", SDL_GetError());
+        return false;
     }
     SDL_AudioSpec spec{SDL_AUDIO_F32, 2, kRate};
     // The device's own period: as small as it takes (AAudio's low-latency path).
@@ -506,9 +549,9 @@ void RunSdl(Device& d) {
         },
         &d);
     if (!stream) {
-        std::fprintf(stderr, "[audio] no audio device: %s\n", SDL_GetError());
-        d.opened.store(-1);
-        return;
+        if (!d.opened) std::fprintf(stderr, "[audio] no audio device: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return false;
     }
     int frames = 0;
     SDL_AudioSpec device_spec{};
@@ -516,9 +559,10 @@ void RunSdl(Device& d) {
     std::fprintf(stderr, "[audio] playing (SDL %s, %d frames a period at %d Hz, %u ms target)\n",
                  SDL_GetCurrentAudioDriver(), frames, device_spec.freq, d.target_frames * 1000 / kRate);
     SDL_ResumeAudioStreamDevice(stream);
-    d.opened.store(1);
+    d.Opened();
     while (!d.stop) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     SDL_DestroyAudioStream(stream);
+    return true;
 }
 #endif
 
@@ -542,21 +586,24 @@ bool OpenAudio() {
         timeline::NameThread("audio");
 #ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        if (wave_only || !RunWasapi(d)) RunWaveOut(d);
+        const auto play = [&] { return (!wave_only && RunWasapi(d)) || RunWaveOut(d); };
 #else
         (void)wave_only;
-        RunSdl(d);
+        const auto play = [&] { return RunSdl(d); };
 #endif
+        // No output at all: one may be plugged in later.
+        // (PS2HOST_AUDIO_TEST_NONE=SECONDS, a test's: as if none were there for so long.)
+        const char* const test = std::getenv("PS2HOST_AUDIO_TEST_NONE");
+        const auto none_until = std::chrono::steady_clock::now() + std::chrono::duration<double>(test ? std::atof(test) : 0);
+        while (std::chrono::steady_clock::now() < none_until || !play()) {
+            if (!d.opened) d.opened.store(-1);
+            for (int i = 0; i < 50 && !d.stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (d.stop) break;
+        }
     });
     // Until the thread says whether a device opened.
     while (d.opened.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (d.opened.load() < 0) {
-        d.stop = true;
-        d.thread.join();
-        return false;
-    }
-    d.open = true;
-    return true;
+    return d.opened.load() > 0;
 }
 
 bool OpenWavDump(const std::string& path) {
