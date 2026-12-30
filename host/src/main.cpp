@@ -364,8 +364,13 @@ std::string ChooseDisc(const char* key, const std::string& name, const char* exe
     bool found = IsGameDisc(disc, executable);
     for (const std::filesystem::path& folder : folders) {
         if (found) break;
-        for (const auto& entry : std::filesystem::directory_iterator(folder, missing)) {
-            std::string ext = entry.path().extension().string();
+        for (std::filesystem::directory_iterator at(folder, missing), end; !missing && at != end; at.increment(missing)) {
+            const std::filesystem::directory_entry& entry = *at;
+            std::string ext;
+            try {
+                (void)entry.path().string();
+                ext = entry.path().extension().string();
+            } catch (const std::system_error&) { continue; }        // (a name that is no text, half a letter)
             for (char& ch : ext) ch = char(tolower(static_cast<unsigned char>(ch)));
             if ((ext == ".iso" || ext == ".bin" || ext == ".cue") && IsGameDisc(entry.path().string(), executable)) {
                 disc = entry.path().string();

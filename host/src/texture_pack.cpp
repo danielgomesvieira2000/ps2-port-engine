@@ -619,6 +619,14 @@ std::shared_ptr<Image> Load(const std::filesystem::path& path) {
     return ext == ".dds" ? LoadDds(bytes) : LoadPng(bytes);
 }
 
+/* A name that can be said: Windows allows one with half a letter, which no text can hold. */
+bool Tellable(const std::filesystem::path& path) {
+    try {
+        (void)path.string();
+        return true;
+    } catch (const std::system_error&) { return false; }
+}
+
 /* Load on a reader's thread: a picture there is no memory for is one that cannot be read, not the game's end. */
 std::shared_ptr<Image> Loaded(const std::filesystem::path& path) {
     try {
@@ -765,6 +773,10 @@ std::size_t Open(const std::vector<std::string>& directories) {
                  it != end; it.increment(error)) {
                 if (error) break;
                 if (!it->is_regular_file(error)) continue;
+                if (!Tellable(it->path())) {
+                    std::fprintf(stderr, "[texture pack] a file in %s has a name that is no text (half a letter): left out\n", directory.c_str());
+                    continue;
+                }
                 std::string ext = it->path().extension().string();
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](char ch) { return char(std::tolower(ch)); });
                 if (ext != ".dds" && ext != ".png") continue;
