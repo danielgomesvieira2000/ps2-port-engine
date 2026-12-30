@@ -274,3 +274,9 @@ recording), the game's own ADX around them.
 `PS2HOST_STREAMS=emulated` plays streams the old way; `PS2HOST_STREAM_LOG=1`
 logs each start, its name, file and format; `PS2HOST_SOUND_DIR` looks in
 another folder (a test's).
+
+## The device
+
+The sound goes to the system's default output and follows it: another default is asked for once a second, and a run that starts with no output
+at all tries again every five. To try both without unplugging anything: `PS2HOST_AUDIO_TEST_NONE=SECONDS` (as if there were none for so long)
+and `PS2HOST_AUDIO_TEST_MOVED=SECONDS` (as if the default were another one after so long, once).
