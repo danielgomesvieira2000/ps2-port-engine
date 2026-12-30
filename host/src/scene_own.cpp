@@ -173,6 +173,7 @@ Declined MaterialOf(const GsDrawState& s, Material* material) {
     Material& m = *material;
     if (s.psm != 0 || s.sprite || (s.tag & (1u | 8u)) || ((s.tag & 4u) && !(s.tag >> 16))) return Declined::kTarget;
     if (s.tag & 4u) m.soft = float(s.tag >> 16) / 4.0f;
+    m.near_fade = s.near_fade;
     // (a channel's lowest bit alone kept - a habit of the console's programs for a frame's red - is a 255th nobody sees)
     if (s.fbmsk & 0xFEFEFEFEu) return Declined::kChannels;
     if (!BlendOf(s, &m)) return Declined::kBlend;

@@ -822,14 +822,16 @@ void SceneRenderer::Add(const scene::Draw& draw, const scene::Extra& extra, cons
     const std::uint32_t list = std::uint32_t(lists_.size());
     if (extra.indices) lists_.insert(lists_.end(), extra.indices, extra.indices + extra.index_count);
     std::uint32_t key = reads ? kUnder : std::uint32_t(m.blend) | (holes ? kHoles : 0u) | (images.detail ? kDetail : 0u) | (mesh.figure ? kFigure : 0u);
-    const bool soft = !reads && !mesh.figure && m.soft > 0.0f && images.behind;
+    const bool behind = m.soft > 0.0f && images.behind, soft = !reads && !mesh.figure && (behind || m.near_fade > 0.0f);
     if (soft) {
         key = std::uint32_t(m.blend) | kSoft;
         DrawRecord& r = records_.back();
-        std::memcpy(&r.light, &m.soft, 4);
-        r.bones = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? 1 : 0;
+        const float within = behind ? m.soft : 0.0f;
+        std::memcpy(&r.light, &within, 4);
+        r.flags &= ~(1u << 13);             // (no lamps' light: its places are these two)
+        r.bones = (m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? 1u : 0u) | std::uint32_t(m.near_fade) << 1;
     }
-    const gfx::Set second = reads ? images.under : soft ? images.behind : images.detail;
+    const gfx::Set second = reads ? images.under : soft ? (behind ? images.behind : nullptr) : images.detail;
     draws_.push_back({&mesh, images.image ? images.image : blank_, second ? second : blank_, key, m.depth, m.depth_write,
                       rows_begin_, std::uint32_t(rows_.size() / 4), list, std::uint32_t(lists_.size()),
                       std::uint32_t(flats_.size()), std::uint32_t(flats_.size())});

@@ -165,7 +165,8 @@ void main() {
 #else
     result = vec4(c.rgb * d.amount / 255.0, c.a * d.alpha);
 #ifdef SOFT
-    const float left = Soft(uintBitsToFloat(d.light));
+    float left = uintBitsToFloat(d.light) > 0.0 ? Soft(uintBitsToFloat(d.light)) : 1.0;
+    if ((d.bones >> 1) != 0u) left *= smoothstep(0.0, 1.0, 1.0 / (gl_FragCoord.w * float(d.bones >> 1)));     // (so near the eye)
     if ((d.bones & 1u) != 0u) result.rgb *= left;       // (added whole, not by its alpha)
     else result.a *= left;
 #endif

@@ -2520,8 +2520,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     }
     // ...or a port's own (scene::SoftMaterial), its distance in the tag.
     if (const scene::Material* own = g_native ? g_native->material : g_declined_material;
-        own && own->depth_write >> scene::kSoftShift && g_scene_saved)
-        state.tag |= 4u | std::min(own->depth_write >> scene::kSoftShift, 0xFFFFu) << 16;
+        own && own->depth_write >> scene::kSoftShift) {
+        if (const u32 soft = own->depth_write >> scene::kSoftShift & 0xFFFFu; soft && g_scene_saved) state.tag |= 4u | soft << 16;
+        state.near_fade = float(own->depth_write >> scene::kNearShift) * 4.0f;
+    }
     state.sprite = type == 6 && (s.renderer->Scale() > 1 || !g_own_pixels.empty());     // (at 1x it would only split batches)
     state.sprite_prim = type == 6;
     if (s.primary && s.Dumping()) {

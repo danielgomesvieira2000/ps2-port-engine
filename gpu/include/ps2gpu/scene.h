@@ -77,6 +77,7 @@ struct Material {
     float fog_colour[3] = {};
     Where where = Where::kAll;
     float soft = 0.0f;              // it fades within this distance of what is behind it (smoke, by a wall); 0: it does not
+    float near_fade = 0.0f;         // ...and within this distance of the eye (haze the camera goes through); 0: it does not
 };
 /* Whether it is drawn by what the picture has already. */
 inline bool Reads(const Material& m) { return m.blend >= Blend::kPictures || m.where != Where::kAll; }
