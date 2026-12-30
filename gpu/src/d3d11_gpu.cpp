@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "d3d11_gpu.h"
+#include "gpu_shared.h"
 
 #include <cctype>
 #include <cstdio>
@@ -97,7 +98,16 @@ bool D3D11Gpu::Init(std::string* error) {
     return true;
 }
 
-D3D11Gpu::~D3D11Gpu() {
+bool NoteRemoved(ID3D11Device* device) {
+    const HRESULT why = device->GetDeviceRemovedReason();
+    if (why == S_OK) return true;
+    if (!g_device_lost.exchange(true)) std::fprintf(stderr, "[d3d11] the device was removed (HRESULT 0x%08lX)\n", static_cast<unsigned long>(why));
+    return false;
+}
+
+D3D11Gpu::~D3D11Gpu() { LetGo(); }
+
+void D3D11Gpu::LetGo() {
     renderers.reset();                      // (its objects are this device's)
     if (scissored) scissored->Release();
     if (context1) context1->Release();
@@ -105,6 +115,7 @@ D3D11Gpu::~D3D11Gpu() {
     if (device) device->Release();
     if (adapter) adapter->Release();
     if (factory) factory->Release();
+    scissored = nullptr, context1 = nullptr, context = nullptr, device = nullptr, adapter = nullptr, factory = nullptr;
 }
 
 }  // namespace ps2gpu

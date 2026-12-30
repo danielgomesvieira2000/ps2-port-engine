@@ -33,6 +33,8 @@ public:
     /* A hardware device at feature level 11_0 or above (11_1 where there is
        one), on PS2HOST_GPU's adapter if it names one, else the first. */
     bool Init(std::string* error);
+    /* All of it given back (the device lost: Init makes another). */
+    void LetGo();
     std::string Describe() const override { return describe_; }
     Api api() const override { return Api::kD3D11; }
 
@@ -59,6 +61,10 @@ public:
 private:
     std::string describe_;
 };
+
+/* Whether the device is there still; the first time it is not - the driver was reset or changed, the GPU taken away -
+   it counts as lost (gpu_shared.h), and its renderer and display are made again. Any thread. */
+bool NoteRemoved(ID3D11Device* device);
 
 /* gfx on this device (gfx_d3d11.cpp); an image of its (Device::NativeImage)
    as the display shows it (its whole, sampled; its size). */

@@ -837,7 +837,9 @@ void main() {
         if (any(lessThan(look, vec2(pc.rect.xy))) || any(greaterThanEqual(look, vec2(pc.rect.zw)))) continue;
         if (DepthAt(look) <= PC(6) * 0.97 - 22.0) continue;
         seen += 1.0 / 32.0;
-        const vec3 c = texelFetch(target_tex, ivec2(middle + (look - middle) * 1.6), 0).rgb;
+        const ivec2 there = ivec2(floor(middle + (look - middle) * 1.6));
+        if (any(lessThan(there, pc.rect.xy)) || any(greaterThanEqual(there, pc.rect.zw))) continue;    // (another view's, or none)
+        const vec3 c = texelFetch(target_tex, there, 0).rgb;
         const float w = max(c.r, max(c.g, c.b));
         drawn += c * w * w, much += w * w * w, brightest = max(brightest, w);
     }

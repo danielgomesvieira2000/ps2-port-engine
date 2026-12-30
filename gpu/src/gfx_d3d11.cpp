@@ -2300,8 +2300,10 @@ void CommandBuffer::CopyToImage(gfx::Buffer from, gfx::Image to, const gfx::Buff
                 pitch = ((row_texels + 3) / 4) * TexelBytes(img->format);
                 slice = pitch * ((rows + 3) / 4);
             }
+            // (compressed: whole blocks, a level's last ones past its edge - refused otherwise, the level left empty)
+            const UINT whole = Block(img->format) ? 3 : 0;
             const D3D11_BOX box{UINT(r.x), UINT(r.y), 0,
-                                UINT(r.x) + r.width, UINT(r.y) + r.height,
+                                (UINT(r.x) + r.width + whole) & ~whole, (UINT(r.y) + r.height + whole) & ~whole,
                                 1};
             c->UpdateSubresource(img->texture, D3D11CalcSubresource(r.level, 0, img->levels), &box,
                                  s->bytes() + r.offset, pitch, slice);
@@ -2407,9 +2409,19 @@ void Stamp(CommandBuffer& list, QueryPool* p, std::uint32_t index) {
 void Wait(Fence* f) {
     // The GPU past the submission: what it read of host memory's twins (the
     // vertex rings, written with NO_OVERWRITE) may be written again.
-    if (f->value && g_fence && g_fence->GetCompletedValue() < f->value) {
+    if (f->value && g_fence) {
+        // (Looked at again after each wait: an event may still be set by a wait before this one. A lost device's fence says
+        // all is done; a GPU that never answers is taken as lost, as the other backend's.)
         thread_local HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (SUCCEEDED(g_fence->SetEventOnCompletion(f->value, event))) WaitForSingleObject(event, 2000);
+        for (int waits = 0; !Lost() && g_fence->GetCompletedValue() < f->value; ++waits) {
+            if (waits == 15) {
+                if (!g_device_lost.exchange(true)) std::fprintf(stderr, "[d3d11] the GPU did not answer for 15 s: taken as lost\n");
+            } else if (FAILED(g_fence->SetEventOnCompletion(f->value, event))) {
+                Sleep(1);
+            } else {
+                WaitForSingleObject(event, 1000);
+            }
+        }
     } else if (f->done) {
         for (int spins = 0;; ++spins) {
             HRESULT hr;
@@ -2749,6 +2761,8 @@ public:
     void HostWrote(gfx::Buffer buffer, std::uint64_t offset, std::uint64_t bytes) override {
         Buffer* b = Of(buffer);
         if (!b->host()) return;
+        if (!(b->use & ~(gfx::kUseCopyFrom | gfx::kUseCopyTo))) return;     // (only copied from: read from host memory as it is copied)
+        std::lock_guard<std::mutex> hold(g_gpu->context_lock);              // (a display's thread may be presenting)
         b->flushed = true;
         Upload(b, offset, bytes);
     }
@@ -3070,6 +3084,7 @@ private:
         }
         s.waited = false;
         g_gpu->context->Flush();
+        NoteRemoved(g_gpu->device);
         static const bool debug = std::getenv("PS2HOST_D3D11_DEBUG") != nullptr;
         if (debug) SayDebugMessages();
     }

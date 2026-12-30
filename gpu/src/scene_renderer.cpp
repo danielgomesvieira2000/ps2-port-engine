@@ -40,17 +40,38 @@ bool SceneBroken() { return g_scene_broken.load(std::memory_order_relaxed); }
 namespace scene {
 namespace {
 std::mutex g_room_lights_lock;
-std::deque<std::shared_ptr<const RoomLight>> g_room_lights;
+/* The lights the drawing may still name, each room's own: a room whose lamps are steady puts no new one, and its last stays however
+   many another room puts meanwhile. */
+struct RoomLights {
+    std::deque<std::shared_ptr<const RoomLight>> known;         // the newest last
+    std::size_t unread = 0;                                     // put since one was last asked for
+} g_room_lights[RoomLight::kSlots];
 }  // namespace
+
 void PutRoomLight(std::shared_ptr<const RoomLight> light) {
+    if (!light || light->slot >= RoomLight::kSlots) return;
+    // (the drawing may be a queue's length behind; where nobody draws with them, a few are enough)
+    constexpr std::size_t kMost = 40, kUnread = 4;
     std::lock_guard<std::mutex> hold(g_room_lights_lock);
-    g_room_lights.push_back(std::move(light));
-    if (g_room_lights.size() > 128) g_room_lights.pop_front();
+    RoomLights& of = g_room_lights[light->slot];
+    of.known.push_back(std::move(light));
+    const std::size_t most = ++of.unread > kMost ? kUnread : kMost;
+    while (of.known.size() > most) of.known.pop_front();
 }
 std::shared_ptr<const RoomLight> FindRoomLight(std::uint32_t number) {
+    constexpr std::size_t kBefore = 3;                          // (a picture may be drawn again)
     std::lock_guard<std::mutex> hold(g_room_lights_lock);
-    for (std::size_t i = g_room_lights.size(); i-- > 0;)
-        if (g_room_lights[i]->number == number) return g_room_lights[i];
+    for (RoomLights& of : g_room_lights)
+        for (std::size_t i = of.known.size(); i-- > 0;) {
+            if (of.known[i]->number != number) continue;
+            std::shared_ptr<const RoomLight> found = of.known[i];
+            // (the drawing goes on from here: those before it are not asked for any more)
+            for (; i > kBefore; --i) of.known.pop_front();
+            of.unread = 0;
+            return found;
+        }
+    static int told = 0;
+    if (told++ < 5) std::fprintf(stderr, "[ps2gpu] a room's light (%u) not known any more: drawn without its lamps\n", number);
     return nullptr;
 }
 void RoomLight::Lamp::BeamWay(float way[3], float across[3]) const {
@@ -477,6 +498,10 @@ void SceneRenderer::Hold(std::uint64_t key, const void* vertices, std::size_t co
     if (!count || !index_count || meshes_.count(key)) return;
     const std::uint64_t vertex_bytes = count * stride, index_bytes = index_count * 4, most = vertex_bytes + index_bytes + stride + 4;
     Block* block = blocks_.empty() ? nullptr : blocks_.back();
+    if (block && !block->live) {            // (nothing of it is drawn any more)
+        block->used = 0;
+        if (most > block->size) g_.Destroy(block->buffer), blocks_.pop_back(), delete block, block = nullptr;
+    }
     if (!block || block->used + most > block->size) {
         block = new Block;
         block->size = std::max<std::uint64_t>(std::uint64_t(16) << 20, most);
@@ -560,18 +585,34 @@ void SceneRenderer::SetLamps(std::shared_ptr<const scene::RoomLight> light, cons
         }
     }
     if (!lights_ready_) return void(lamps_ = nullptr);
-    std::uint64_t& held = lights_held_[lamps_->slot];
-    if (held == lamps_->texels_number) return;
-    const std::uint64_t bytes = std::min<std::uint64_t>(lamps_->texels->size() * 4, kSlot);
+    HeldLight& held = lights_held_[lamps_->slot];
+    if (held.number == lamps_->texels_number) return;
+    // Only the rows that are others than those there: a lamp that flickers lights a part of the map.
+    constexpr std::size_t kRow = scene::RoomLight::kWidth, kApart = 8;      // (nearer than so many rows: one copy)
+    const std::vector<std::uint32_t>& now = *lamps_->texels;
+    const std::size_t texels = std::min<std::size_t>(now.size(), kSlot / 4), known = held.texels ? std::min(held.texels->size(), texels) : 0;
+    struct Run { std::size_t from, to; };
+    std::vector<Run> runs;
+    for (std::size_t at = 0; at < texels; at += kRow) {
+        const std::size_t end = std::min(at + kRow, texels);
+        if (end <= known && !std::memcmp(now.data() + at, held.texels->data() + at, (end - at) * 4)) continue;
+        if (!runs.empty() && at - runs.back().to <= kApart * kRow) runs.back().to = end;
+        else runs.push_back({at, end});
+    }
+    std::uint64_t bytes = 0;
+    for (const Run& run : runs) bytes += (run.to - run.from) * 4;
+    if (!bytes) return void(held = {lamps_->texels_number, lamps_->texels});
     void* mapped = nullptr;
     const gfx::Buffer from = g_.MakeBuffer(bytes, gfx::kUseCopyFrom, gfx::Memory::kHost, &mapped);
     if (!from || !mapped) return g_.Destroy(from), void(lamps_ = nullptr);
-    held = lamps_->texels_number;
-    std::memcpy(mapped, lamps_->texels->data(), std::size_t(bytes));
+    held = {lamps_->texels_number, lamps_->texels};
+    std::size_t put = 0;
+    for (const Run& run : runs) std::memcpy(static_cast<std::uint8_t*>(mapped) + put, now.data() + run.from, (run.to - run.from) * 4), put += (run.to - run.from) * 4;
     g_.HostWrote(from, 0, bytes);
     g_.Record([&](gfx::Commands* cmd) {
         cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kAll);
-        cmd->CopyBuffer(from, 0, lights_, lamps_->slot * kSlot, bytes);
+        std::uint64_t at = 0;
+        for (const Run& run : runs) cmd->CopyBuffer(from, at, lights_, lamps_->slot * kSlot + run.from * 4, (run.to - run.from) * 4), at += (run.to - run.from) * 4;
         cmd->Barrier(gfx::Scope::kAll, gfx::Scope::kAll);
     });
     g_.AfterSubmit([this, from] { g_.Destroy(from); });
