@@ -284,7 +284,10 @@ void SceneRenderer::Work() {
         --working_;
         Made& entry = pipelines_[key];
         entry.pipeline = made, entry.done = true;
-        if (!made) g_scene_broken = true;           // (what it would draw is missing: the one who asks draws all some other way)
+        if (!made) {                                // (what it would draw is missing: the one who asks draws all some other way, if there is one)
+            std::fprintf(stderr, "[gpu] the scene's pipeline %03X could not be made: what it draws is missing\n", key);
+            g_scene_broken = true;
+        }
         g_scene_pipelines_done.fetch_add(1, std::memory_order_relaxed);
         if (entry.waited) g_scene_pipelines_made.fetch_add(1);
         wake_.notify_all();
