@@ -13,7 +13,7 @@
  * codes - the one in its place, or, where the game drew its things in another
  * order (two billboards that traded places), the one whose first values are
  * nearest. A segment with a MARK in it is the thing the MARK names (a port's
- * own number for it, VifStream::on_mark's word) and is matched with that one
+ * own number for it, scene::OnMark's word) and is matched with that one
  * alone, wherever it is in the older list: two things alike - the same model
  * drawn twice - are never taken for each other. In a matched pair the UNPACK data (not those to the double buffer,
  * FLG: a batch's own, read as more than coordinates) that are plausible

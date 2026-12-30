@@ -269,9 +269,11 @@ void StartGsThread();
 void GsDrain();
 void StopGsThread();
 void SyncGs();
+#if !PS2HOST_NATIVE_ONLY
 void GsQword(int path, u64 low, u64 high);
 void GsWord(int path, u32 word);
 void GsWords(int path, const u32* words, u32 count, u32 from = ~0u);
+#endif
 /* A native draw's payload (gs::Gs::Native), in turn before the packet it
    stands for. Only where GsNativeDraws: not with the GS split. */
 void GsNative(const u32* words, u32 count);
@@ -294,9 +296,11 @@ void ApplyNativeRendererSetting();
    vertices' places and lighting: the headers' ext, gs_mesh_enhanced.glsl). */
 void ApplyGraphicsEnhancements();
 u32 NativeEnhancements();
+#if !PS2HOST_NATIVE_ONLY
 void GsPrivileged(u32 address, u64 value);
 /* A GS register write, as A+D would (the replay's recorded registers). */
 void GsRegister(u32 address, u64 value);
+#endif
 /* PS2HOST_GS_SPLIT=1: the GIF's decoding on a thread of its own in front of
    the GS thread (gs_thread.cpp). */
 bool GsSplit();
@@ -466,6 +470,11 @@ void SetGsDumpFrame(long long frame);
 void FrameDone(u64 frame);
 /* The window (window.cpp): opened with --window, presented each frame. */
 bool OpenWindow(const wchar_t* title, int width, int height);
+/* A few words in a box of their own, and in the log; a scripted run: the log alone. */
+void SayToPlayer(const std::string& text, bool error);
+/* Run ended because of something the player has been told already: no crash report for it. */
+constexpr int kPlayerTold = 71;
+bool RendererDraws();                   // the renderer started, and draws models (gpu_bridge.cpp)
 /* The game's name, for the window's title (instead of the host's own, "PS2
    port"): set before the window opens. */
 void SetGameTitle(const std::string& title);

@@ -34,7 +34,6 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/high_fps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/world_scale.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/display_list.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/gs_blend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/iop_census.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/sdk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/system_census.cpp
@@ -45,15 +44,12 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/custom_songs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/disc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/drive_time.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/vif.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dma.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dbc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mc2.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/audio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/music.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/presence.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/vu.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/vu_native.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/timers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pc_menu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/window.cpp
@@ -67,26 +63,26 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/prompt_art.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/timeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/latency.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/gs.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/gs_thread.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/gs_draw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/gs_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_memory.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/gs_thread.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gpu_bridge.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_own.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/phone_log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/profile.cpp)
 
 # PS2HOST_NATIVE_ONLY: a build whose port does natively all that the console's
-# second processor, its sound chip, its film decoder and its file, module and
-# memory card services did - these are then not compiled at all (docs/SOUND.md,
-# "A build without the console's parts"). Off, both ways are there, and a run
+# second processor, its sound chip, its film decoder, its file, module and
+# memory card services, its vector units and its graphics chip did - these are
+# then not compiled at all (docs/NATIVE_ONLY.md). Off, both ways are there, and a run
 # chooses. A port with a module of its game's to interpret needs it off.
-option(PS2HOST_NATIVE_ONLY "Leave out the emulated second processor, sound chip, film decoder and card service" OFF)
+option(PS2HOST_NATIVE_ONLY "Leave out the emulated processors, chips and services: the port does it all" OFF)
 if(PS2HOST_NATIVE_ONLY)
     target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/without_iop.cpp)
     target_compile_definitions(ps2host PUBLIC PS2HOST_NATIVE_ONLY=1)
 else()
-    foreach(name iop cdvd fileio loadfile iopheap mcserv iop_vm iop_libs iop_inet spu2 sound_check ipu)
+    foreach(name iop cdvd fileio loadfile iopheap mcserv iop_vm iop_libs iop_inet spu2 sound_check ipu vu vu_native vif
+            gs gs_draw gs_blend)
         target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/${name}.cpp)
     endforeach()
 # The IOP interpreter names library functions from engine/data/iop_exports.csv,
@@ -294,6 +290,10 @@ endif()
 # --corpus as the build goes, which VuCompiledIsTheInterpreter runs both ways.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(PS2HOST_VURECOMP ${CMAKE_CURRENT_LIST_DIR}/../tools/vurecomp.py)
+set(vu_corpus ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp)
+if(PS2HOST_NATIVE_ONLY)
+    set(vu_corpus "")                       # (no vector unit to run it on)
+endif()
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp
     COMMAND ${Python3_EXECUTABLE} ${PS2HOST_VURECOMP} --corpus --count 120 --seed 1
             --out ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp
@@ -304,7 +304,7 @@ if(ANDROID)
     # is not the PC's. Their own code plain - no link-time work, no profile.
     add_library(ps2host_tests OBJECT ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp
                                      ${CMAKE_CURRENT_LIST_DIR}/tests/damaged_files.cpp
-                                     ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp)
+                                     ${vu_corpus})
     # (the game has microprograms of its own under these names)
     target_compile_definitions(ps2host_tests PRIVATE PS2HOST_TESTS_BUILT_IN=1 vu_generated=vu_corpus_generated
                                                      VuGeneratedPrograms=VuCorpusPrograms)
@@ -312,7 +312,7 @@ if(ANDROID)
 else()
 add_executable(ps2host_tests ${CMAKE_CURRENT_LIST_DIR}/tests/host_tests.cpp
                              ${CMAKE_CURRENT_LIST_DIR}/tests/damaged_files.cpp
-                             ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp)
+                             ${vu_corpus})
 endif()
 target_link_libraries(ps2host_tests PRIVATE ps2host)
 if(PS2HOST_VULKAN)
@@ -338,6 +338,9 @@ function(ps2_add_port target)
     file(GLOB translated ${PORT_TRANSLATED}/*.cpp)
     # dispatch.cpp, and discovered.cpp: code found copied at run time, translated.
     file(GLOB generated ${PORT_GENERATED}/*.cpp)
+    if(PS2HOST_NATIVE_ONLY)        # (the vector units' programs: nothing here runs them)
+        list(FILTER generated EXCLUDE REGEX "/vu_(blocks_[0-9]+|programs)[.]cpp$")
+    endif()
     if(ANDROID)
         # Android: the game as a library SDL's activity loads (lib<target>.so,
         # its SDL_main main.cpp's main), in an APK (engine/tools/android.py).

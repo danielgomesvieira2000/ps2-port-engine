@@ -25,7 +25,11 @@ std::string Lower(std::string text) {
     for (char& ch : text) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     return text;
 }
+bool g_on_processor = false;
 }  // namespace
+
+void SetD3D11OnProcessor(bool on) { g_on_processor = on; }
+bool D3D11OnProcessor() { return g_on_processor; }
 
 bool D3D11Gpu::Init(std::string* error) {
     auto fail = [&](const char* what, HRESULT hr) {
@@ -47,10 +51,10 @@ bool D3D11Gpu::Init(std::string* error) {
         candidate->GetDesc1(&desc);
         const bool software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
         const bool named = want && *want && Lower(Narrow(desc.Description)).find(Lower(want)) != std::string::npos;
-        if (named || (!software && !adapter)) {
+        if (g_on_processor ? software : named || (!software && !adapter)) {
             if (adapter) adapter->Release();
             adapter = candidate;
-            if (named) break;
+            if (named || g_on_processor) break;
         } else {
             candidate->Release();
         }
@@ -105,4 +109,10 @@ D3D11Gpu::~D3D11Gpu() {
 
 }  // namespace ps2gpu
 
+#else
+#include "ps2gpu/gs_renderer.h"
+namespace ps2gpu {
+void SetD3D11OnProcessor(bool) {}
+bool D3D11OnProcessor() { return false; }
+}  // namespace ps2gpu
 #endif  // _WIN32

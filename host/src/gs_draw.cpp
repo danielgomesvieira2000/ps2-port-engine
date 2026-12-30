@@ -164,60 +164,6 @@ void Coords(const Vertex& v, bool fst, u32 tw, u32 th, float* u, float* t) {
 
 }  // namespace
 
-MipLevels LevelsOf(const Context& c) {
-    MipLevels m;
-    m.tbp[0] = Bits(c.tex0, 0, 14);
-    m.tbw[0] = Bits(c.tex0, 14, 6);
-    const u32 mxl = std::min(Bits(c.tex1, 2, 3), 6u), mmin = Bits(c.tex1, 6, 3);
-    if (mxl == 0 || mmin < 2 || mmin > 5) return m;
-    m.count = mxl + 1;
-    const u32 tw = 1u << std::min(Bits(c.tex0, 26, 4), 10u), th = 1u << std::min(Bits(c.tex0, 30, 4), 10u);
-    const u32 bits = BitsPerPixel(Bits(c.tex0, 20, 6));
-    for (u32 n = 1; n <= mxl; ++n) {
-        if (n <= 3 && Bits(c.tex1, 9, 1)) {
-            const u32 w = std::max(1u, tw >> (n - 1)), h = std::max(1u, th >> (n - 1));
-            m.tbp[n] = m.tbp[n - 1] + w * h * bits / 8 / 256;
-            m.tbw[n] = std::max(1u, m.tbw[n - 1] / 2);
-        } else {
-            const u64 r = n <= 3 ? c.miptbp1 : c.miptbp2;
-            const int shift = int((n - 1) % 3) * 20;
-            m.tbp[n] = Bits(r, shift, 14);
-            m.tbw[n] = Bits(r, shift + 14, 6);
-        }
-    }
-    return m;
-}
-
-u32 MipMode(const Context& c) {
-    static const bool off = std::getenv("PS2HOST_NO_MIPMAPS") != nullptr;     // to compare: level 0 alone, as before
-    if (off) return 0;
-    const int k = int(s32(Bits(c.tex1, 32, 12) << 20) >> 20);
-    if (LevelsOf(c).count == 1 || (Bits(c.tex1, 0, 1) && k <= 0)) return 0;
-    return 2u | std::min(Bits(c.tex1, 2, 3), 6u) << 2 | Bits(c.tex1, 6, 3) << 5 | Bits(c.tex1, 5, 1) << 8 |
-           Bits(c.tex1, 0, 1) << 9 | Bits(c.tex1, 19, 2) << 10 | Bits(c.tex1, 32, 12) << 16;
-}
-
-MipChoice ChooseLevel(u32 m, float q) {
-    MipChoice out;
-    const int mxl = int((m >> 2) & 7), mmin = int((m >> 5) & 7);
-    float lod = float(s32(m << 4) >> 20) / 16.0f;      // K, 4 fractional bits
-    if (!((m >> 9) & 1)) lod += -std::log2(std::fabs(q)) * float(1u << ((m >> 10) & 3));
-    if (!(lod > 0.0f)) {
-        out.linear = (m >> 8) & 1;
-        return out;
-    }
-    out.linear = mmin == 4 || mmin == 5;
-    if (mmin == 2 || mmin == 4) {
-        out.n0 = out.n1 = int(std::min(std::floor(lod + 0.5f), float(mxl)));
-        return out;
-    }
-    lod = std::min(lod, float(mxl));
-    out.n0 = int(std::floor(lod));
-    out.f = lod - float(out.n0);
-    out.n1 = out.n0 < mxl && out.f > 0.0f ? out.n0 + 1 : out.n0;
-    return out;
-}
-
 // ---------------------------------------------------------------- primitives
 
 void Gs::Kick(bool draw) {

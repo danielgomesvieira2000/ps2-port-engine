@@ -45,7 +45,9 @@
 
 #include "ps2host/gs.h"
 #include "ps2host/high_fps.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "gs_decode.h"
+#endif
 #include "ps2host/timeline.h"
 #include "ps2host/profile.h"
 #include "ps2host/refresh_lock.h"
@@ -73,7 +75,9 @@ constexpr u32 kMaxRun = kRing / 8;              // the longest run of words one 
 // may draw), IMAGE data (kImage, quadwords), a line of the trace (kTrace).
 enum : u32 { kQword = 1, kWord = 2, kWords = 3, kPrivileged = 4, kWrap = 5, kFrame = 6, kRegister = 7, kApply = 8,
              kVertex = 9, kImage = 10, kTrace = 11, kNative = 12 };
+#if !PS2HOST_NATIVE_ONLY
 constexpr u32 kVertexWords = sizeof(gs::Vertex) / 4;
+#endif
 static_assert(sizeof(gs::Vertex) % 4 == 0, "a vertex is whole words");
 
 std::atomic<u64> g_gs_busy_us{0};       // the GS thread at work, not waiting for more (--frame-times)
@@ -339,16 +343,20 @@ Feed& TheFeed() {
     return feed;
 }
 
+#if !PS2HOST_NATIVE_ONLY
 Feed& TheBack() {
     static Feed back;
     return back;
 }
+#endif
 
 u64 Value(const u32* at) { return u64(at[0]) | u64(at[1]) << 32; }
 
 void FrameEnd(const u32* e) {
+#if !PS2HOST_NATIVE_ONLY
     gs::TheGs().SayCensus(Value(e + 1));
     gs::TheGs().RecordBlank();          // (a capture's replay.bin: the frames apart)
+#endif
     if (!g_frame_handler) return;
     const u64 frame = Value(e + 1);
     const u64 took = g_hitch ? ClockNs() : 0;
@@ -372,20 +380,24 @@ void FrameEnd(const u32* e) {
 u32 Whole(const u32* e, u32 at) {
     gs::Gs& g = gs::TheGs();
     const u32 type = e[0] >> 28, count = e[0] & 0xFFFFFF;
-    const int path = int((e[0] >> 24) & 0xF);
     switch (type) {
-        case kQword: g.Qword(path, Value(e + 1), Value(e + 3)); return 5;
-        case kWord: g.Word(path, e[1]); return 2;
-        case kWords: g.Words(path, e + 2, count, e[1]); return 2 + count;
+#if !PS2HOST_NATIVE_ONLY
+        case kQword: g.Qword(int((e[0] >> 24) & 0xF), Value(e + 1), Value(e + 3)); return 5;
+        case kWord: g.Word(int((e[0] >> 24) & 0xF), e[1]); return 2;
+        case kWords: g.Words(int((e[0] >> 24) & 0xF), e + 2, count, e[1]); return 2 + count;
+#endif
         case kNative: g.Native(e + 1, count); return 1 + count;
+#if !PS2HOST_NATIVE_ONLY
         case kPrivileged: g.SetPrivileged(e[1], Value(e + 2)); return 4;
         case kRegister: g.WriteRegister(e[1], Value(e + 2)); return 4;
+#endif
         case kFrame: FrameEnd(e); return 3;
         case kWrap: return kRing - at;
         default: return 1;
     }
 }
 
+#if !PS2HOST_NATIVE_ONLY
 /* The decoding's sink (split): what it decodes, into the second ring. */
 struct RingSink {
     Feed& f;
@@ -489,20 +501,26 @@ u32 Back(const u32* e, u32 at) {
         default: return 1;
     }
 }
+#endif
 
 }  // namespace
 
 bool GsSplit() {
+#if PS2HOST_NATIVE_ONLY
+    return false;
+#else
     static const bool on = [] {
         const char* v = std::getenv("PS2HOST_GS_SPLIT");
         return v && *v == '1';
     }();
     return on;
+#endif
 }
 
 void StartGsThread() {
     if (g_feed) return;
     g_feed = &TheFeed();
+#if !PS2HOST_NATIVE_ONLY
     if (GsSplit()) {
         g_back = &TheBack();
         g_back->thread = std::thread([] {
@@ -519,6 +537,7 @@ void StartGsThread() {
         std::fprintf(stderr, "[host] GS split: the GIF's decoding on a thread of its own\n");
         return;
     }
+#endif
     StartStallWatch();
     g_feed->thread = std::thread([] {
         timeline::NameThread("GS");
@@ -564,6 +583,7 @@ void SyncGs() {
     if (g_back) g_back->Sync();
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void GsRegister(u32 address, u64 value) {
     if (!g_feed) return gs::TheGs().WriteRegister(address, value);
     u32* e = g_feed->Reserve(4);
@@ -610,6 +630,7 @@ void GsWords(int path, const u32* words, u32 count, u32 from) {
         if (from != gs::Gs::kNoSource) from += 4 * run;
     }
 }
+#endif
 
 std::atomic<bool> g_native_draws{false};
 
@@ -851,6 +872,7 @@ void ShowPicture(const gs::Gs::Shown& shown) {
     g_feed->Publish(1 + kCount, true);
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void GsPrivileged(u32 address, u64 value) {
     if (Vif1Async() && !OnVif1Worker()) {
         Vif1Run([address, value] { GsPrivileged(address, value); });
@@ -864,5 +886,6 @@ void GsPrivileged(u32 address, u64 value) {
     e[3] = u32(value >> 32);
     g_feed->Publish(4, true);
 }
+#endif
 
 }  // namespace ps2host

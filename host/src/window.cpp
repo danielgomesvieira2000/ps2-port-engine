@@ -41,6 +41,7 @@
 #include "ps2host/texture_pack.h"
 
 #ifdef PS2HOST_VULKAN
+#include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_scancode.h>
 
 #include "ps2gpu/display.h"
@@ -380,6 +381,31 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
     ps2gpu::OpenHidden(bool(g_start_screen) || std::getenv("PS2HOST_HIDDEN_WINDOW") != nullptr);
     std::string error, why_not;
     const char* api = "Vulkan";
+#if PS2HOST_NATIVE_ONLY
+    // Vulkan, then Direct3D 11, or the one asked for before the other; then Direct3D on the processor. Nothing else draws here.
+    // (PS2HOST_TEST_NO_CARD=vulkan,d3d11,processor: as on a PC without them, a test's)
+    const char* const none = std::getenv("PS2HOST_TEST_NO_CARD");
+    const auto there = [&](const char* what) { return !none || !std::strstr(none, what) || (error = "a test", false); };
+    const auto vulkan = [&] {
+        if (there("vulkan")) g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
+        if (!g_display) why_not += " (no Vulkan: " + error + ")";
+    };
+    if (want != "d3d11") vulkan();
+#ifdef _WIN32
+    for (const bool processor : {false, true}) {
+        if (g_display) break;
+        ps2gpu::SetD3D11OnProcessor(processor);
+        if (there(processor ? "processor" : "d3d11")) g_display = ps2gpu::CreateD3D11Display(narrow.c_str(), width, height, &error);
+        api = processor ? "Direct3D 11 on the processor" : "Direct3D 11";
+        if (!g_display) why_not += std::string(" (no ") + api + ": " + error + ")";
+        if (!g_display && !processor && want == "d3d11") api = "Vulkan", vulkan();
+    }
+#endif
+    if (!g_display) {
+        Note("window", "window: nothing to draw with" + why_not);
+        return false;
+    }
+#else
     if (want != "d3d11" && want != "sdl") g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
 #ifdef _WIN32
     if (!g_display && want != "vulkan" && want != "sdl") {
@@ -393,6 +419,7 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
         g_display = ps2gpu::CreateSdlDisplay(narrow.c_str(), width, height, &error);
         api = "SDL";
     }
+#endif
     if (g_display) {
         g_window_thread = std::this_thread::get_id();
 #ifdef _WIN32
@@ -442,6 +469,15 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
     Note("window", "window: no GPU display (" + error + ")" + why_not + "; drawing with GDI");
 #endif
     return OpenGdiWindow(title, width, height);
+}
+
+void SayToPlayer(const std::string& text, bool error) {
+    std::fprintf(stderr, "[host] said to the player: %s\n", text.c_str());
+    if (VirtualClock() || std::getenv("PS2HOST_HIDDEN_WINDOW")) return;     // (a test's: no one to answer)
+#ifdef PS2HOST_VULKAN
+    const std::string title = GameTitle().empty() ? "PS2 port" : GameTitle();
+    SDL_ShowSimpleMessageBox(error ? SDL_MESSAGEBOX_ERROR : SDL_MESSAGEBOX_INFORMATION, title.c_str(), text.c_str(), nullptr);
+#endif
 }
 
 bool WindowOpen() {

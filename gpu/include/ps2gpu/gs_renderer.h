@@ -80,6 +80,10 @@ std::unique_ptr<Gpu> CreateGpu(std::string* error);
 /* A Direct3D 11 device, headless (Windows; the renderer's tests): null, with
    `error`, where there is none. */
 std::unique_ptr<Gpu> CreateD3D11Gpu(std::string* error);
+/* From here on Direct3D 11's devices are Windows' own on the processor (its "Basic Render Driver"): slow, and there on every
+   PC (d3d11_gpu.cpp). For one without a graphics card that will do. */
+void SetD3D11OnProcessor(bool on);
+bool D3D11OnProcessor();
 
 /* A vertex as the GS has it after XYOFFSET: position in pixels (the GS samples
    at whole pixel coordinates), colour 0-255, and the texture coordinate as

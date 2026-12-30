@@ -25,14 +25,22 @@
 
 #include "ps2host/direct_call.h"
 #include "ps2host/disc.h"
+#if PS2HOST_NATIVE_ONLY && defined(PS2HOST_VULKAN)
+#include "ps2gpu/gs_renderer.h"         // D3D11OnProcessor
+#endif
 #include "ps2host/first_start.h"
 #include "ps2host/gs.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/gs_blend.h"
+#endif
 #include "ps2host/iop_census.h"
 #include "ps2host/iop_vm.h"
+#include "ps2host/scene_2d.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/vif.h"
 #include "ps2host/vu.h"
 #include "ps2host/vu_native.h"
+#endif
 #include "ps2host/mc2.h"
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
@@ -44,19 +52,6 @@
 
 namespace ps2host {
 
-/* --gs-replay <file> <dir>: a GS stream (engine/tools/pcsx2dump.py's, from a
-   PCSX2 GS dump) through the GS model alone: local memory and registers set,
-   then GIF packets, privileged registers and vertical blanks in turn - each
-   blank's picture to <dir>/replay_<n>.bmp, the GS trace to <dir>/trace.txt.
-   What the model draws from the console's own commands, beside what PCSX2
-   drew (the dump's picture): a GS fault or one before it, told apart.
-   PS2HOST_REPLAY_GPU=1: the GPU renderer draws instead (as --gpu), each
-   picture to <dir>/gpu_<n>/ (screen.bmp at the internal resolution,
-   PS2HOST_REPLAY_SCALE, default 1; screen_1x.bmp).
-   PS2HOST_REPLAY_REPEAT=n: then the stream n times more, its pictures not
-   written, timed - the GS thread's work for a capture's frames (the GS model,
-   the GPU bridge, the renderer's recording), the same every run; with
-   PS2HOST_REPLAY_SAMPLE=1 sampled too (the sampler's report after). */
 /* The calling thread's CPU time (user and kernel), in milliseconds. */
 double ThreadCpuMs() {
 #ifdef _WIN32
@@ -106,6 +101,20 @@ void StepCost(u64 frame) {
     cycles = now, calls = made;
 }
 
+#if !PS2HOST_NATIVE_ONLY
+/* --gs-replay <file> <dir>: a GS stream (engine/tools/pcsx2dump.py's, from a
+   PCSX2 GS dump) through the GS model alone: local memory and registers set,
+   then GIF packets, privileged registers and vertical blanks in turn - each
+   blank's picture to <dir>/replay_<n>.bmp, the GS trace to <dir>/trace.txt.
+   What the model draws from the console's own commands, beside what PCSX2
+   drew (the dump's picture): a GS fault or one before it, told apart.
+   PS2HOST_REPLAY_GPU=1: the GPU renderer draws instead (as --gpu), each
+   picture to <dir>/gpu_<n>/ (screen.bmp at the internal resolution,
+   PS2HOST_REPLAY_SCALE, default 1; screen_1x.bmp).
+   PS2HOST_REPLAY_REPEAT=n: then the stream n times more, its pictures not
+   written, timed - the GS thread's work for a capture's frames (the GS model,
+   the GPU bridge, the renderer's recording), the same every run; with
+   PS2HOST_REPLAY_SAMPLE=1 sampled too (the sampler's report after). */
 int GsReplay(const std::string& file, const std::string& out) {
     std::FILE* f = std::fopen(file.c_str(), "rb");
     if (!f) {
@@ -385,6 +394,7 @@ int GsReplay(const std::string& file, const std::string& out) {
     std::fprintf(stderr, "gs-replay: %d pictures to %s\n", pictures, out.c_str());
     return 0;
 }
+#endif
 
 namespace {
 
@@ -852,18 +862,26 @@ void Report(const Options& options, const std::string& outcome) {
         }
         std::printf("\n");
     }
+#if !PS2HOST_NATIVE_ONLY
     std::printf("VIF1 commands:%s\n", Vif1().Summary().c_str());
+#endif
+#if !PS2HOST_NATIVE_ONLY
     std::printf("GS: %llu primitives, %llu pixels written\n",
                 static_cast<unsigned long long>(gs::TheGs().primitives()),
                 static_cast<unsigned long long>(gs::TheGs().pixels_drawn()));
     std::printf("%s\n", gs::TheGs().Summary().c_str());
+#endif
     std::printf("%s\n", ProfileSummary().c_str());
     census::Report();
+#if !PS2HOST_NATIVE_ONLY
     VuProfileReport();
     VuNativeReport();
+#endif
     const std::string samples = SampleReport(std::getenv("PS2HOST_SAMPLE_TOP") ? std::atoi(std::getenv("PS2HOST_SAMPLE_TOP")) : 30);
     if (!samples.empty()) std::printf("%s", samples.c_str());
+#if !PS2HOST_NATIVE_ONLY
     gs::SayCensus();
+#endif
     SayNative();
     if (!GpuShadowSummary().empty()) std::printf("%s\n", GpuShadowSummary().c_str());
     std::printf("kernel services used:\n");
@@ -976,9 +994,11 @@ int Run(const Options& options) {
     GuestMemory().WatchWrites(options.watch_writes);
     InstallCrashReport();
     SetVif1Worker(!options.vif1_sync);
+#if !PS2HOST_NATIVE_ONLY
     SetCheckGuesses(options.check_guesses);
     if (!options.vu_snapshot.empty())
         Vu::Snapshots(options.vu_snapshot, u64(options.vu_snapshot_from), options.vu_snapshot_count);
+#endif
     // A scripted run (--virtual-time) draws the same pictures every time: not
     // with the settings a player keeps beside the executable - the defaults,
     // unless it brings a memory card (and so settings) of its own, or goes on
@@ -1012,11 +1032,25 @@ int Run(const Options& options) {
     int window_width = 1280, window_height = 896;
     // (PS2HOST_TEST_PICTURE=<width>x<height>: a test's window, as large as the picture of a run without one)
     if (const char* asked = std::getenv("PS2HOST_TEST_PICTURE")) std::sscanf(asked, "%dx%d", &window_width, &window_height);
+#if PS2HOST_NATIVE_ONLY
+    // (no drawing without a renderer here: a player is told, and the program ends)
+    const auto no_card = [](const std::string& why) {
+        std::fprintf(stderr, "[host] nothing to draw with: %s\n", why.c_str());
+        EndStartScreen(false);
+        SayToPlayer("This game needs Vulkan or Direct3D 11, and neither works on this PC.\n\n"
+                    "Install the newest driver of your graphics card from its maker, then try again.", true);
+        return kPlayerTold;
+    };
+    if (options.window && !OpenWindow(L"PS2 port", window_width, window_height)) return no_card("no window");
+#else
     if (options.window) OpenWindow(L"PS2 port", window_width, window_height);      // or the game's title (SetGameTitle)
+#endif
     iop::SetTrace(options.iop_trace);
+#if !PS2HOST_NATIVE_ONLY
     gs::TheGs().trace = options.gs_trace;
     SetGsTraceFrame(options.gs_trace_frame);
     SetGsDumpFrame(options.gs_dump_frame);
+#endif
     if (options.sample) {
         SetSampleFrom(u64(options.sample_from));
         if (options.sample_gs) SetSampleGsThread(true);
@@ -1026,18 +1060,35 @@ int Run(const Options& options) {
     } else if (std::getenv("PS2HOST_CPU_REPORT")) {
         SetSampleRendererThread(false);      // (the renderer's thread by its name: timeline::CpuReport)
     }
+#if !PS2HOST_NATIVE_ONLY
     if (!options.vu_record.empty()) Vu::RecordPrograms(options.vu_record);
+#endif
     if (!options.memcard.empty()) mc2::SetCardDirectory(options.memcard);
+#if !PS2HOST_NATIVE_ONLY
     if (options.vu_interpret) Vu1().use_compiled = Vu0().use_compiled = false;
     Vu1().fast = options.vu_fast || (g_vu_fast_default && !options.vu_exact && SettingOn("vu_fast", true));
     if (Vu1().fast && !options.vu_fast) std::fprintf(stderr, "[host] VU1 fast mode (the game's default; --vu-exact for the exact flags)\n");
+#endif
     SetUntilFrame(options.until_frame);
     SetFrameTimes(options.frame_times);
     if (options.gpu || options.gpu_shadow) {
         std::string error;
         const GpuMode mode = options.gpu ? GpuMode::Primary : options.gpu_shadow_rtt ? GpuMode::ShadowRtt : GpuMode::Shadow;
         if (!StartGpuRenderer(&error, mode, options.gpu_show))
+#if PS2HOST_NATIVE_ONLY
+            return no_card(error);
+        if (!RendererDraws()) return no_card("the renderer cannot draw models on it");
+#ifdef PS2HOST_VULKAN
+        if (options.window && ps2gpu::D3D11OnProcessor() && Setting("told_no_card", "").empty()) {
+            SayToPlayer("No graphics card of this PC can draw this game, so the processor does it. That is slow.\n\n"
+                        "If this PC has a graphics card, install its newest driver from its maker. "
+                        "If not, keep the picture size and the effects low in SETTINGS, GRAPHICS.", false);
+            SetSetting("told_no_card", "1");
+        }
+#endif
+#else
             std::fprintf(stderr, "%s: %s\n", options.gpu ? "--gpu" : "--gpu-shadow", error.c_str());
+#endif
     }
     EndStartScreen(false);          // (a first start's window still up: no GPU renderer to build for)
     bool sound = false;
@@ -1167,10 +1218,12 @@ int Main(int argc, char** argv) {
             options.vu_snapshot_count = unsigned(std::stoul(argv[++i]));
         }
         else if (arg == "--vu-bench" && i + 1 < argc) options.vu_bench = argv[++i];
+#if !PS2HOST_NATIVE_ONLY
         else if (arg == "--gs-replay" && i + 2 < argc) {
             const std::string file = argv[++i], out = argv[++i];
             return GsReplay(file, out);
         }
+#endif
         else if (arg == "--sample-from" && i + 1 < argc) {
             options.sample = true;
             options.sample_from = std::stoll(argv[++i]);
@@ -1262,6 +1315,7 @@ int Main(int argc, char** argv) {
             return 64;
         }
     }
+#if !PS2HOST_NATIVE_ONLY
     if (!options.vu_bench.empty()) {
         // With --sample, a hundred passes under the sampler and its report.
         if (options.sample) {
@@ -1273,6 +1327,7 @@ int Main(int argc, char** argv) {
         if (options.sample) std::printf("%s", SampleReport().c_str());
         return status;
     }
+#endif
     if (options.elf_path.empty() && options.disc_path.empty()) {
         std::fprintf(stderr, "usage: %s <executable from the game disc> | --disc <image> [--trace] [--notes] [--watch addr] [--peek addr] "
                              "[--budget N] [--limit N] [--timeout seconds]\n", argv[0]);
@@ -1299,6 +1354,10 @@ void Syscall(Context& c) { ps2host::KernelSyscall(c); }
 // vcallms: VU0's registers are the ones macro mode uses, so the microprogram
 // runs on the calling thread's and leaves its results there.
 void Vcallms(Context& c, u32 address) {
+#if PS2HOST_NATIVE_ONLY
+    (void)c;
+    throw ps2host::Unimplemented{"a vector unit's program (at " + std::to_string(address) + "): this build runs none"};
+#else
     ps2host::Vu& vu = ps2host::Vu0();
     std::memcpy(vu.regs.vf, c.vf, sizeof c.vf);
     std::memcpy(vu.regs.vc, c.vc, sizeof c.vc);
@@ -1307,6 +1366,7 @@ void Vcallms(Context& c, u32 address) {
     std::memcpy(c.vf, vu.regs.vf, sizeof c.vf);
     std::memcpy(c.vc, vu.regs.vc, sizeof c.vc);
     std::memcpy(c.vacc, vu.regs.vacc, sizeof c.vacc);
+#endif
 }
 
 }  // namespace lifted

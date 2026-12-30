@@ -58,8 +58,24 @@ bool MeshOf(const std::uint32_t* quads, std::size_t quad_count, const std::uint3
     std::size_t odd_at = 0;
     float odd = 0.0f;
     facts->most_alpha = -1.0f;
-    if (!whole(0, 3, facts->colour_unit = kPart, &odd_at, &odd) && !whole(0, 3, facts->colour_unit = 1.0f, &odd_at, &odd))
-        return no("a colour", odd_at, odd);
+    if (!whole(0, 3, facts->colour_unit = kPart, &odd_at, &odd) && !whole(0, 3, facts->colour_unit = 1.0f, &odd_at, &odd)) {
+        // (neither: 255ths of the most there is of one, half a 255th off at the furthest)
+        float most = 0.0f;
+        for (std::size_t i = 2; i < n; ++i)
+            for (std::size_t l = 0; l < 3; ++l) {
+                float c;
+                std::memcpy(&c, quads + i * 16 + 8 + l, 4);
+                if (!(c >= 0.0f && c <= 65536.0f)) return no("a colour", i, c);
+                most = std::max(most, c);
+            }
+        facts->colour_unit = std::max(most, kPart) * kPart;
+        for (std::size_t i = 2; i < n; ++i)
+            for (std::size_t l = 0; l < 3; ++l) {
+                float c;
+                std::memcpy(&c, quads + i * 16 + 8 + l, 4);
+                (*vertices)[i].colour[l] = std::uint8_t(std::min(std::round(c / facts->colour_unit), 255.0f));
+            }
+    }
     if (!whole(3, 1, facts->alpha_unit = 1.0f, &odd_at, &odd) && !whole(3, 1, facts->alpha_unit = kPart, &odd_at, &odd))
         return no("an alpha", odd_at, odd);
     float most = 0.0f;
@@ -335,8 +351,15 @@ Declined FigureOf(const GsDrawState& s, const float* header, std::size_t quads, 
     return Declined::kNo;
 }
 
-Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh, Draw* draw) {
+Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh, Draw* draw, bool* nothing) {
     if (mesh.most_alpha < 0.0f) return Declined::kMesh;
+    // (a thing with no width two ways - one shrunk away, its size 0 -: lines, which cover nothing)
+    int flat_ways = 0;
+    for (int r = 3; r <= 5; ++r) {
+        const float* v = header + r * 4;
+        flat_ways += v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f && v[3] == 0.0f;
+    }
+    if (flat_ways >= 2) return *nothing = true, Declined::kNo;
     draw->colour_unit = mesh.colour_unit, draw->alpha_unit = mesh.alpha_unit;
     if (const Declined why = MaterialOf(s, &draw->material); why != Declined::kNo) return why;
     const Material& m = draw->material;

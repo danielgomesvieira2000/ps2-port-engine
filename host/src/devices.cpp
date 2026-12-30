@@ -52,8 +52,10 @@
 #include "ps2host/music.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/vif.h"
 #include "ps2host/vu.h"
+#endif
 #include "ps2host/profile.h"
 
 namespace ps2host {
@@ -77,7 +79,9 @@ const Channel kChannels[] = {
 
 // Register offsets within a channel.
 constexpr u32 kMadr = 0x10, kQwc = 0x20, kTadr = 0x30, kAsr0 = 0x40, kAsr1 = 0x50;
+#if !PS2HOST_NATIVE_ONLY
 constexpr u32 kGifFifoDepth = 16;
+#endif
 
 constexpr u32 kDStat = 0x1000E010u;
 
@@ -90,10 +94,13 @@ void SetDStat(u32 value) {
     *reinterpret_cast<u32*>(GuestMemory().Translate(kDStat, 4)) = value;
 }
 constexpr u32 kGsCsr = 0x12001000u;
+#if !PS2HOST_NATIVE_ONLY
 constexpr u32 kGifStat = 0x10003020u;
 constexpr u32 kGifStatM3P = 1u << 1;
+#endif
 constexpr u32 kGifStatFqcShift = 24, kGifStatFqc = 0x1Fu << kGifStatFqcShift;
 
+#if !PS2HOST_NATIVE_ONLY
 // PATH3: GIF DMA data to the GS, held while VIF1 has PATH3 masked - it goes
 // after the PATH2 data VIF1 sends meanwhile, as the GIF arbitrates.
 //
@@ -125,6 +132,7 @@ void ReleasePath3(bool all) {
         scene::DirectWords(words, u32(count), ~0u, 3);
     });
 }
+#endif
 
 u32* Register(u32 address) { return reinterpret_cast<u32*>(GuestMemory().Translate(address, 4)); }
 
@@ -199,6 +207,7 @@ std::string Scratchpad(const Channel& ch, u32 chcr, bool describe) {
     return text;
 }
 
+#if !PS2HOST_NATIVE_ONLY
 // GIF_STAT as VIF1's worker will leave it, worked out on the EE's thread, so
 // a read need not wait for the worker (Vif1Guess). Burnout 3 starts each
 // display-list packet by waiting for VIF1, VU1 and the GIF to be idle; with
@@ -272,10 +281,12 @@ std::shared_ptr<ChainCopy> NewChainCopy() {
     });
 }
 
-// The words copied for VIF1's worker (Walk), for the frames line.
-u64 g_chain_words = 0;
 std::function<void(Vif1Chain&)> g_vif1_filter;     // SetVif1ChainFilter
 std::function<void(u32, const u32*, u32, u32)> g_dma_watch;     // SetDmaWatch
+#endif
+
+// The words copied for VIF1's worker (Walk), for the frames line.
+u64 g_chain_words = 0;
 std::function<bool(u32, DmaRegisters&, std::function<void()>*)> g_dma_taker;     // SetDmaTaker
 
 std::function<bool(u32, u64)> g_privileged_taker;   // SetPrivilegedTaker
@@ -288,6 +299,9 @@ void CountUse(const char* what) {
     Used& used = g_used[{what, calls.empty() ? 0 : calls.back()}];
     ++used.times, used.frame = FrameNumber();
 }
+
+#if !PS2HOST_NATIVE_ONLY
+constexpr u32 kVif1Fifo = 0x10005000u;
 
 // Walks a started transfer and leaves the registers as it would; returns a
 // note (when `describe`: a transfer is noted only the first time).
@@ -426,10 +440,41 @@ std::string Walk(const Channel& ch, u32 chcr, bool describe) {
     *Register(ch.base) = state.chcr;
     return text;
 }
-constexpr u32 kVif1Fifo = 0x10005000u;
+#else
+/* A build whose port draws natively: a graphics channel's transfer is the port's (SetDmaTaker) or nobody's - there is no
+   vector unit and no GS to send it to. */
+std::string Walk(const Channel& ch, u32 chcr, bool describe) {
+    Memory& m = GuestMemory();
+    if (ch.base == 0x1000D000u || ch.base == 0x1000D400u) return Scratchpad(ch, chcr, describe);
+    DmaRegisters regs{chcr, u32(m.Read(ch.base + kMadr, 4)), u32(m.Read(ch.base + kQwc, 4)), u32(m.Read(ch.base + kTadr, 4))};
+    std::function<void()> own;
+    const bool taken = g_dma_taker && (ch.base == 0x10009000u || ch.base == 0x1000A000u) && g_dma_taker(ch.base, regs, &own);
+    CountUse(taken ? "transfers a port took" : ch.name);
+    if (!taken)
+        Note(std::string("none ") + ch.name, std::string(ch.name) + ": a transfer the port did not take, for hardware this build does not have (dropped)");
+    else if (own)
+        Vif1Run(std::move(own));
+    DmaChannelState state{regs.chcr, regs.madr, taken ? 0 : regs.qwc, regs.tadr, u32(m.Read(ch.base + kAsr0, 4)), u32(m.Read(ch.base + kAsr1, 4))};
+    if (!taken) {
+        // Followed to its end all the same, its words nobody's: where it ended is what a program waits for.
+        try {
+            SendDmaBlocks(state, [](const u32*, u32, u32) {}, 1u << 16, ch.base != 0x1000A000u);
+        } catch (const MemoryFault&) {
+        }
+        *Register(ch.base + kAsr0) = state.asr0;
+        *Register(ch.base + kAsr1) = state.asr1;
+    }
+    *Register(ch.base + kMadr) = state.madr;
+    *Register(ch.base + kTadr) = state.tadr;
+    *Register(ch.base + kQwc) = 0;
+    *Register(ch.base) = state.chcr;
+    return taken ? "the port's" : "dropped";
+}
+#endif
 
 }  // namespace
 
+#if !PS2HOST_NATIVE_ONLY
 void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void> owner) {
     if (g_path3_masked || !g_path3_held.empty()) Path3Kept(words, count, from, std::move(owner));
     else scene::OwnWords(words, count, from, 3);
@@ -437,6 +482,8 @@ void Path3Own(const u32* words, u32 count, u32 from, std::shared_ptr<const void>
 
 void SetVif1ChainFilter(std::function<void(Vif1Chain&)> filter) { g_vif1_filter = std::move(filter); }
 void SetDmaWatch(std::function<void(u32, const u32*, u32, u32)> watch) { g_dma_watch = std::move(watch); }
+#endif
+
 void SetPrivilegedTaker(std::function<bool(u32, u64)> taker) { g_privileged_taker = std::move(taker); }
 
 bool TakeTransfer(u32 channel, u32 tadr) {
@@ -453,6 +500,7 @@ void SendOwnWords(const u32* words, u32 count, u32 from) {
     Vif1Run([kept, from] { scene::OwnWords(kept->data(), u32(kept->size()), from, 3); });
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void SayNative() {
     const gs::UseCensus& gs = gs::TheGs().census;
     u64 registers = 0, dma = 0;
@@ -476,32 +524,20 @@ void SayNative() {
                  (unsigned long long)gs.memory_written, (unsigned long long)gs.cluts, (unsigned long long)vif,
                  (unsigned long long)channels["GIF"], (unsigned long long)gs.words, (unsigned long long)dma, who.c_str());
 }
+#else
+void SayNative() {
+    std::string who;
+    for (const auto& [what, used] : g_used)
+        if (std::strcmp(what.first, "transfers a port took") != 0) who += std::string(" ") + what.first + " x" + std::to_string(used.times);
+    std::fprintf(stderr, "[native] a build without the console's graphics; transfers dropped:%s\n", who.empty() ? " none" : who.c_str());
+}
+#endif
 
 void SetDmaTaker(std::function<bool(u32, DmaRegisters&, std::function<void()>*)> taker) { g_dma_taker = std::move(taker); }
 
 namespace {
 std::string g_frames_dir;
 
-/* A 640 x 448 picture (LoadingScreen's) as a frame dump, as Gs::WriteBmp writes the GS's. */
-bool WriteCoverBmp(const std::string& path, const std::vector<u32>& pixels, u32 w = 640, u32 h = 448) {
-    std::FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    const u32 data = w * h * 4;
-    u8 header[54] = {'B', 'M'};
-    auto put32 = [&](int at, u32 v) { std::memcpy(header + at, &v, 4); };
-    put32(2, 54 + data);
-    put32(10, 54);
-    put32(14, 40);
-    put32(18, w);
-    put32(22, u32(-s32(h)));                   // negative: top-down rows
-    header[26] = 1;
-    header[28] = 32;
-    put32(34, data);
-    std::fwrite(header, 1, 54, f);
-    std::fwrite(pixels.data(), 4, std::min<std::size_t>(pixels.size(), std::size_t(w) * h), f);
-    std::fclose(f);
-    return true;
-}
 int g_frames_every = 30, g_frames_limit = 100, g_frames_written = 0;
 u64 g_frames_from = 0;
 }  // namespace
@@ -513,6 +549,7 @@ void SetFrameDumps(const std::string& dir, int every, int limit, u64 from) {
     g_frames_from = from;
 }
 
+#if !PS2HOST_NATIVE_ONLY
 namespace {
 long long g_trace_frame = -1;
 std::function<void(u32*, u32, u32)> g_path2_filter;    // SetPath2Filter
@@ -521,12 +558,15 @@ std::function<void(u32*, u32, u32)> g_path2_filter;    // SetPath2Filter
 void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter) { g_path2_filter = std::move(filter); }
 
 void SetGsTraceFrame(long long frame) { g_trace_frame = frame; }
+#endif
 
+#if !PS2HOST_NATIVE_ONLY
 namespace {
 long long g_dump_frame = -1;
 }  // namespace
 
 void SetGsDumpFrame(long long frame) { g_dump_frame = frame; }
+#endif
 
 namespace {
 u64 g_until_frame = 0;
@@ -595,6 +635,7 @@ void FrameTimes(u64 frame) {
         }
     }
 #endif
+#if !PS2HOST_NATIVE_ONLY
     static u64 last_guesses = 0;
     u64 guesses = 0, wrong = 0;
     Vif1Guesses(&guesses, &wrong);
@@ -604,6 +645,7 @@ void FrameTimes(u64 frame) {
                       (unsigned long long)(guesses - last_guesses), (unsigned long long)wrong);
     }
     last_guesses = guesses;
+#endif
     static u64 last_chain_words = 0;
     if (g_chain_words != last_chain_words && seconds > 0) {
         const std::size_t used = std::strlen(job_text);
@@ -672,6 +714,7 @@ void StartCapture(u64 frame) {
                                         : 2;
     g_capture_frame = (long long)frame + frames;
     GpuCaptureBegin(frame + 1, (dir / "passes").string());
+#if !PS2HOST_NATIVE_ONLY
     gs::Gs& g = gs::TheGs();
     // The frames' GS stream (replay.bin), for --gs-replay: memory as it is
     // now, the GPU's drawing in it, the registers, then what comes.
@@ -684,41 +727,50 @@ void StartCapture(u64 frame) {
         g.trace = true;
         std::fprintf(f, "[gs] ---- frame %llu (a capture)\n", static_cast<unsigned long long>(frame + 1));
     }
+#endif
     std::fprintf(stderr, "[capture] frame %llu to %s\n", static_cast<unsigned long long>(frame + 1),
                  g_capture_dir.c_str());
     if (g_capture_hook) g_capture_hook(g_capture_dir);
 }
 
 void FinishCapture(u64 frame) {
-    gs::Gs& g = gs::TheGs();
     SyncGs();
+#if !PS2HOST_NATIVE_ONLY
+    gs::Gs& g = gs::TheGs();
     g.EndRecord();
     if (g.trace_out != stderr) {
         g.trace = false;
         std::fclose(g.trace_out);
         g.trace_out = stderr;
     }
+#endif
     const std::string screen = GpuCaptureScreen(g_capture_dir);
     // What a port shows in the game's place or over it (its own page, a film,
     // a loading screen): not in the GS, so a picture of its own.
     std::vector<u32> shown;
     u32 shown_w = 640, shown_h = 448;
     if (LoadingScreen(&shown) || MoviePicture(&shown, &shown_w, &shown_h) || PagePicture(&shown, &shown_w, &shown_h))
-        WriteCoverBmp(g_capture_dir + "/shown.bmp", shown, shown_w, shown_h);
+        gs::WriteBmpFile(g_capture_dir + "/shown.bmp", shown, shown_w, shown_h);
+#if !PS2HOST_NATIVE_ONLY
     g.Finish();
     if (g.on_memory) g.on_memory(0, 16384, false);      // the GPU's drawing, back in memory
     if (std::FILE* f = std::fopen((g_capture_dir + "/gsmem.bin").c_str(), "wb")) {
         std::fwrite(g.memory.data(), 1, 4u << 20, f);
         std::fclose(f);
     }
+#endif
     if (std::FILE* f = std::fopen((g_capture_dir + "/info.txt").c_str(), "w")) {
         std::fprintf(f, "frame %llu\n%s\nresolution setting: %s\n", static_cast<unsigned long long>(frame),
                      screen.c_str(), Setting("resolution", "original").c_str());
+#if !PS2HOST_NATIVE_ONLY
         std::fprintf(f, "files: shown.bmp (the port's own page, film or loading screen, if one was up), screen.bmp (as drawn, at the internal resolution), screen_1x.bmp (the PS2's "
                         "640x448), passes/ (each target as a pass left it, at 1x), gsmem.bin (GS local memory "
                         "after the frame: engine/tools/gsmem.py), trace.txt (the frame's GS packets and "
                         "primitives), replay.bin (the frames' GS stream: --gs-replay, PS2HOST_REPLAY_GPU, "
                         "PS2HOST_REPLAY_SCALE, PS2HOST_REPLAY_STOP_PRIM)\n");
+#else
+        std::fprintf(f, "files: shown.bmp (the port's own page, film or loading screen, if one was up), screen.bmp (as drawn, at the internal resolution), screen_1x.bmp, passes/ (each target as a pass left it, at 1x)\n");
+#endif
         std::fclose(f);
     }
     std::fprintf(stderr, "[capture] saved %s\n", g_capture_dir.c_str());
@@ -736,12 +788,14 @@ void FrameDone(u64 frame) {
     timeline::Frame(frame);
     HeavyThreadsFrame();                // a phone's: the frame's work told to the system
     SampleFrame(frame);
+#if !PS2HOST_NATIVE_ONLY
     Vu::SnapshotFrame(frame);
     // Time passes: unmasked, PATH3 sends what it still holds (in turn with
     // VIF1's, whose state PATH3's is).
     Vif1Run([] {
         if (!g_path3_masked && !g_path3_held.empty()) ReleasePath3(true);
     });
+#endif
     if (g_until_frame && frame >= g_until_frame && !g_until_reached) {
         g_until_reached = true;
         StopRequested() = true;
@@ -758,8 +812,12 @@ void FrameDone(u64 frame) {
     if ((long long)frame == capture_at) g_capture_request = true;
     if (g_capture_request.exchange(false) && g_capture_frame < 0 && GpuPrimary()) StartCapture(frame);
     const bool capturing = g_capture_frame >= 0 && (long long)frame == g_capture_frame;
+#if PS2HOST_NATIVE_ONLY
+    const bool cpu_reads_gs = dump || capturing;
+#else
     const bool cpu_reads_gs = dump || (g_dump_frame >= 0 && (long long)frame == g_dump_frame) || g_trace_frame >= 0 ||
                               capturing;
+#endif
     if (!cpu_reads_gs && GsFrame(frame)) {
         // The window's events first: the controllers' and the keyboard's
         // state as of now goes into the pad block the game reads this frame
@@ -772,8 +830,11 @@ void FrameDone(u64 frame) {
     // dumps - sees it with all of the frame's packets taken.
     JoinVif1();
     SyncGs();
+#if !PS2HOST_NATIVE_ONLY
     gs::TheGs().SayCensus(frame);
+#endif
     if (capturing) FinishCapture(frame);
+#if !PS2HOST_NATIVE_ONLY
     if (g_dump_frame >= 0 && (long long)frame == g_dump_frame) {
         gs::Gs& g = gs::TheGs();
         g.Finish();
@@ -794,6 +855,7 @@ void FrameDone(u64 frame) {
         else if ((long long)frame == g_trace_frame + 5) gs::TheGs().trace = false;
         if (gs::TheGs().trace) std::fprintf(gs::TheGs().trace_out, "[gs] ---- frame %llu\n", static_cast<unsigned long long>(frame + 1));
     }
+#endif
     DbcFrame();
     PresentFrame();
     if (WindowClosed()) throw GuestExit{0};             // the user closed the window
@@ -826,16 +888,19 @@ void FrameDone(u64 frame) {
     }
     static const bool full = std::getenv("PS2HOST_FULL_FRAMES") != nullptr;      // (every pixel as well, beside it)
     if (full && !covered) SaveFullFrame(g_frames_dir + "/full" + (name + 6));
-    if (covered ? WriteCoverBmp(g_frames_dir + name, cover) : gs::TheGs().WriteBmp(g_frames_dir + name))
+    if (covered ? gs::WriteBmpFile(g_frames_dir + name, cover, 640, 448) : gs::TheGs().WriteBmp(g_frames_dir + name))
         ++g_frames_written;
+#if !PS2HOST_NATIVE_ONLY
     // VU1's memories beside the picture, for engine/tools/vudis.py.
     for (const auto& [file, span] : {std::make_pair("/vu1_micro.bin", Vu1().micro), std::make_pair("/vu1_data.bin", Vu1().data)})
         if (FILE* out = std::fopen((g_frames_dir + file).c_str(), "wb")) {
             std::fwrite(span.data(), 1, span.size(), out);
             std::fclose(out);
         }
+#endif
 }
 
+#if !PS2HOST_NATIVE_ONLY
 bool Vif1Guessable(u32 address, u32 size) { return size == 4 && address == kGifStat; }
 
 bool Vif1Guess(u32 address, u32* value) {
@@ -884,11 +949,18 @@ void Vif1Guesses(u64* guesses, u64* wrong) {
 }
 
 void SetCheckGuesses(bool on) { g_check_guesses = on; }
+#endif
 
 void DmaChannelEnded(u32 channel) {
     SetDStat(d_stat | (1u << channel));
     PostDmac(channel);
 }
+
+#if PS2HOST_NATIVE_ONLY
+constexpr bool Traced() { return false; }
+#else
+bool Traced() { return gs::TheGs().trace; }
+#endif
 
 void InstallDevices() {
     Memory& m = GuestMemory();
@@ -902,7 +974,7 @@ void InstallDevices() {
             if (!(value & 0x100)) return;                       // STR not set
             Memory& memory = GuestMemory();
             // The text only when it is logged: a DMA start is thousands a second.
-            const bool traced = gs::TheGs().trace && (ch.base == 0x10009000u || ch.base == 0x1000A000u);
+            const bool traced = Traced() && (ch.base == 0x10009000u || ch.base == 0x1000A000u);
             const bool asked = !noted->load(std::memory_order_relaxed) || NotingAll();
             const std::string key = asked ? std::string("dma ") + ch.name : std::string();
             const bool describe = traced || (asked && Noting(key));
@@ -912,7 +984,9 @@ void InstallDevices() {
                               "DMA %s started: CHCR=0x%08X MADR=0x%08X QWC=%u TADR=0x%08X (completed at once)",
                               ch.name, unsigned(value), unsigned(memory.Read(madr, 4)),
                               unsigned(memory.Read(qwc, 4)), unsigned(memory.Read(ch.base + kTadr, 4)));
+#if !PS2HOST_NATIVE_ONLY
             if (traced) std::fprintf(gs::TheGs().trace_out, "[dma] %s\n", text);
+#endif
             if (ch.base == 0x10009000u) ++g_vif1_transfers;
             // PS2HOST_TRACE_KICKS=<frame>: in that frame, each VIF1 or GIF
             // transfer started, with the guest's calls that started it - who
@@ -947,6 +1021,7 @@ void InstallDevices() {
         const u32 written = u32(value);
         SetDStat((d_stat & ~(written & 0xFFFFu)) ^ (written & 0xFFFF0000u));
     });
+#if !PS2HOST_NATIVE_ONLY
     Vif1().on_mask_path3 = [](bool masked) {
         if (gs::TheGs().trace)
             std::fprintf(stderr, "[vif1] MSKPATH3 %d, %zu PATH3 words held\n", int(masked), g_path3_held.size());
@@ -978,16 +1053,22 @@ void InstallDevices() {
     // (PS2HOST_GS_CENSUS: which microprogram's, by where its run began)
     static const bool census = std::getenv("PS2HOST_GS_CENSUS") != nullptr;
     Vu1().on_kick_block = [](const u32* words, u32 count) { GsWords(1, words, count, census ? 0xE0000000u | g_vu_thing_kind << 14 | Vu1().run_pc : ~0u); };
+#endif
     // The GS's privileged registers: what is displayed. A 64-bit store reaches
     // both words; each passes the whole register on.
     for (u32 reg : {0x12000000u, 0x12000020u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u, 0x120000E0u}) {
         for (u32 half : {0u, 4u}) {
             GuestMemory().OnWrite(reg + half, [reg](u32, u64) {
                 const u64 whole = GuestMemory().Read(reg, 8);
+#if PS2HOST_NATIVE_ONLY
+                if (g_privileged_taker) g_privileged_taker(reg, whole);         // (no display registers but the port's)
+#else
                 if (!g_privileged_taker || !g_privileged_taker(reg, whole)) GsPrivileged(reg, whole);
+#endif
             });
         }
     }
+#if !PS2HOST_NATIVE_ONLY
     // The FIFO takes whole quadwords; the store's last word hands all four over.
     // With VIF1's worker, in turn after what it has (memory.cpp lets the
     // store through without waiting).
@@ -1012,6 +1093,7 @@ void InstallDevices() {
             for (u32 word : words) Vif1().Word(word);
         });
     });
+#endif
     m.OnRead(kGsCsr, [](u32, u64 stored) {
         static u64 field = 0;
         field ^= 1u << 13;                          // FIELD alternates each frame

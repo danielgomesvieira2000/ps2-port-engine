@@ -42,12 +42,18 @@
 #include "ps2host/music.h"
 #include "ps2host/mc2.h"
 #include "ps2host/memory.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/vif.h"
+#endif
 #include "ps2host/path3.h"
 #include "ps2host/picture_fit.h"
 #include "ps2host/texture_pack.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/vu.h"
+#endif
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/vu_core.h"
+#endif
 #include "ps2rt/generated.h"
 
 #if PS2HOST_VULKAN
@@ -57,8 +63,10 @@
 #include "ps2host/refresh_lock.h"
 #include "damaged_files.h"
 
+#if !PS2HOST_NATIVE_ONLY
 /* vu_corpus.cpp (vurecomp.py --corpus, as the build goes): the random programs, compiled. */
 const ps2host::VuCompiled* VuGeneratedPrograms(std::size_t* count);
+#endif
 
 namespace {
 
@@ -308,6 +316,7 @@ void WideWritesReachEveryWordsHook() {
     m.OnWrite(0x10006004u, nullptr);
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void VifSkipsDataAndAppliesMaskPath3() {
     ps2host::VifStream vif;
     int masks = 0;
@@ -339,6 +348,7 @@ void VifSkipsDataAndAppliesMaskPath3() {
     vif.Word(0x06000000u);
     Check(masks == 3, "MPG data is not decoded");
 }
+#endif
 
 void PutTag(u32 at, u32 qwc, u32 id, u32 address, u32 upper0, u32 upper1) {
     ps2host::Memory& m = ps2host::GuestMemory();
@@ -436,6 +446,7 @@ void GsLayoutsArePermutations() {
     Check(std::memcmp(one->data(), run->data(), 4u << 20) == 0, "GS row runs store as single pixels do");
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void GsTakesRegisterPacketsInBlocks() {
     using namespace ps2host::gs;
     std::vector<u32> words;
@@ -637,7 +648,9 @@ void Path3GoesOneGroupPerWindow() {
 void GsLoadsCluts() {
     using namespace ps2host::gs;
     Gs gs;
+#if !PS2HOST_NATIVE_ONLY
     gs.rasterize = false;
+#endif
     u32 seed = 11;
     for (u32 i = 0; i < (4u << 20); i += 4) {
         seed = seed * 1664525u + 1013904223u;
@@ -714,6 +727,7 @@ void GsKeepsAFlatDepthExact() {
             if (gs.memory.Read(0, 1, x, y, PSMCT32) != 0x80FFFFFFu) ++missing;
     Check(missing == 0, "a flat depth passes GEQUAL against itself everywhere");
 }
+#endif
 
 // Triangles fill top-left: a pixel on an edge is drawn only when the edge is a
 // left or top one, so two triangles sharing an edge draw it once, and a right
@@ -772,6 +786,7 @@ void TexturePackNamesAsPcsx2() {
     fs::remove_all(dir, ignored);
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void GsTakesImagesInBlocks() {
     using namespace ps2host::gs;
     const u32 psms[] = {PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH,
@@ -832,6 +847,7 @@ void GsFillsTopLeft() {
     Check(twice == 0, "the shared diagonal drawn once, not by both halves");
     Check(outside == 0, "the right and bottom edges, on whole pixels, not drawn");
 }
+#endif
 
 #if PS2HOST_VULKAN
 // The two devices the GS renderer draws on, each checked below; a check's name says which one failed it.
@@ -841,6 +857,7 @@ struct GpuApi {
 };
 void CheckOn(const GpuApi& api, bool ok, const std::string& what) { Check(ok, (std::string(api.name) + ": " + what).c_str()); }
 
+#if !PS2HOST_NATIVE_ONLY
 // GS local memory on the GPU (--gpu): targets and depth buffers swizzled into it
 // and out of it by a compute shader must land where the GS model puts them,
 // byte for byte, in every format a target or depth buffer takes.
@@ -1001,7 +1018,9 @@ void GpuDecodesTexturesAsTheGs(const GpuApi& api) {
     auto renderer = ps2gpu::CreateGsRenderer(*gpu, &error);
     if (!renderer) return;
     Gs gs;
+#if !PS2HOST_NATIVE_ONLY
     gs.rasterize = false;
+#endif
     u32 seed = 777;
     for (u32 i = 0; i < (4u << 20); ++i) {
         seed = seed * 1664525u + 1013904223u;
@@ -1141,7 +1160,9 @@ void GpuMakesTextureLevels(const GpuApi& api) {
     CheckOn(api, farthest <= 0.6f, "a texture's levels are averages of the ones above");
 }
 #endif
+#endif
 
+#if !PS2HOST_NATIVE_ONLY
 // VIF1 into a VU: a microprogram loaded with MPG and run with MSCAL, UNPACK's
 // formats, mask and skipping writes, and XGKICK.
 void VifRunsMicroprogramsOnAVu() {
@@ -1247,6 +1268,7 @@ void VuLanesAreTheModel() {
     std::snprintf(what, sizeof what, "VU FMAC lanes at once match the model (%u of %u differ)", wrong, runs);
     Check(wrong == 0, what);
 }
+#endif
 
 // libmc2's handlers over a directory (mc2.h): a save made and read back, the
 // listing the game's "open" reads sizes from, the answers it maps to errors.
@@ -1312,6 +1334,7 @@ void MemoryCardKeepsSaves() {
     fs::remove_all(card, error);
 }
 
+#if !PS2HOST_NATIVE_ONLY
 // Random microprograms (vu_corpus.cpp, from engine/tools/vurecomp.py
 // --corpus), compiled ahead of time, run as the interpreter runs them: from
 // random registers and memory, every register, flag, pipeline, cycle and
@@ -1498,7 +1521,6 @@ void VuFlagsOfAResultIntoVf0() {
     Check(vu.regs.vf[0][0] == 0 && vu.regs.vf[0][2] == 0 && vu.regs.vf[0][3] == f(1), "VU: VF0 stays 0, 0, 0, 1");
 }
 
-#if !PS2HOST_NATIVE_ONLY
 // The IPU: FDEC and VDEC on known bits, and BDEC on two intra macroblocks of
 // flat blocks (DC only), the second split over the input FIFO's quadwords
 // so that it runs out of data after its first block's DC - retried, the
@@ -1621,6 +1643,7 @@ void MmiLanesAreScalar() {
     Check(wrong == 0, what);
 }
 
+#if !PS2HOST_NATIVE_ONLY
 void VuMaxKeepsADenormal() {
     ps2host::Vu vu(0);
     const std::uint32_t kNopU = 0x000002FF, kNopL = 0x8000033C, kI = 0x80000000, kEnd = 0x40000000;
@@ -1636,7 +1659,6 @@ void VuMaxKeepsADenormal() {
     Check(vu.regs.vf[1][2] == 0x412 && vu.regs.vf[2][2] == 0, "VU: MAXI and MINII compare and keep the bits");
 }
 
-#if !PS2HOST_NATIVE_ONLY
 // The IOP interpreter against emu.py, the verified R5900 interpreter: one MIPS I
 // instruction per vector (engine/tools/iop_vectors.py).
 struct CpuVector {
@@ -2644,8 +2666,11 @@ void NumberedPacketsDrawNatively() {
     gs::Gs& gs = gs::TheGs();
     const auto draw_before = gs.on_draw;
     const auto native_before = gs.on_native;
-    const bool rasterize_before = gs.rasterize, on_before = GsNativeDraws();
+    const bool on_before = GsNativeDraws();
+#if !PS2HOST_NATIVE_ONLY
+    const bool rasterize_before = gs.rasterize;
     gs.rasterize = false;
+#endif
     std::vector<int> drawn;                                         // the GS's by x, a native one 100 + x
     bool right = true;
     gs.on_draw = [&](const gs::Gs::DrawCall& d) { drawn.push_back(int(d.vertices[0].x * 16.0f) & 15); };
@@ -2660,16 +2685,24 @@ void NumberedPacketsDrawNatively() {
     };
     SetGsNativeDraws(true);
     scene::DirectWords(words.data(), u32(words.size()), ~0u);
+#if PS2HOST_NATIVE_ONLY
+    Check(drawn == std::vector<int>{102}, "2D: drawn natively, a packet with no number left out");
+#else
     Check(drawn == std::vector<int>{1, 102, 3}, "2D: drawn natively in its place");
+#endif
     Check(right, "2D: its material and vertices");
+#if !PS2HOST_NATIVE_ONLY
     drawn.clear();
     SetGsNativeDraws(false);
     scene::DirectWords(words.data(), u32(words.size()), ~0u);
     Check(drawn == std::vector<int>{1, 2, 3}, "2D: the GS's with no native draws");
+#endif
     SetGsNativeDraws(on_before);
     gs.on_draw = draw_before;
     gs.on_native = native_before;
+#if !PS2HOST_NATIVE_ONLY
     gs.rasterize = rasterize_before;
+#endif
 }
 
 // A packet of register writes marked as a pass: its draws handed over whole,
@@ -2689,8 +2722,11 @@ void PassesDrawNatively() {
     gs::Gs& gs = gs::TheGs();
     const auto draw_before = gs.on_draw;
     const auto native_before = gs.on_native;
-    const bool rasterize_before = gs.rasterize, on_before = GsNativeDraws();
+    const bool on_before = GsNativeDraws();
+#if !PS2HOST_NATIVE_ONLY
+    const bool rasterize_before = gs.rasterize;
     gs.rasterize = false;
+#endif
     int drawn = 0, passes = 0;
     bool right = true;
     u64 test = 0;
@@ -2717,15 +2753,25 @@ void PassesDrawNatively() {
     words = packet({{0x00, 6}, {0x01, 0}, {0x05, 0}, {0x05, 0x00200020}});
     words[1] &= ~0x3FFFu;                                           // (not marked: the GS's)
     scene::DirectWords(words.data(), u32(words.size()), ~0u);
+#if PS2HOST_NATIVE_ONLY
+    Check(passes == 1 && drawn == 0 && test == 0, "a pass: a packet with no mark left out");
+#else
     Check(passes == 1 && drawn == 1 && test == 0x7000F, "a pass: the registers left as its packet leaves them");
     drawn = 0;
+#endif
     words = packet({{0x00, 6}, {0x01, 0}, {0x18, 0}, {0x05, 0}, {0x05, 0x00200020}});
     scene::DirectWords(words.data(), u32(words.size()), ~0u);
+#if PS2HOST_NATIVE_ONLY
+    Check(passes == 1 && drawn == 0, "a pass: another kind of packet left out");
+#else
     Check(passes == 1 && drawn == 1, "a pass: another kind of packet the GS's");
+#endif
     SetGsNativeDraws(on_before);
     gs.on_draw = draw_before;
     gs.on_native = native_before;
+#if !PS2HOST_NATIVE_ONLY
     gs.rasterize = rasterize_before;
+#endif
 }
 
 // The port's own mixer against the SPU2's model: notes of made-up samples (one
@@ -3168,9 +3214,12 @@ int main(int argc, char** argv) {
     Kseg1ReachesDeviceRegisters();
     DiscFindsFilesByPath();
     WideWritesReachEveryWordsHook();
+#if !PS2HOST_NATIVE_ONLY
     VifSkipsDataAndAppliesMaskPath3();
+#endif
     DmaChainsAreWalked();
     GsLayoutsArePermutations();
+#if !PS2HOST_NATIVE_ONLY
     GsDrawsASprite();
     GsLoadsCluts();
     GsFogsTowardsFogcol();
@@ -3181,8 +3230,10 @@ int main(int argc, char** argv) {
     GsFillsTopLeft();
     GsTakesImagesInBlocks();
     GsTakesRegisterPacketsInBlocks();
+#endif
     TexturePackNamesAsPcsx2();
 #if PS2HOST_VULKAN
+#if !PS2HOST_NATIVE_ONLY
     // (Each check makes its own device: the second and third are also a device made after another was let go.)
     for (const GpuApi& api : {GpuApi{"Vulkan", ps2gpu::CreateGpu}, GpuApi{"Direct3D 11", ps2gpu::CreateD3D11Gpu}}) {
         GpuMemorySwizzlesAsTheGs(api);
@@ -3191,7 +3242,10 @@ int main(int argc, char** argv) {
         GpuMakesTextureLevels(api);
     }
 #endif
+#endif
+#if !PS2HOST_NATIVE_ONLY
     VifRunsMicroprogramsOnAVu();
+#endif
     MemoryCardKeepsSaves();
     SaveValuesReadBack();
     SaveFilesSurviveDamage();
@@ -3209,12 +3263,14 @@ int main(int argc, char** argv) {
         Check(std::system(line.c_str()) == 0, "an error on the drawing worker reaches the main thread");
     }
 #endif
+#if !PS2HOST_NATIVE_ONLY
     VuLanesAreTheModel();
     VuCompiledIsTheInterpreter();
     VuFastIsTheExactButFlags();
     VuTimingIsVisible();
     VuFlagsOfAResultIntoVf0();
     VuMaxKeepsADenormal();
+#endif
     MmiLanesAreScalar();
 #if !PS2HOST_NATIVE_ONLY
     IpuDecodesAndRetriesCleanly();

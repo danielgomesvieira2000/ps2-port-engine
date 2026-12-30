@@ -368,6 +368,15 @@ void Registers(const u32* words, u32 count) {
     out.assign(1, kPayloadRegisters);
     for (u32 at = 0; at + 4 <= count;) {
         const u32 nloop = words[at] & 0x7FFF, flg = (words[at + 1] >> 26) & 3;
+#if PS2HOST_NATIVE_ONLY
+        // (a packet of vertices or pixels with no number: nothing here draws it)
+        const u32 nreg = words[at + 1] >> 28 ? words[at + 1] >> 28 : 16;
+        if (flg >= 2 || nreg != 1 || (words[at + 2] & 15) != 0xE) {
+            if (nloop) Note("packet left", "a packet of the game's that no native draw stands for: not drawn");
+            at += 4 * (1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop));
+            continue;
+        }
+#endif
         at += 4;
         if (flg < 2)
             for (u32 i = 0; i < nloop && at + 4 * i + 4 <= count; ++i) {
@@ -399,16 +408,23 @@ u32 PayloadOf(const u32* packet, u64 low, u64 regs, u32 nloop, u32 nreg, u32 flg
 }
 
 void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
+#if PS2HOST_NATIVE_ONLY
+    const auto rest = [](const u32* w, u32 n, u32) { Registers(w, n); };
+    constexpr bool on = true;
+#else
     const auto rest = [own, path](const u32* w, u32 n, u32 at) { own ? Registers(w, n) : GsWords(path, w, n, at); };
     static const bool native = std::getenv("PS2HOST_EFFECTS_NATIVE") != nullptr;
     const bool on = (g_count.load(std::memory_order_acquire) != 0 || native) && GsNativeDraws();
+#endif
     // (a packet going on from the DIRECT before - an upload's pixels: words, not tags)
     static thread_local u32 opens[4] = {};
     u32& open = opens[path & 3];
+#if !PS2HOST_NATIVE_ONLY
     if (!on && !Logged()) {
         open = 0;
         return GsWords(path, words, count, from);
     }
+#endif
     if (own && FrameChecked())
         for (u32 at = std::min(open, count); at + 4 <= count;) {
             const u64 low = Low(words + at);
@@ -481,6 +497,11 @@ void Direct(const u32* words, u32 count, u32 from, int path, bool own) {
 }
 
 }  // namespace
+
+std::function<void(std::uint32_t, std::uint32_t)>& OnMark() {
+    static std::function<void(std::uint32_t, std::uint32_t)> mark;
+    return mark;
+}
 
 void DirectWords(const u32* words, u32 count, u32 from, int path) { Direct(words, count, from, path, false); }
 void OwnWords(const u32* words, u32 count, u32 from, int path) { Direct(words, count, from, path, true); }

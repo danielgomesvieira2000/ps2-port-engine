@@ -31,7 +31,7 @@ struct Segment {
     // step to step though the thing is the same (File #1's floor items,
     // lamp glows, shadows: unmatched, stepped while the room blended).
     u64 work;
-    // A MARK in it (a port's own, VifStream::on_mark): it names the thing.
+    // A MARK in it (a port's own, scene::OnMark): it names the thing.
     // The work is then the name and the first code alone, and its match is
     // looked for in the whole list, however far it moved.
     bool named;
@@ -117,7 +117,7 @@ void Split(const std::vector<Code>& codes, int address, std::vector<Segment>& se
             first = j;
             key = 1469598103934665603ull;
         }
-        // (a NOP's low bits: a port's data for the MARK after it, another each step - VifStream::on_mark)
+        // (a NOP's low bits: a port's data for the MARK after it, another each step - scene::OnMark)
         key = (key ^ (((code >> 24) & 0x7F) == 0 ? code & 0xFF000000u : code)) * 1099511628211ull;
     }
     if (first < codes.size()) {

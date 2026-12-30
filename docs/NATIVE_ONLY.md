@@ -1,0 +1,47 @@
+# A build without the console's parts
+
+`PS2HOST_NATIVE_ONLY` (CMake, off unless asked for; `port.py build --native-only`, which builds in
+`build/port/cmake-native`) leaves out of the program what a wholly native port no longer runs. It is not compiled at all.
+The ordinary build has both ways and stays the one to test with: its recorded runs hold a port to the original.
+
+| Left out | Files | What stands there instead |
+|---|---|---|
+| The second processor, its libraries and servers | `iop_vm`, `iop_libs`, `iop_inet`, `iop`, `cdvd`, `fileio`, `loadfile`, `iopheap`, `mcserv` | `without_iop.cpp`: nothing waits, nothing comes |
+| The sound chip | `spu2`, `sound_check` | the port's own mixer |
+| The film decoder | `ipu` | the port's own films |
+| The vector units and what feeds them | `vu`, `vu_native`, `vif`, the translated microprograms | draws of the port's own (`scene_2d.h`, `scene_own.h`) |
+| The graphics chip: packets, its memory, drawing by the processor | `gs`, `gs_draw`, `gs_blend`, the packet half of `gs_thread` | `gs_state.cpp`: the state that native draws carry, and which picture is shown |
+
+## Sound
+
+- In native play nothing is written to the SPU2's registers and nothing read back, so there is no store of them either:
+  `mixer::Native()` is always true, and the driver's libsd calls are empty.
+- `sound_clock.cpp` is in both builds: the sound worker, the 240 Hz ticks and the count of the samples due. With the IOP
+  in the build its loop (`iop::Run`) calls the ticks and the mixing between its own steps; without it
+  `sound_clock::Run` is the loop, in the same order.
+- The controllers' server (`dbc.cpp`) and a port's own (`RegisterRpcServer`) stay, called where the game asks
+  (`BoundRpcServer`, `AnswerRpc`, `rpc_servers.cpp`).
+
+## Drawing
+
+- `gs::Gs` is a small class here: native draws in (`Native`), the picture shown out (`Picture`, `Displayed`). There are
+  no 4 MB of local memory: the renderer's images are all there is (`gpu_bridge.cpp`, the short `Use` and `Drew`). A new
+  image is empty; a change of resolution starts them all anew.
+- A draw whose texture is not an image the port gave is not drawn. The log says so once ("a draw without an image").
+- `scene::DirectWords` and `OwnWords` draw what carries a number of the port's and leave out the rest, said once.
+- DMA: a transfer to VIF1 or the GIF is the port's (`SetDmaTaker`) or nobody's. One that nobody takes is followed to its
+  end and dropped (a program waits for where it ended); the log counts them: `transfers dropped: none` is what a port
+  that draws everything itself shows.
+- The picture lies in a renderer's image only, so there has to be a renderer: Vulkan, then Direct3D 11, then Direct3D 11
+  on the processor (`SetD3D11OnProcessor`: slow, the player is told once). With none of them the player is told and
+  the program ends with 71 (`kPlayerTold`), without a crash report. `PS2HOST_TEST_NO_CARD=vulkan,d3d11,processor`
+  leaves those out, for a test.
+- A capture (F12) has the pictures, the passes and the log; no `replay.bin`, which is the chip's.
+
+## What the port must do
+
+Files, streams, films, the sound driver, the memory card, every draw. One that runs a module of its game's
+(`iop::RunModule`) or a microprogram does not link in this build. What a run asks for of the parts left out
+(`native_sound=0`, `PS2HOST_SOUND_NATIVE=0` or `=check`, `--gs-replay`, `--vu-record` ...) is said in the log and passed over, or not known.
+
+The host's tests of the left out parts are left out too.

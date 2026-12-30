@@ -17,6 +17,7 @@
  */
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "ps2host/scene_draw.h"
@@ -76,6 +77,15 @@ constexpr std::uint32_t kPassDrawWords = sizeof(PassDraw) / 4;
 constexpr std::uint64_t TagAsPass(std::uint64_t low, std::uint32_t own_buffer = 0) {
     return (low & ~kTagBits) | kPassMagic << 32 | std::uint64_t(own_buffer & 0xFFFF) << 16;
 }
+
+/* A port's own work in its place among a picture's lists: called with a thing's
+   name (24 bits) and the port's own number for this draw of it (0: none). A
+   port that draws its lists itself calls it where the thing is; walked as the
+   console's (vif.cpp), it is called at each MARK, which nothing else there
+   heeds, with its low 24 bits and those of a NOP just before it - a port puts
+   a MARK where a thing's packets were. The name counts in a display list's
+   keys (display_list.cpp), the number does not. */
+std::function<void(std::uint32_t name, std::uint32_t number)>& OnMark();
 
 /* A DIRECT's words on their way to the GS's path 2 - or a GIF DMA's to its
    path 3: the packets with a material sent as native draws in their places,

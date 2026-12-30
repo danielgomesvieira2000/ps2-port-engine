@@ -22,6 +22,7 @@
 #include <cstring>
 
 #include "ps2host/dma.h"
+#include "ps2host/scene_2d.h"
 #include "ps2host/vu.h"
 
 namespace ps2host {
@@ -396,7 +397,7 @@ void VifStream::Word(std::uint32_t word) {
             if (on_mask_path3) on_mask_path3((immediate & 0x8000) != 0);
             break;
         case 0x07:                                          // MARK: a port's own work, here in the stream
-            if (on_mark) on_mark(word & 0xFFFFFF, nop);
+            if (const auto& mark = scene::OnMark()) mark(word & 0xFFFFFF, nop);
             break;
         case 0x14: case 0x15: Start(immediate * 8); break;  // MSCAL, MSCALF
         case 0x17: Start(end_pc_); break;                   // MSCNT

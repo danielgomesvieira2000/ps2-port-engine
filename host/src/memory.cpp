@@ -5,7 +5,9 @@
 
 #include "ps2host/run.h"
 #include "ps2host/system_census.h"
+#if !PS2HOST_NATIVE_ONLY
 #include "ps2host/vu.h"
+#endif
 #include "ps2rt/generated.h"
 
 namespace ps2host {
@@ -152,6 +154,7 @@ bool Vif1Sees(u32 a, bool write) {
 
 u64 Memory::Read(u32 address, u32 size) {
     address = Physical(address);
+#if !PS2HOST_NATIVE_ONLY
     // GIF_STAT, while VIF1's worker has work: what it will read once the
     // worker is done, worked out rather than waited for (Vif1Guess).
     const bool status = Vif1Guessable(address, size) && !OnVif1Worker();
@@ -160,6 +163,9 @@ u64 Memory::Read(u32 address, u32 size) {
         if (status && Vif1Guess(address, &guess)) return guess;
         JoinVif1("read", address);
     }
+#else
+    if (Vif1Busy() && Vif1Sees(address, false)) JoinVif1("read", address);
+#endif
     u8* bytes = Translate(address, size);
     if (!bytes) throw MemoryFault{address, false};
     u64 value = 0;
@@ -169,7 +175,9 @@ u64 Memory::Read(u32 address, u32 size) {
         if (!OnVif1Worker()) ++read_counts_[index];
         if (read_hooks_[index]) value = read_hooks_[index](address, value);
     }
+#if !PS2HOST_NATIVE_ONLY
     if (status) Vif1Settled(address, u32(value));     // read with the queue run
+#endif
     return value;
 }
 
@@ -193,12 +201,14 @@ void Memory::Write(u32 address, u64 value, u32 size) {
     address = Physical(address);
     // VIF1's FIFO excepted: a quadword stored there goes to the worker in turn (devices.cpp).
     if (Vif1Busy() && Vif1Sees(address, true) && address - 0x10005000u >= 0x1000u) JoinVif1("write", address);
+#if !PS2HOST_NATIVE_ONLY
     // Into VU0's or VU1's instruction memory: their compiled programs are
     // compared with it again (Vu::MicroWritten).
     if (address - 0x11000000u < 0x10000u && ((address >> 14) & 1) == 0) {
         if (address < 0x11008000u) Vu0().MicroWritten();
         else Vu1().MicroWritten();
     }
+#endif
     if (!watched_.empty())
         for (u32 w : watched_)
             if (w >= address && w < address + size) Watched(address, value, size);

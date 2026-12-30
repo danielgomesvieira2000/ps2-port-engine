@@ -378,8 +378,8 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "", native_only: 
     compiler: clang-cl when installed (_clang_cl), else MSVC's. `pgo`:
     "generate" for the build that counts (a folder of its own: pgo below),
     "off" for none; by default the profile `pgo` made, if there is one.
-    `native_only`: without the emulated second processor and what belongs to
-    it (PS2HOST_NATIVE_ONLY, host/CMakeLists.txt), in cmake-native - its sse4
+    `native_only`: without the emulated processors, chips and services
+    (PS2HOST_NATIVE_ONLY, docs/NATIVE_ONLY.md), in cmake-native - its sse4
     build in cmake-sse4-native, copied beside it."""
     source = game.path("port")
     folder = "cmake-pgo-generate" if pgo == "generate" else "cmake-sse4" if sse4 else "cmake"
@@ -544,7 +544,7 @@ def main(argv=None) -> int:
     parser.add_argument("--no-pgo", action="store_true",
                         help="build: without the profile `pgo` made (build/port/pgo.profdata)")
     parser.add_argument("--native-only", action="store_true",
-                        help="build: without the emulated second processor, sound chip, film decoder and card service "
+                        help="build: without the emulated processors, chips and services "
                              "(PS2HOST_NATIVE_ONLY; build/port/cmake-native)")
     parser.add_argument("--rounds", type=int, default=60,
                         help="build-and-run rounds to translate code found at run time")

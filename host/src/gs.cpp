@@ -332,36 +332,9 @@ void Gs::Native(const u32* words, u32 count) {
 
 /* The native draws' own state: what they are drawn in alone (no palette read, no transfer). */
 void Gs::Set(u32 address, u64 value) {
-    DrawState& d = state_;
-    Context& c = d.ctx[address & 1];            // (0x06/7, 0x08/9, 0x14/5, 0x16/7, 0x18/9, 0x34-7, 0x40-3, 0x4A-F)
-    switch (address) {
-        case 0x00: d.prim = value; break;
-        case 0x01: case 0x02: case 0x03: case 0x44: break;          // (a vertex's own, and no native draw's)
-        case 0x06: case 0x07: c.tex0 = value; d.has_palette |= address == 0x06; break;
-        case 0x08: case 0x09: c.clamp = value; break;
-        case 0x14: case 0x15: c.tex1 = value; break;
-        case 0x18: case 0x19: c.xyoffset = value; break;
-        case 0x1A: d.prmodecont = value; break;
-        case 0x1B: d.prmode = value; break;
-        case 0x34: case 0x35: c.miptbp1 = value; break;
-        case 0x36: case 0x37: c.miptbp2 = value; break;
-        case 0x3B: d.texa = value; break;
-        case 0x3D: d.fogcol = value; break;
-        case 0x40: case 0x41: c.scissor = value; break;
-        case 0x42: case 0x43: c.alpha = value; break;
-        case 0x45: d.dthe = value; break;
-        case 0x46: d.colclamp = value; break;
-        case 0x47: case 0x48: d.ctx[address - 0x47].test = value; break;
-        case 0x49: d.pabe = value; break;
-        case 0x4A: case 0x4B: c.fba = value; break;
-        case 0x4C: case 0x4D: c.frame = value; break;
-        case 0x4E: case 0x4F: c.zbuf = value; break;
-        default:
-            if (own_check_) break;              // (Apply's, beside it)
-            if (address >= 0x70 && address <= 0x7D) effect_params_[address - 0x70] = value;
-            else if (address == 0x7E && on_effect) on_effect(value, effect_params_);
-            break;
-    }
+    if (SetState(state_, address, value) || own_check_) return;     // (own_check_: Apply's, beside it)
+    if (address >= 0x70 && address <= 0x7D) effect_params_[address - 0x70] = value;
+    else if (address == 0x7E && on_effect) on_effect(value, effect_params_);
 }
 
 void Gs::GiveBack() {
@@ -872,24 +845,7 @@ bool Gs::FieldMode() const {
 bool Gs::WriteBmp(const std::string& path) const {
     std::vector<u32> pixels;
     u32 w = 0, h = 0;
-    if (!Picture(&pixels, &w, &h)) return false;
-    std::FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    const u32 data = w * h * 4, file = 54 + data;
-    u8 header[54] = {'B', 'M'};
-    auto put32 = [&](int at, u32 v) { std::memcpy(header + at, &v, 4); };
-    put32(2, file);
-    put32(10, 54);
-    put32(14, 40);
-    put32(18, w);
-    put32(22, u32(-s32(h)));                   // negative: top-down rows
-    header[26] = 1;
-    header[28] = 32;
-    put32(34, data);
-    std::fwrite(header, 1, 54, f);
-    std::fwrite(pixels.data(), 4, pixels.size(), f);
-    std::fclose(f);
-    return true;
+    return Picture(&pixels, &w, &h) && WriteBmpFile(path, pixels, w, h);
 }
 
 }  // namespace gs

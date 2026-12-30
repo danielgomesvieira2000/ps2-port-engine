@@ -187,6 +187,7 @@ std::pair<u32, u32> Blocks(u32 fbp, u32 fbw, u32 psm, u32 rows) {
     return {begin, begin + std::max(1u, (rows + page_rows - 1) / page_rows) * std::max(1u, fbw) * 32};
 }
 
+#if !PS2HOST_NATIVE_ONLY
 u32 To16(u32 c) {
     return ((c >> 3) & 31) | (((c >> 11) & 31) << 5) | (((c >> 19) & 31) << 10) | ((c >> 31) << 15);
 }
@@ -194,6 +195,7 @@ u32 To16(u32 c) {
 u32 From16(u32 c) {
     return ((c & 31) << 3) | (((c >> 5) & 31) << 11) | (((c >> 10) & 31) << 19) | ((c & 0x8000) ? 0x80000000u : 0);
 }
+#endif
 
 struct Extent {
     u32 x1 = 0, y1 = 0;             // the furthest pixel drawn, exclusive
@@ -387,6 +389,7 @@ struct Bridge {
     // 1 the GS model reading, 2 the GS model writing.
     int cause = 1;
     u64 downloads_by[3] = {};
+#if !PS2HOST_NATIVE_ONLY
     // A transfer's blocks it writes in part where the GPU holds them newer:
     // its pixels there patched into the GPU's memory once it is done
     // (ApplyPatch), not the blocks brought back first (the CPU would wait for
@@ -395,6 +398,7 @@ struct Bridge {
         gs::Gs::TouchSeen transfer{};
         std::vector<u32> blocks;            // sorted
     } patch;
+#endif
     u64 patched_words = 0, patches = 0;
     std::map<u32, u64> texture_downloads;   // by the texture's TEX0 PSM << 16 | TBW
     u64 write_backs = 0, reloads = 0, decodes = 0;
@@ -430,8 +434,10 @@ Bridge* g_bridge = nullptr;
 // (OnDraw's fast path).
 u64 g_mutations = 0;
 
+#if !PS2HOST_NATIVE_ONLY
 /* Whether the CLUT has rows the GPU's copy lacks. */
 bool b_clut_rows_cpu_only(const Bridge& b) { return (b.clut_cpu & ~b.clut_gpu) != 0; }
+#endif
 std::map<std::string, u64> g_decode_kinds;      // PS2HOST_GPU_COUNT
 
 // ------------------------------------------------------------------ --gpu
@@ -477,6 +483,17 @@ u64 g_last_due = 0;             // the last real picture's time
 
 namespace {
 
+/* A step of the bridge's on the profiler's timeline (PS2HOST_PROFILE), by name. */
+struct TimelineStep {
+    const char* name;
+    u64 from;
+    explicit TimelineStep(const char* what) : name(what), from(timeline::On() ? timeline::Now() : 0) {}
+    ~TimelineStep() {
+        if (from) timeline::Span(name, from, timeline::Now());
+    }
+};
+
+#if !PS2HOST_NATIVE_ONLY
 /* Blocks [begin, end) whose copy on one side is behind the other's brought up
    to date, in runs: `to_gpu` the GPU's from the CPU's, else the CPU's from the
    GPU's (which waits for the GPU). */
@@ -552,15 +569,6 @@ void MarkStale(Owned& o, int why, u32 b0 = 0, u32 b1 = ~0u, const Pages* pages =
     }
 }
 
-/* A step of the bridge's on the profiler's timeline (PS2HOST_PROFILE), by name. */
-struct TimelineStep {
-    const char* name;
-    u64 from;
-    explicit TimelineStep(const char* what) : name(what), from(timeline::On() ? timeline::Now() : 0) {}
-    ~TimelineStep() {
-        if (from) timeline::Span(name, from, timeline::Now());
-    }
-};
 
 /* The columns [first, end) of image `o` that `pages` reach (a page is 64
    pixels wide in every format), within [0, limit), as PagesOf numbers
@@ -1034,9 +1042,40 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
     ++b.gpu_clut_loads;
     return true;
 }
+#else
+/* A build without the console's GS: an image is where its draws go, and nothing else - no memory behind it, no other
+   image over it. (The renderer makes it empty.) */
+Owned& Use(Bridge& b, u32 fbp, u32 fbw, u32 psm, bool depth, u32 width, u32 height, u32 rows) {
+    static Owned* last = nullptr;
+    static std::tuple<u32, u32, u32, bool> last_key;
+    const auto key = std::make_tuple(fbp, fbw, psm, depth);
+    if (!last || key != last_key) last = &b.owned[key], last_key = key;
+    Owned& o = *last;
+    if (!o.width) {
+        ++g_mutations;
+        o.fbp = fbp, o.fbw = fbw, o.psm = psm, o.depth = depth, o.width = width, o.height = height;
+        std::tie(o.begin, o.end) = Blocks(fbp, fbw, psm, rows);
+        o.full_end = Blocks(fbp, fbw, psm, height).second;
+        o.drawn_end = o.begin;
+    } else {
+        o.end = std::max(o.end, Blocks(fbp, fbw, psm, rows).second);
+    }
+    if (o.stale) ++g_mutations;
+    o.stale = false;
+    return o;
+}
 
-/* The renderer's key for the texture the current primitive samples, decoded if
-   need be (--gpu). */
+/* After the GPU drew into `o`, pixels [x0, x1) x [y0, y1). */
+void Drew(Bridge& b, Owned& o, u32, u32 x1, u32 y1, u32 y0) {
+    o.x1 = std::max(o.x1, std::min(x1, o.width));
+    o.y1 = std::max(o.y1, std::min(std::max(y1, y0 + 1), o.height));
+    o.drawn_end = std::max(o.drawn_end, Blocks(o.fbp, o.fbw, o.psm, o.y1).second);
+    o.drawn_serial = ++b.serial;
+}
+
+#endif
+
+#if !PS2HOST_NATIVE_ONLY
 /* Whether the GPU holds blocks [begin, end) newer than the CPU: an image drawn
    over them and not yet swizzled into GPU memory, or GPU memory newer. */
 bool GpuHolds(const Bridge& b, u32 begin, u32 end) {
@@ -1047,6 +1086,7 @@ bool GpuHolds(const Bridge& b, u32 begin, u32 end) {
         if (b.blocks[i] == Bridge::kGpuNewer) return true;
     return false;
 }
+#endif
 
 /* The renderer's key for the texture the current primitive samples, decoded if
    need be: by the CPU from its copy of local memory, or - when the GPU holds
@@ -1088,6 +1128,7 @@ bool Replace(Bridge& b, T& t) {
     return true;
 }
 
+#if !PS2HOST_NATIVE_ONLY
 u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32 auto_levels = 1) {
     const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), psm = Bits(c.tex0, 20, 6);
     // What decides the decoded texels: where and how it is stored (TBP0, TBW,
@@ -1293,6 +1334,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     (void)tw;
     return renderer_key;
 }
+#endif
 
 /* A moving picture's next image (scene::Image::moving), in the oldest one's place: kMovingDrawn of them at any time.
    One of its own size goes as a replacement does - its texels its own, over the material's. */
@@ -1632,6 +1674,7 @@ Owned* Containing(Bridge& b, u32 fbp, u32 fbw, u32 psm, u32* offset, u32* across
     return best;
 }
 
+#if !PS2HOST_NATIVE_ONLY
 /* The pixel of an image a word of local memory is ((x | y << 16) + 1; 0
    none): an image's layout inverted, made once a layout (Shuffle). */
 struct WordPixels {
@@ -1650,6 +1693,7 @@ struct WordPixels {
         return pixel;
     }
 };
+#endif
 
 /* The renderer's DrawTriangles calls (DrawOn), for the fast path's
    DrawTrianglesAgain: its state the last one drawn only if nothing has
@@ -1710,13 +1754,15 @@ void NoOwnRenderer(const char* why) {
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count, float casts = 0.0f, bool unseen = false) {
     ps2gpu::scene::Draw draw;
+    bool nothing = false;
     if (ps2gpu::SceneBroken()) return NoOwnRenderer("a pipeline of its could not be made"), false;
     if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
-    if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count)) why = scene_own::DrawOf(state, header, mesh->second, &draw);
+    if (mesh != g_own_meshes.end() && scene_own::Drawable(mesh->second, indices, index_count)) why = scene_own::DrawOf(state, header, mesh->second, &draw, &nothing);
     scene_own::Count(why, state);
     if (why != ps2gpu::scene::Declined::kNo) return false;
+    if (nothing) return true;
     draw.mesh = key, draw.casts = casts, draw.unseen = unseen;
     ps2gpu::scene::Extra extra;
     extra.indices = indices, extra.index_count = index_count;
@@ -1879,6 +1925,7 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
     return true;
 }
 
+#if !PS2HOST_NATIVE_ONLY
 /* A sprite's Z into its own colour target's memory (OnDraw's z_as_colour),
    drawn into that target itself: a Z format's page is a 32-bit colour
    page with its 32x16 quarters swapped (the block index's bits 3 and 4), so
@@ -2124,6 +2171,7 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
          down + u32(qy0) / 64 * 32);
     return true;
 }
+#endif
 
 /* A PC effect (gs.h's on_effect): the run register's value - the effect in
    bits 0-7, its flags in 8-31 - and the 14 parameters: 0 FRAME, 1 ZBUF (the
@@ -2326,8 +2374,10 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             return;
         if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) == 0) return;    // ZTST NEVER: every pixel fails
     }
+#if !PS2HOST_NATIVE_ONLY
     if (s.primary && type == 6 && Is16(frame_psm) && ((call.prim >> 4) & 1) && g_own_buffer == ~0u && Shuffle(s, call, c, frame_psm))
         return;
+#endif
     const u32 rows = std::max(1u, y1);
     // The registers of the primitive before, and nothing changed since: its
     // state, target and depth buffer again (most of a frame's tens of
@@ -2539,6 +2589,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                 }
                 if (s.primary) {
                     Owned& source = s.owned[std::make_tuple(tex_fbp, tex_fbw, psm, false)];
+#if !PS2HOST_NATIVE_ONLY
                     Pages sampled;
                     if (g_native) {
                         // (a native draw's coordinates are its mesh's, not the stand-in's: the whole texture, as
@@ -2553,13 +2604,19 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                     } else {
                         Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);   // sampling grows nothing
                     }
+#else
+                    if (g_native) g_native->texture_moved = t_offset != 0;
+                    Use(s, tex_fbp, tex_fbw, psm, false, source.width, source.height, 1);
+#endif
                     tex_source = &source;
                 }
+#if !PS2HOST_NATIVE_ONLY
                 if (tex_format == 4 && b_clut_rows_cpu_only(s)) {
                     // The CLUT rows only the CPU has, over to the GPU's first.
                     s.renderer->ClutRows(gs::TheGs().Clut().data(), s.clut_cpu & ~s.clut_gpu);
                     s.clut_gpu |= s.clut_cpu;
                 }
+#endif
                 state.texture_target = true;
                 state.tex_fbp = tex_fbp;
                 state.tex_fbw = tex_fbw;
@@ -2587,6 +2644,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                 const scene::Material* own = g_native              ? g_native->material
                                              : g_declined_material ? g_declined_material
                                                                    : g_2d_material;
+#if !PS2HOST_NATIVE_ONLY
                 state.texture = own ? SceneTextureFor(s, own->image, auto_levels)
                                     : CachedTexture(s, c, call.texa, tw, th, auto_levels);
             } else {
@@ -2608,6 +2666,11 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                 }
                 state.texture = s.texture_key;
             }
+#else
+                if (!own) return Note("draw without an image", "a draw with a texture and no image of the game's: not drawn");
+                state.texture = SceneTextureFor(s, own->image, auto_levels);
+            }
+#endif
         }
         state.tfx = ps2gpu::TextureFunction(Bits(c.tex0, 35, 2));
         state.tcc = Bits(c.tex0, 34, 1) != 0;
@@ -2711,6 +2774,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
     if (state.depth) {
         if (s.primary) {
             depth = &Use(s, state.zbp, state.fbw, zpsm, true, state.width, 512, rows);   // (the renderer's kDepthRows)
+#if !PS2HOST_NATIVE_ONLY
         } else if (s.depth_seeded.insert(state.zbp).second) {
             // Each depth buffer starts the frame as local memory has it, so the
             // GPU tests against what the software GS drew.
@@ -2720,6 +2784,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                 for (u32 x = 0; x < state.width; ++x)
                     z[std::size_t(y) * state.width + x] = g.memory.Read(state.zbp * 32, state.fbw, x, y, zpsm);
             s.renderer->UploadDepth(state.zbp, state.width, state.height, z.data());
+#endif
         }
     }
 
@@ -2806,6 +2871,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             fast.t_offset = t_offset;
             fast.th = th;
         }
+#if !PS2HOST_NATIVE_ONLY
         if (z_as_colour && z_shift == 0 &&
             ZIntoColour(s, *target, state, zpsm, v, n, int(x_offset), int(y_offset))) {
             // (drawn into the target where the Z's memory is)
@@ -2838,6 +2904,7 @@ void OnDraw(const gs::Gs::DrawCall& call) {
             DrawOn(s, zs, zv, n);
             Drew(s, view, x0 - x_offset, x1 - x_offset, y1, y0);
         }
+#endif
         return;
     }
     Extent& e = s.drawn[std::make_tuple(state.fbp, state.fbw, state.psm)];
@@ -3064,6 +3131,7 @@ void MeshTriangles(const u32* words, u32 count, u32 ofx, u32 ofy, std::vector<gs
 
 #pragma clang fp contract(on)
 
+#if !PS2HOST_NATIVE_ONLY
 void VerifyHeld(const gs::Gs::DrawCall& call) {
     NativeVerify& nv = TheVerify();
     if (!nv.open) return;
@@ -3221,6 +3289,7 @@ void CheckMaterial(Bridge& s, const gs::Gs::NativeCall& call, const scene::Mater
     }
     if (draws % 20000 == 0) say();
 }
+#endif
 
 /* The GS's registers with a material's in place of what it says. The frame, the
    scissor, the depth buffer's place stay. (TBP0 where no target is; the image's
@@ -3425,7 +3494,9 @@ bool Draw2D(Bridge& s, const gs::Gs::NativeCall& call) {
             checked.wrap = c.clamp, checked.blend = c.alpha, checked.test = c.test;
             checked.depth_write = Bits(c.zbuf, 32, 1) ? 0 : 1;
         }
+#if !PS2HOST_NATIVE_ONLY
         CheckMaterial(s, call, checked);
+#endif
     }
     const bool own = !textured || SceneImageKnown(s, material.image);
     static u64 without = 0;
@@ -3615,8 +3686,12 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         call.count >= ((call.words[0] & scene::kPayloadTriangles) ? scene::kTrianglesHead : kNativeHead) + scene::kMaterialWords) {
         call.count -= scene::kMaterialWords;
         std::memcpy(&material, call.words + call.count, sizeof material);
+#if !PS2HOST_NATIVE_ONLY
         static const bool check = std::getenv("PS2HOST_SCENE_CHECK") != nullptr;
+#endif
+#if !PS2HOST_NATIVE_ONLY
         if (check) CheckMaterial(s, call, material);
+#endif
         // (an image not known: drawn with the registers, as any native draw)
         own_material = !((call.prim >> 4) & 1) || s.scene_textures.count(material.image) || scene::FindImage(material.image);
         static u64 without = 0;
@@ -4051,11 +4126,13 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
         o.rect_dirty = false;
         o.checked = 0;
     }
+#if !PS2HOST_NATIVE_ONLY
     // every block the CPU's to send, the CLUT's rows too,
     std::fill(b.blocks.begin(), b.blocks.end(), Bridge::kCpuNewer);
     b.patch.blocks.clear();
     b.clut_cpu = 0xFFFF;
     b.clut_gpu = 0;
+#endif
     // no texture decoded,
     b.textures.clear();
     b.texture_lru.clear();
@@ -4098,8 +4175,10 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
 }
 
 void Rescale(Bridge& b, u32 scale) {
+#if !PS2HOST_NATIVE_ONLY
     for (auto& [key, o] : b.owned)
         if (o.gpu_newer) WriteBack(b, o);
+#endif
     b.renderer->SetScale(scale);
     for (auto& [key, o] : b.owned) {
         o.stale = true;
@@ -4125,8 +4204,10 @@ void Rescale(Bridge& b, u32 scale) {
    from memory. */
 void RescaleRule(Bridge& b, u32 fbp_begin, u32 fbp_end, u32 max_fbw) {
     const u32 scale = b.renderer->Scale();
+#if !PS2HOST_NATIVE_ONLY
     for (auto& [key, o] : b.owned)
         if (o.gpu_newer) WriteBack(b, o);
+#endif
     b.renderer->SetScaleRule(fbp_begin, fbp_end, max_fbw);
     b.renderer->SetScale(scale);
     for (auto& [key, o] : b.owned) {
@@ -4149,11 +4230,13 @@ void RescaleRule(Bridge& b, u32 fbp_begin, u32 fbp_end, u32 max_fbw) {
 }
 
 bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
+#if !PS2HOST_NATIVE_ONLY
     u32 fbp = 0, fbw = 0, psm = 0;
     if (g_bridge && gs::TheGs().Displayed(&fbp, &fbw, &psm)) {
         auto found = g_bridge->owned.find(std::make_tuple(fbp, fbw, psm, false));
         if (found != g_bridge->owned.end() && found->second.gpu_newer) WriteBack(*g_bridge, found->second);
     }
+#endif
     return gs::TheGs().Picture(pixels, width, height);
 }
 
@@ -4384,6 +4467,7 @@ void SetTextureFolders(std::vector<std::string> folders) {
 
 namespace {
 
+#if !PS2HOST_NATIVE_ONLY
 /* The shown target copied into a held slot of the display's (-1: none). */
 int HoldGpuPicture(ps2gpu::Display& display) {
     u32 fbp = 0, fbw = 0, psm = 0;
@@ -4446,6 +4530,7 @@ void MakeBetween() {
     for (auto& words : next.paths) words.clear();
     g.KeepInput(&next);
 }
+#endif
 
 }  // namespace
 
@@ -4517,6 +4602,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     if (bridge.primary) {
         g.on_native = OnNative;
         g.on_labels = [](u32 fbp, u32 number) { g_picture_labels[fbp] = TakePictureLabels(number); };
+#if !PS2HOST_NATIVE_ONLY
         // (a capture's replay.bin: the meshes held now, which its native draws may use without sending)
         g.on_record_begin = [](std::FILE* out) {
             for (const auto& [key, words] : TheVerify().meshes) {
@@ -4532,6 +4618,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             g.on_held = VerifyHeld;
             g.on_held_end = VerifyEnd;
         }
+#endif
         // Native draws (docs/NATIVE_RENDERER.md): on where the renderer draws meshes - every scripted run of both
         // Files' pictures as recorded with them; PC SETTINGS' NATIVE RENDERER, PS2HOST_NATIVE_DRAW=0 off.
         g_meshes_drawn = bridge.renderer->DrawsMeshes();
@@ -4549,6 +4636,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     }
     g.on_effect = OnEffect;
     if (bridge.primary) {
+#if !PS2HOST_NATIVE_ONLY
         g.rasterize = false;
         g.on_memory = [](u32 begin, u32 end, bool write) {
             g_bridge->cause = write ? 2 : 1;
@@ -4560,6 +4648,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         };
         g.on_clut_load = [](u64 tex0, u64 texa) { return LoadClut(*g_bridge, tex0, texa); };
         g.on_transfer_done = [] { ApplyPatch(*g_bridge); };
+#endif
         g.on_targets = OnTargets;
         g.on_picture = [](const gs::Gs::Shown& s, std::vector<u32>* pixels) {
             auto found = g_bridge->owned.find(std::make_tuple(s.fbp, s.fbw, s.psm, false));
@@ -4613,7 +4702,9 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         SetGsFrameHandler([](u64 frame) {
             if (RecoverLostGpu(*g_bridge, frame)) g_present_waits = false;     // (its picture was the old device's)
             PresentWaiting();               // the last frame's, nothing having moved it on
+#if !PS2HOST_NATIVE_ONLY
             if (g_between) MakeBetween();
+#endif
             GpuShadowFrame(frame, std::string());
             // The internal resolution, between frames (the GS thread's).
             g_after_effects = g_scene_saved = false;
@@ -4635,11 +4726,13 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             if (!g_present_at_blank_end || VirtualClock()) PresentWaiting();
         });
     }
+#if !PS2HOST_NATIVE_ONLY
     if (bridge.primary && std::getenv("PS2HOST_GS_BETWEEN") && std::getenv("PS2HOST_GS_BETWEEN")[0] == '1') {
         g_between = true;
         gs::TheGs().KeepInput(&g_between_input[0]);
         std::fprintf(stderr, "gpu: a picture between each two of the game's, from their GS input (PS2HOST_GS_BETWEEN)\n");
     }
+#endif
     g_gpu_name = device->Describe();
     std::fprintf(stderr, "gpu: drawing on %s %s\n", device->Describe().c_str(),
                  bridge.primary ? "instead of the software GS" : "beside the software GS");
@@ -4709,11 +4802,13 @@ std::string GpuCaptureScreen(const std::string& dir) {
     if (s.renderer->ReadTarget(fbp, fbw, psm, &pixels, &w, &h)) {
         WriteBmp(dir + "/screen_1x.bmp", pixels, w, std::min(w, 640u), std::min(h, 448u));
     } else {
+#if !PS2HOST_NATIVE_ONLY
         // (a picture the GPU holds no target of - a replay's first, drawn before its capture began: in local memory)
         gs::Gs& g = gs::TheGs();
         g.Finish();
         if (g.on_memory) g.on_memory(0, 16384, false);
         g.WriteBmp(dir + "/screen_1x.bmp");
+#endif
     }
     std::snprintf(text, sizeof text, "shown: FBP %X FBW %u PSM %02X; internal resolution %ux", unsigned(fbp),
                   unsigned(fbw), unsigned(psm), unsigned(k));
@@ -4820,6 +4915,7 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
                              static_cast<unsigned long long>(o.reloads[2]), static_cast<unsigned long long>(o.reloads[3]));
         return;
     }
+#if !PS2HOST_NATIVE_ONLY
     if (!dump_dir.empty()) s.dump_dir = dump_dir;
     s.renderer->Flush();
     const gs::Gs& g = gs::TheGs();
@@ -4876,6 +4972,7 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
     if (!s.drawn.empty()) s.dump_dir.clear();
     s.drawn.clear();
     s.depth_seeded.clear();
+#endif
 }
 
 std::string GpuShadowSummary() {
@@ -4927,9 +5024,15 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
 
 bool OwnFiguresDrawn() { return g_own_figures && !ps2gpu::SceneBroken(); }
 
+bool RendererDraws() { return g_meshes_drawn; }
+
 void ApplyNativeRendererSetting() {
+#if PS2HOST_NATIVE_ONLY
+    SetGsNativeDraws(true);                                         // (nothing else there to draw)
+#else
     const char* native = std::getenv("PS2HOST_NATIVE_DRAW");
     SetGsNativeDraws(g_meshes_drawn && !(native && std::string(native) == "0") && SettingOn("native_renderer", true));
+#endif
 }
 
 bool g_enhance_forced = false;           // (PS2HOST_ENHANCE: a test's, on the virtual clock too)

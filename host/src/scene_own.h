@@ -29,8 +29,10 @@ struct MeshFacts {
 bool MeshOf(const std::uint32_t* quads, std::size_t quad_count, const std::uint32_t* indices, std::size_t index_count,
             std::vector<ps2gpu::scene::Vertex>* vertices, MeshFacts* facts);
 
-/* `header`: as ps2gpu's room meshes take it (GsRenderer::DrawMesh). kNo: `draw` is the draw, but for its mesh. */
-ps2gpu::scene::Declined DrawOf(const ps2gpu::GsDrawState& state, const float* header, const MeshFacts& mesh, ps2gpu::scene::Draw* draw);
+/* `header`: as ps2gpu's room meshes take it (GsRenderer::DrawMesh). kNo: `draw` is the draw, but for its mesh -
+   or it covers nothing at all (`nothing`, else left alone). */
+ps2gpu::scene::Declined DrawOf(const ps2gpu::GsDrawState& state, const float* header, const MeshFacts& mesh, ps2gpu::scene::Draw* draw,
+                               bool* nothing);
 
 /* Whether triangles chosen for a draw can be drawn from the mesh's own vertices (its first two are not). */
 bool Drawable(const MeshFacts& mesh, const std::uint32_t* indices, std::size_t count);

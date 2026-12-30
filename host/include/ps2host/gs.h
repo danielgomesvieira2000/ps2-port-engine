@@ -65,7 +65,7 @@ struct Untouched {
     template <class U> bool operator!=(const Untouched<U>&) const { return false; }
 };
 
-/* Local memory: 4 MB, addressed by (base pointer in 256-byte blocks, buffer
+/* Local memory (in a build without the GS: a texture pack's names alone, which are of its layout): 4 MB, addressed by (base pointer in 256-byte blocks, buffer
    width in 64-pixel units, x, y, format). */
 class Memory {
 public:
@@ -129,6 +129,83 @@ struct MipChoice {
 };
 MipChoice ChooseLevel(u32 mode, float q);
 
+/* What the draws are handed on as, and what the port says of a picture. */
+struct GsTypes {
+    /* Every primitive as it is drawn, for a second renderer (the GPU's, which
+       --gpu-shadow checks against this one): PRIM, the context it draws
+       with, TEXA, and its vertices (3 for a triangle, 2 for a sprite). */
+    struct DrawCall {
+        u64 prim;
+        const Context* context;
+        u64 texa;
+        const Vertex* vertices;
+        u32 count;
+        u64 fogcol;
+        bool pabe;
+        u64 generation;     // Apply's count of register writes: the same, no register changed
+    };
+    /* A native draw (docs/NATIVE_RENDERER.md: a microprogram's batch drawn by
+       the GPU from its mesh and header): its payload, the PRIM its packet's
+       tag sets (or the PRIM as it is), the context that PRIM picks. True: drawn
+       - the next path-1 packet (the batch's own) then goes through the GS as
+       ever, its registers and vertices, but draws nothing. */
+    struct NativeCall {
+        u64 prim;
+        const Context* context;
+        u64 texa;
+        u64 fogcol;
+        bool pabe;
+        const u32* words;
+        u32 count;
+        u32 ofx, ofy;       // XYOFFSET as the decoding takes it (field mode: OFY on the whole pixel)
+    };
+    /* A picture's own state (scene_2d.h, FrameSetUp): from a payload that begins it (kPayloadOwnState) what the native
+       draws are drawn in is this, their payloads' writes come here, and no register is written or read; until a GIF
+       packet comes, whose registers these then are (counted). PS2HOST_FRAME_CHECK=1: kept beside the registers, the
+       two compared at every native draw. */
+    struct DrawState {
+        Context ctx[2];
+        u64 prim = 0, prmode = 0, prmodecont = 1, texa = 0, fogcol = 0, pabe = 0, dthe = 0, colclamp = 1;
+        u32 vertex[4] = {};             // the last one of a packet's own: RGBA, S, T, Q; its UV
+        u32 uv = 0;
+        bool has_vertex = false, has_palette = false;
+    };
+    /* What the display shows, said by the game's port: the picture's place, size and format; its size on the screen;
+       a field at a time. Until a privileged register is written. */
+    struct Shown {
+        u32 fbp = 0, fbw = 0, psm = 0, x = 0, y = 0, width = 0, height = 0, repeat = 1, field = 0, check = 0;
+    };
+};
+/* A native draw's state written by address, as the console's registers are; false: none of a draw's. */
+bool SetState(GsTypes::DrawState& state, u32 address, u64 value);
+/* A picture as a BMP file, its rows top-down. */
+bool WriteBmpFile(const std::string& path, const std::vector<u32>& pixels, u32 width, u32 height);
+
+#if PS2HOST_NATIVE_ONLY
+/* A build whose port draws natively: what the port says of its pictures, handed to the renderer - no registers, no
+   packets, no local memory. (The console's GS, below, takes the same calls.) */
+class Gs : public GsTypes {
+public:
+    static constexpr u32 kNoSource = ~0u;
+    std::function<void(const DrawCall&)> on_draw;
+    std::function<bool(const NativeCall&)> on_native;
+    std::function<bool(const Shown&, std::vector<u32>*)> on_picture;
+    std::function<void(u32 fbp, u32 number)> on_labels;
+    std::function<void(const u32* words, u32 count)> on_targets;
+    std::function<void(u64 run, const u64* params)> on_effect;
+    void Native(const u32* words, u32 count);
+    bool Picture(std::vector<u32>* pixels, u32* width, u32* height) const;
+    bool WriteBmp(const std::string& path) const;
+    bool Displayed(u32* fbp, u32* fbw, u32* psm) const;
+    u32 ShownLines() const { return shown_.field ? shown_.height / 2 : shown_.height; }
+    bool FieldMode() const { return shown_.field != 0; }
+
+private:
+    DrawState state_;
+    Shown shown_;
+    u64 effect_params_[14] = {};
+};
+#else
 /* What the GIF's decoding keeps (gs_decode.h): each path's place in its
    packet, the registers only it reads (RGBAQ, ST, UV, FOG, Q), its own copies
    of those that place a vertex (PRIM, PRMODE, PRMODECONT, XYOFFSET, SMODE2),
@@ -165,7 +242,7 @@ struct UseCensus {
     u32 in_native = 0;
 };
 
-class Gs {
+class Gs : public GsTypes {
 public:
     Memory memory;
     /* --gs-trace: log image transfers and primitives (stderr). */
@@ -248,57 +325,13 @@ public:
     bool FieldMode() const;
     bool WriteBmp(const std::string& path) const;
 
-    /* Every primitive as it is drawn, for a second renderer (the GPU's, which
-       --gpu-shadow checks against this one): PRIM, the context it draws
-       with, TEXA, and its vertices (3 for a triangle, 2 for a sprite). */
-    struct DrawCall {
-        u64 prim;
-        const Context* context;
-        u64 texa;
-        const Vertex* vertices;
-        u32 count;
-        u64 fogcol;
-        bool pabe;
-        u64 generation;     // Apply's count of register writes: the same, no register changed
-    };
     std::function<void(const DrawCall&)> on_draw;
-    /* A native draw (docs/NATIVE_RENDERER.md: a microprogram's batch drawn by
-       the GPU from its mesh and header): its payload, the PRIM its packet's
-       tag sets (or the PRIM as it is), the context that PRIM picks. True: drawn
-       - the next path-1 packet (the batch's own) then goes through the GS as
-       ever, its registers and vertices, but draws nothing. */
-    struct NativeCall {
-        u64 prim;
-        const Context* context;
-        u64 texa;
-        u64 fogcol;
-        bool pabe;
-        const u32* words;
-        u32 count;
-        u32 ofx, ofy;       // XYOFFSET as the decoding takes it (field mode: OFY on the whole pixel)
-    };
     std::function<bool(const NativeCall&)> on_native;
     /* (PS2HOST_NATIVE_VERIFY's) each primitive a held packet would have drawn, and the packet's end. */
     std::function<void(const DrawCall&)> on_held;
     std::function<void()> on_held_end;
     /* The payload's words 3-4: the tag's PRIM (~0: none - PRIM as it is). Recorded ('N') as it comes. */
     void Native(const u32* words, u32 count);
-    /* A picture's own state (scene_2d.h, FrameSetUp): from a payload that begins it (kPayloadOwnState) what the native
-       draws are drawn in is this, their payloads' writes come here, and no register is written or read; until a GIF
-       packet comes, whose registers these then are (counted). PS2HOST_FRAME_CHECK=1: kept beside the registers, the
-       two compared at every native draw. */
-    struct DrawState {
-        Context ctx[2];
-        u64 prim = 0, prmode = 0, prmodecont = 1, texa = 0, fogcol = 0, pabe = 0, dthe = 0, colclamp = 1;
-        u32 vertex[4] = {};             // the last one of a packet's own: RGBA, S, T, Q; its UV
-        u32 uv = 0;
-        bool has_vertex = false, has_palette = false;
-    };
-    /* What the display shows, said by the game's port: the picture's place, size and format; its size on the screen;
-       a field at a time. Until a privileged register is written. */
-    struct Shown {
-        u32 fbp = 0, fbw = 0, psm = 0, x = 0, y = 0, width = 0, height = 0, repeat = 1, field = 0, check = 0;
-    };
     /* Its pixels (as Picture gives them) from where the second renderer has them, not by way of local memory; false: it
        has none. */
     std::function<bool(const Shown&, std::vector<u32>*)> on_picture;
@@ -466,6 +499,7 @@ private:
     bool hold_draws_ = false;       // ...that packet, going through
     const Context& Ctx() const { return ctx_[(Prim() >> 9) & 1]; }
 };
+#endif
 
 /* The one GS. Inline, through a pointer set when it is made: it is asked
    for once a word of every GIF transfer. */
@@ -473,10 +507,12 @@ namespace detail {
 extern Gs* g_the_gs;
 Gs& MakeGs();
 }  // namespace detail
+#if !PS2HOST_NATIVE_ONLY
 /* PS2HOST_GS_CENSUS=1: what the GS still draws from packets, said now (a run's end; and every 600 pictures). */
 void SayCensus();
 /* An image about to be sent into local memory (HOST to LOCAL), for that count. */
 void CensusUpload(const GifState& gif, u64 bitbltbuf, u64 trxreg);
+#endif
 
 inline Gs& TheGs() {
     Gs* gs = detail::g_the_gs;

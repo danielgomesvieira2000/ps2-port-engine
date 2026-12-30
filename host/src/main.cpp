@@ -650,7 +650,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--gpu") ps2host::SetDrawsWithGpu(true);
     RegisterGameOverrides();
     const int code = ps2host::Main(argc, argv);
-    if (!play.empty() && code != 0) {         // closing the window ends a run with 0
+    if (!play.empty() && code != 0 && code != ps2host::kPlayerTold) {         // closing the window ends a run with 0
         std::fflush(nullptr);
         const std::string text = "The game stopped because of an error. What happened is in " +
                                  g_log + ", beside the game.";
