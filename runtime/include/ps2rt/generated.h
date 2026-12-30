@@ -50,6 +50,13 @@ extern u8* ram_base;
 extern bool ram_watched;
 /* The scratchpad's 16 KB at 0x70000000, given the same way (or null). */
 extern u8* scratchpad_base;
+/*
+ * Windows of a port's own, 8 MB each from kPortWindow on, where a console has no memory: what the port keeps as objects outside main RAM and
+ * code still reaches by addresses. `port_windows[i]` is the memory window i shows now (null: none). A port that changes what is in play - whose
+ * turn it is, of several players - sets the pointer; the addresses stay.
+ */
+constexpr u32 kPortWindow = 0x08000000u, kPortWindowBits = 23, kPortWindows = 2;
+extern u8* port_windows[kPortWindows];
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define PS2RT_NOINLINE __declspec(noinline)
@@ -76,6 +83,11 @@ PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size) {
    race was spent here, every load and store through all of it). */
 inline u8* RamPointer(u32 address, u32 size) {
     if (address <= (32u << 20) - size && ram_base) return ram_base + address;
+    if (const u32 at = address - kPortWindow; at < (kPortWindows << kPortWindowBits)) {
+        const u32 offset = at & ((1u << kPortWindowBits) - 1);
+        u8* const shown = port_windows[at >> kPortWindowBits];
+        return shown && offset + size <= (1u << kPortWindowBits) ? shown + offset : nullptr;
+    }
     // The scratchpad (the game builds its packets there): one more.
     if (address - 0x70000000u <= 0x4000u - size && scratchpad_base) return scratchpad_base + (address - 0x70000000u);
     return RamPointerElsewhere(address, size);

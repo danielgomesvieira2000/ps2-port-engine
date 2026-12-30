@@ -82,6 +82,7 @@ namespace generated {
 u8* ram_base = nullptr;
 bool ram_watched = false;
 u8* scratchpad_base = nullptr;
+u8* port_windows[kPortWindows] = {};
 u64 PortRead(u32 a, u32 n, bool is_signed) {
     const u64 v = Load(a, n);
     if (!is_signed || n == 8) return v;

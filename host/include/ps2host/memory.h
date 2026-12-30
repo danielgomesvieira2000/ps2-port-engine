@@ -26,6 +26,7 @@
 #include <map>
 #include <vector>
 
+#include "ps2rt/generated.h"
 #include "ps2rt/types.h"
 
 namespace ps2host {
@@ -96,12 +97,17 @@ public:
     void KeepElsewhere(void (*put)(), void (*take)()) { put_ = put, take_ = take; }
     u8* whole();
 
+    /* What a port's own window shows from now on (generated.h, kPortWindow): 8 MB of the caller's, or null. */
+    void ShowInWindow(u32 window, u8* shown);
+
     /* A test's: every access to these places reported to `touched`, whoever makes
        it (all of main RAM's loads and stores then come through Translate: slow).
        A port that keeps such data elsewhere shows with it that nothing uses the
        places any more. Set again when they change; empty: none are watched. */
     struct Place { u32 address, size; };
     void Guard(const std::vector<Place>& places, void (*touched)(u32 address, u32 size));
+    /* The same for the port's windows: an access to anything there but these places is reported (with Guard on). */
+    void GuardWindows(const std::vector<Place>& places);
 
     /* Log every store that touches one of these guest addresses (--watch-write),
        with the value and the function storing it. */
@@ -118,6 +124,8 @@ public:
 
 private:
     std::vector<u8> rdram_, scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_, port_data_;
+    u8* windows_[generated::kPortWindows] = {};     /* the port's own; generated::port_windows, but there while no access is guarded */
+    std::vector<u64> in_windows_;           /* a bit a byte of them that is in use, for the guard; empty: not guarded */
     u8* ram_;                               /* main RAM and the scratchpad in use: rdram_ and scratchpad_, or UseRam's */
     u8* scratch_;
     std::vector<ReadHook> read_hooks_;      /* per register word, both windows */

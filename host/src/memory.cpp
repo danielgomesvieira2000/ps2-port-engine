@@ -30,6 +30,8 @@ int HookIndex(u32 address) {
 
 }  // namespace
 
+constexpr u32 kWindowSize = 1u << generated::kPortWindowBits, kWindowsSize = generated::kPortWindows * kWindowSize;
+
 Memory::Memory()
     : rdram_(kRdramSize), scratchpad_(kScratchpadSize), ee_registers_(kEeRegisterSize),
       vu_memory_(kVuMemorySize), gs_registers_(kGsRegisterSize), iop_ram_(kIopRamSize),
@@ -67,6 +69,18 @@ void Memory::Guarded(u32 offset, u32 size) {
     }
 }
 
+void Memory::ShowInWindow(u32 window, u8* shown) {
+    windows_[window] = shown;
+    generated::port_windows[window] = in_windows_.empty() ? shown : nullptr;
+}
+
+void Memory::GuardWindows(const std::vector<Place>& places) {
+    in_windows_.assign(kWindowsSize / 64, 0);
+    for (const Place& p : places)
+        for (u32 a = p.address - generated::kPortWindow; a < p.address - generated::kPortWindow + p.size; ++a) in_windows_[a / 64] |= u64(1) << (a % 64);
+    for (u32 i = 0; i < generated::kPortWindows; ++i) ShowInWindow(i, windows_[i]);
+}
+
 std::map<u32, u64> Memory::RegisterCounts(bool written) const {
     const std::vector<u64>& counts = written ? write_counts_ : read_counts_;
     std::map<u32, u64> seen;
@@ -89,6 +103,14 @@ u8* Memory::Translate(u32 address, u32 size) {
             if (offset < kRdramSize && size <= kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize) {
                 if (!guarded_.empty()) Guarded(offset, size);
                 return ram_ + offset;
+            }
+            if (const u32 at = address - generated::kPortWindow; at < kWindowsSize) {
+                const u32 inside = at & (kWindowSize - 1);
+                u8* const shown = windows_[at / kWindowSize];
+                if (!shown || inside + size > kWindowSize) return nullptr;
+                for (u32 a = at; !in_windows_.empty() && a < at + size; ++a)
+                    if (!(in_windows_[a / 64] >> (a % 64) & 1)) { touched_(address, size); break; }
+                return shown + inside;
             }
             break;
         }
@@ -254,6 +276,7 @@ namespace generated {
 u8* ram_base = nullptr;
 bool ram_watched = false;
 u8* scratchpad_base = nullptr;
+u8* port_windows[kPortWindows] = {};
 
 namespace {
 /* A register by itself; VU memory, the IOP's and the ROM by the 4 KB. */
