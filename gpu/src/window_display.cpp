@@ -608,6 +608,7 @@ bool SdlWindowDisplay::Pump() {
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             std::lock_guard<std::mutex> hold(mouse_lock_);
             mouse_.held = 0;
+            panel_mouse_.held = 0;
         }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
             std::lock_guard<std::mutex> hold(pads_lock_);
