@@ -107,8 +107,12 @@ public:
     double PresentsPerSecond() const override { return fps_.load(); }
     std::string Describe() const override { return describe_; }
     Gpu* SharedGpu() override { return gpu_.device ? &gpu_ : nullptr; }
+    bool ResetDevice() override;
 
 private:
+    /* What is made on the device: its shaders and the swapchain; and all of it let go, the presents' thread ended. */
+    bool MakeParts();
+    void LetGoParts();
     bool Fail(HRESULT hr, const char* what);
     bool EnsureSwapchain();
     bool EnsurePicture(std::uint32_t width, std::uint32_t height);
@@ -257,6 +261,10 @@ bool D3D11Display::Init(const char* title, int width, int height) {
         SetError("no window handle");
         return false;
     }
+    return MakeParts();
+}
+
+bool D3D11Display::MakeParts() {
     describe_ = gpu_.Describe();
     IDXGIFactory5* factory5 = nullptr;
     if (SUCCEEDED(gpu_.factory->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&factory5)))) {
@@ -372,7 +380,8 @@ bool D3D11Display::Present(const std::uint32_t* pixels, std::uint32_t width, std
     if (!width || !height) return !closed_;
     std::lock_guard<std::mutex> hold(present_lock_);
     std::lock_guard<std::mutex> context(gpu_.context_lock);
-    if (!EnsurePicture(width, height)) return false;
+    if (Lost()) return !closed_;
+    if (!EnsurePicture(width, height)) return !NoteRemoved(gpu_.device) && !closed_;
     gpu_.context->UpdateSubresource(picture_, 0, nullptr, pixels, width * 4, 0);
     showing_.clear();
     return Show(picture_view_, width, height, width, height);
@@ -438,12 +447,13 @@ void D3D11Display::WaitForScreen() {
 bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, std::uint32_t height,
                         std::uint32_t texture_width, std::uint32_t texture_height) {
     if (closed_) return false;
-    if (Minimized()) return true;
+    if (Minimized() || Lost()) return true;         // (lost: nothing shown until it is made again, ResetDevice)
     if (!EnsureSwapchain()) {
         // A size not taken at this moment (the driver short of memory, the window between two sizes): asked for again
         // with the next picture, a few seconds long. Without the device, or for longer, there is nothing to show on.
         constexpr int kTries = 300;
-        return swapchain_ && gpu_.device->GetDeviceRemovedReason() == S_OK && ++not_sized_ < kTries && !closed_;
+        if (!NoteRemoved(gpu_.device)) return !closed_;
+        return swapchain_ && ++not_sized_ < kTries && !closed_;
     }
     not_sized_ = 0;
     WaitForScreen();
@@ -505,7 +515,11 @@ bool D3D11Display::Show(ID3D11ShaderResourceView* picture, std::uint32_t width, 
     const bool sync = vsync_.load();
     const HRESULT hr = swapchain_->Present(sync ? 1 : 0, !sync && tearing_ && !Fullscreen() ? DXGI_PRESENT_ALLOW_TEARING
                                                                                               : 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return Fail(hr, "Present (the device was lost)");
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        Fail(hr, "Present (the device was lost)");
+        NoteRemoved(gpu_.device);
+        return !closed_;
+    }
     CountPresent();
     return !closed_;
 }
@@ -536,7 +550,7 @@ bool D3D11Display::SetPage(const Page& page) {
         return SdlWindowDisplay::SetPage(page);
     }
     if (page_failed_ || page.pixels->size() < std::size_t(page.width) * page.height) return SdlWindowDisplay::SetPage(page);
-    if (page.made == page_made_) return SdlWindowDisplay::SetPage(page);        // (page_made_: written on this thread alone)
+    if (page.made == page_made_) return SdlWindowDisplay::SetPage(page);        // (page_made_: written on this thread alone, ResetDevice's too)
     D3D11_TEXTURE2D_DESC td{};
     td.Width = page.width;
     td.Height = page.height;
@@ -552,6 +566,8 @@ bool D3D11Display::SetPage(const Page& page) {
                       SUCCEEDED(gpu_.device->CreateShaderResourceView(texture, nullptr, &view));
     Release(texture);                       // (the view keeps it)
     if (!made) {
+        Release(view);
+        if (!NoteRemoved(gpu_.device)) return SdlWindowDisplay::SetPage(page);      // (made with the device again)
         PageFailed();
         return false;
     }
@@ -591,7 +607,8 @@ void D3D11Display::DrawPage(const Page& page, std::int32_t x0, std::int32_t y0, 
     if (!view) return;                      // (taken away meanwhile)
     if (!page_ps_ || !EnsureOverBlend()) {
         Release(view);
-        return PageFailed();
+        if (NoteRemoved(gpu_.device)) PageFailed();
+        return;
     }
     ID3D11DeviceContext* c = gpu_.context;
     const float light[4] = {page.light, 0, 0, 0};
@@ -1092,19 +1109,48 @@ Display::Pacing D3D11Display::TakePacing() {
 }
 
 D3D11Display::~D3D11Display() {
+    LetGoParts();
+    // (the window, after the swapchain: SdlWindowDisplay's destructor)
+}
+
+/* The device lost: everything made on it given back - the renderer's is gone already - and made again on a new one, the
+   window kept. */
+bool D3D11Display::ResetDevice() {
+    LetGoParts();
+    gpu_.LetGo();
+    {
+        std::lock_guard<std::mutex> hold(paced_lock_);
+        stop_ = false;
+    }
+    g_device_lost = false;
+    std::string why;
+    std::lock_guard<std::mutex> hold(present_lock_);
+    if (!gpu_.Init(&why) || !MakeParts()) {
+        g_device_lost = true;               // (none to draw with: lost still, for whoever asks)
+        std::fprintf(stderr, "[display] the device could not be made again: %s\n", why.empty() ? error().c_str() : why.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "[display] the device made again (%s)\n", describe_.c_str());
+    return true;
+}
+
+void D3D11Display::LetGoParts() {
     {
         std::lock_guard<std::mutex> hold(paced_lock_);
         stop_ = true;
     }
     paced_wake_.notify_all();
     if (present_thread_.joinable()) present_thread_.join();
+    ready_.clear(), held_ = taken_ = -1;
     for (Paced& p : paced_) {
         Release(p.view);
         Release(p.texture);
+        p = {};
     }
     for (Stamps& s : stamps_) {
         Release(s.clock);
         for (ID3D11Query*& q : s.at) Release(q);
+        s = {};
     }
     if (gpu_.context) {
         gpu_.context->ClearState();
@@ -1142,7 +1188,13 @@ D3D11Display::~D3D11Display() {
         swapchain_->SetFullscreenState(FALSE, nullptr);
         Release(swapchain_);
     }
-    // (the window, after the swapchain: SdlWindowDisplay's destructor)
+    if (waitable_) CloseHandle(waitable_);
+    waitable_ = nullptr, waited_ = false;
+    if (gpu_.context) gpu_.context->Flush();        // (the window has one swapchain at a time: this one gone for good)
+    picture_width_ = picture_height_ = overlay_texture_width_ = overlay_texture_height_ = 0;
+    reticle_texture_width_ = reticle_texture_height_ = back_width_ = back_height_ = 0;
+    overlay_uploaded_ = reticle_uploaded_ = page_made_ = 0;
+    post_made_ = post_failed_ = false, not_sized_ = 0;
 }
 
 }  // namespace
