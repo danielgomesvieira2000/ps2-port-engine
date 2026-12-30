@@ -1093,8 +1093,8 @@ int Run(const Options& options) {
     EndStartScreen(false);          // (a first start's window still up: no GPU renderer to build for)
     bool sound = false;
     if (options.audio) {
-        sound = OpenAudio();
-        if (!sound) std::fprintf(stderr, "no sound device: running silent\n");
+        sound = true;                        // (made in any case: a device may come later)
+        if (!OpenAudio()) std::fprintf(stderr, "no sound device: silent until there is one\n");
     }
     if (!options.audio_wav.empty()) {
         if (OpenWavDump(options.audio_wav)) sound = true;

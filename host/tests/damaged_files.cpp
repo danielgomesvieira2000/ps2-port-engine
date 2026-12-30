@@ -17,6 +17,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include "damaged_files.h"
 #include "ps2host/adx.h"
 #include "ps2host/disc.h"
@@ -305,11 +311,45 @@ void SettingsAreWholeOrAsBefore() {
     Check(Get(copy).find("fullscreen=on") != std::string::npos && Get(copy).find('\0') == std::string::npos, "the damaged ones do not go over the copy");
     ps2host::LoadSettings(file.string());
     Check(ps2host::Setting("fullscreen") == "on" && ps2host::Setting("resolution") == "2", "and the settings go on from there");
+    // The power gone between the old file's going to the copy and the new one's coming.
+    fs::remove(copy);
+    fs::rename(file, copy);
+    ps2host::LoadSettings(file.string());
+    Check(!ps2host::SettingsWereNew() && ps2host::Setting("fullscreen") == "on" && ps2host::Setting("resolution") == "2",
+          "settings gone, their copy there: the copy is used, and it is no first start");
+    ps2host::SetSetting("volume", "7");
+    ps2host::SetSetting("volume", "8");
+    Check(Get(file).find("resolution=2") != std::string::npos && Get(copy).find("resolution=2") != std::string::npos && Get(copy).find("volume=7") != std::string::npos,
+          "and all of it is in the file and its copy again");
+    // Another program changes one meanwhile.
+    Put(file, Get(file) + "theirs=1\r\n");
+    ps2host::SetSetting("volume", "9");
+    Check(Get(file).find("theirs=1") != std::string::npos && Get(file).find("volume=9") != std::string::npos, "a change leaves what another program changed");
+#ifdef _WIN32
+    // The file held by another program as it is read: nothing is written over it, and no first start.
+    HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    ps2host::LoadSettings(file.string());
+    Check(!ps2host::SettingsWereNew() && ps2host::Setting("volume") == "8", "settings that cannot be read: the copy's for now");
+    ps2host::SetSetting("volume", "10");
+    Check(ps2host::SettingsNotWritten() && !fs::exists(folder / "pc_settings.ini.new"), "...and nothing is written");
+    CloseHandle(held);
+    ps2host::SetSetting("fullscreen", "off");
+    Check(!ps2host::SettingsNotWritten() && Get(file).find("theirs=1") != std::string::npos && Get(file).find("volume=10") != std::string::npos &&
+              Get(file).find("fullscreen=off") != std::string::npos,
+          "let go, it takes both changes and keeps the rest");
+#endif
     // Not to be written: the old ones stay as they are.
     const std::string before = Get(file);
     fs::create_directory(folder / "pc_settings.ini.new");
     ps2host::SetSetting("resolution", "8");
-    Check(Get(file) == before, "settings that cannot be written leave the file as it is");
+    Check(Get(file) == before && ps2host::SettingsNotWritten(), "settings that cannot be written leave the file as it is");
+    fs::remove(folder / "pc_settings.ini.new");
+    ps2host::SetSetting("fullscreen", "on");
+    Check(!ps2host::SettingsNotWritten() && Get(file).find("resolution=8") != std::string::npos, "they go with the next that can be");
+    fs::remove(file);
+    fs::remove(copy);
+    ps2host::LoadSettings(file.string());
+    Check(ps2host::SettingsWereNew(), "neither there: the first start");
     ps2host::LoadSettings("");
     std::error_code error;
     fs::remove_all(folder, error);

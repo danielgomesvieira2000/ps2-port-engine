@@ -14,9 +14,10 @@
 namespace ps2host {
 
 /* Reads the settings from `path` (none yet is no error) and keeps it as the
-   file later changes go to. */
+   file later changes go to. Damaged or gone, the copy from before the last
+   change is used. */
 void LoadSettings(const std::string& path);
-/* Whether LoadSettings found none: the first start. */
+/* Whether LoadSettings found none, nor a copy: the first start. */
 bool SettingsWereNew();
 /* Where they are kept ("" before LoadSettings). */
 const std::string& SettingsPath();
@@ -29,9 +30,13 @@ bool SettingOn(const std::string& key, bool fallback = false);
    is the player's, such as a save beside the settings. */
 bool PlayersRun();
 void SetPlayersRun();
-/* Sets one and writes the file. */
+/* Sets one and writes the file: as it is then (another program may have
+   changed it), this one changed. One that could not be written goes with the
+   next that is. */
 void SetSetting(const std::string& key, const std::string& value);
 void SetSettingOn(const std::string& key, bool on);
+/* Changes are not in the file: it cannot be written. */
+bool SettingsNotWritten();
 /* Sets one for this run only (--setting): the file is not written. */
 void RunSetting(const std::string& key, const std::string& value);
 /* Sets one for a session (a LAN game's host's, say): read before the file's

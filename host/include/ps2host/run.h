@@ -1081,7 +1081,7 @@ void SetOneThreadLost(void (*lost)(lifted::Context& c, u32 address));
 u32 IntcStat();
 void ClearIntcStat(u32 bits);
 /* Sound (audio.cpp): opened with --audio; the SPU2 hands it 16-bit stereo
-   frames at 48 kHz. */
+   frames at 48 kHz. False: no device yet; one that comes later is taken. */
 bool OpenAudio();
 /* Stops the sound and finishes the WAV recording (--audio-wav), before the
    process ends. */
