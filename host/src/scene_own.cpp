@@ -236,7 +236,6 @@ Declined FlatOf(const GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t
             return Declined::kImage;
         s.wms = x, s.wmt = y;
     }
-    if (s.fog) return Declined::kThing;
     bool depth_alone = false;
     if (!s.textured && s.alpha_test && s.atst != 1) {
         // (one alpha all over: it is drawn or it is not - a clear asks for more than 0 and brings it)

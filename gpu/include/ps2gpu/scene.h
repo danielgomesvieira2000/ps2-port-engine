@@ -119,8 +119,9 @@ struct FlatVertex {
     std::uint8_t colour[4];         // 128: the image's own
     float uv[3];                    // divided by the third at each pixel
     float kept[4];                  // the least u and v it reads, and the most
+    std::uint8_t fog[4] = {0, 0, 0, 255};       // the fog's colour, and how much of its own is left: 255 all
 };
-static_assert(sizeof(FlatVertex) == 44);
+static_assert(sizeof(FlatVertex) == 48);
 struct Flat {
     Material material;
     std::uint16_t low[2] = {}, high[2] = {};    // where clamp_x, clamp_y: the texels of the image it is held to

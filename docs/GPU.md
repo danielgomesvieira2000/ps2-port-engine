@@ -23,7 +23,7 @@ higher frame rates), and is checked against it.
 
 ## Backends (2026-10-31)
 
-One renderer (`gs_renderer.cpp`, with `effects.cpp`) draws on every backend,
+One renderer (`gs_renderer.cpp` and its parts, `gs_renderer_class.h`, with `effects.cpp`) draws on every backend,
 through gfx, the port's own graphics API (`gfx.h`; GRAPHICS_API.md).
 The order `renderer=auto` tries, and how each one draws:
 
@@ -257,7 +257,7 @@ proved itself in PCSX2's hardware renderers, made smaller:
 
 ## Pipelines
 
-A pipeline is keyed (`PipelineKey`, `Features` in gs_renderer.cpp) by the
+A pipeline is keyed (`PipelineKey`, `Features` in gs_draws.cpp) by the
 blend and its operands, the write mask and logic op (bits 0-15), and what
 the draw may use of gs.frag (bits 16-27, inverted: texturing, a texture
 pack's replacement, mipmaps, bilinear filtering, TEXA's expansion, a finer

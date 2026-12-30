@@ -33,7 +33,7 @@
 
 namespace ps2gpu {
 
-std::atomic<std::size_t> g_scene_pipelines_made{0}, g_scene_pipelines_asked{0};
+std::atomic<std::size_t> g_scene_pipelines_made{0}, g_scene_pipelines_asked{0}, g_scene_pipelines_done{0};
 std::atomic<bool> g_scene_broken{false};
 bool SceneBroken() { return g_scene_broken.load(std::memory_order_relaxed); }
 
@@ -237,18 +237,19 @@ gfx::Pipeline SceneRenderer::Make(std::uint32_t key, std::uint32_t samples) {
                                                {3, 0, gfx::Format::kRg32Float, 24},
                                                {4, 1, gfx::Format::kR32Uint, 0},
                                                {5, 0, gfx::Format::kR32Uint, 48}};
-    const gfx::VertexField flat_fields[5] = {{0, 0, gfx::Format::kRgb32Float, 0},
+    const gfx::VertexField flat_fields[6] = {{0, 0, gfx::Format::kRgb32Float, 0},
                                              {1, 0, gfx::Format::kRgba8, 12},
                                              {2, 0, gfx::Format::kRgb32Float, 16},
                                              {3, 0, gfx::Format::kRgba32Float, 28},
-                                             {4, 1, gfx::Format::kR32Uint, 0}};
+                                             {4, 1, gfx::Format::kR32Uint, 0},
+                                             {5, 0, gfx::Format::kRgba8, 44}};
     gfx::GraphicsDesc d;
     d.vertex = figure ? figure_vertex_ : vertex_;
     d.fragment = (figure ? figure_pixel_ : pixel_)[(key & kHoles ? 1 : 0) | (key & kDetail ? 2 : 0)];
     d.layout = layout_;
     d.vertex_buffers = buffers, d.vertex_buffer_count = 2;
     d.vertex_fields = figure ? figure_fields : fields, d.vertex_field_count = 6;
-    if (flat) d.vertex = flat_vertex_, d.fragment = flat_pixel_[key & kHoles ? 1 : 0], d.vertex_fields = flat_fields, d.vertex_field_count = 5;
+    if (flat) d.vertex = flat_vertex_, d.fragment = flat_pixel_[key & kHoles ? 1 : 0], d.vertex_fields = flat_fields;
     if (key & kUnder) d.fragment = under_[flat ? 1 : 0];
     if (key & kSoft) d.fragment = soft_;
     d.samples = samples;
@@ -284,6 +285,7 @@ void SceneRenderer::Work() {
         Made& entry = pipelines_[key];
         entry.pipeline = made, entry.done = true;
         if (!made) g_scene_broken = true;           // (what it would draw is missing: the one who asks draws all some other way)
+        g_scene_pipelines_done.fetch_add(1, std::memory_order_relaxed);
         if (entry.waited) g_scene_pipelines_made.fetch_add(1);
         wake_.notify_all();
     }
@@ -798,7 +800,7 @@ std::size_t SceneRenderer::AddFlat(const scene::Flat& flat, const scene::FlatVer
     if (holes && m.alpha_most == 255 && m.alpha_least <= 1 && least >= 2 && (!m.textured || images.least_alpha >= 128)) holes = false;
     DrawRecord d{};
     d.thing = std::uint32_t(things_.size() - 1);
-    d.flags = (m.textured ? 1u : 0u) | std::uint32_t(m.filter) << 2 | (m.clamp_x ? 32u : 0u) | (m.clamp_y ? 64u : 0u) |
+    d.flags = (m.textured ? 1u : 0u) | (m.fogged ? 2u : 0u) | std::uint32_t(m.filter) << 2 | (m.clamp_x ? 32u : 0u) | (m.clamp_y ? 64u : 0u) |
               std::uint32_t(std::min<int>(m.anisotropy, 16)) << 8 | (kept ? 1u << 13 : 0u) | (finer ? 1u << 14 : 0u) | (flat.fives ? 1u << 15 : 0u) |
               std::uint32_t(m.alpha_least) << 16 | std::uint32_t(m.alpha_most) << 24;
     d.amount = m.blend == scene::Blend::kAdd || m.blend == scene::Blend::kSubtract ? m.amount : 1.0f;

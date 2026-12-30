@@ -79,6 +79,7 @@ public:
 
     // ---- handed over
 
+#if !PS2HOST_NATIVE_ONLY
     void DrawTriangles(const GsDrawState& state, const GsVertex* vertices, std::size_t count) override {
         const std::uint32_t n = std::uint32_t(count);
         // The images its batch makes (VulkanGsRenderer::Flush): its target,
@@ -107,10 +108,14 @@ public:
         if (!has_last_ || state.gouraud != last_.gouraud) return DrawTriangles(state, vertices, count);
         Same(vertices, std::uint32_t(count));
     }
+#endif
     void Flush() override { Op(kFlush, 0); End(); }
+#if !PS2HOST_NATIVE_ONLY
     bool DrawsMeshes() const override { return inner_->DrawsMeshes(); }
     bool MakesTextureLevels() const override { return inner_->MakesTextureLevels(); }
+#endif
     std::uint64_t TextureBudget() const override { return inner_->TextureBudget(); }
+#if !PS2HOST_NATIVE_ONLY
     bool DrawsEnhancedMeshes() const override { return inner_->DrawsEnhancedMeshes(); }
     bool MeshDrawable(const GsDrawState& state) const override { return inner_->MeshDrawable(state); }
     void UploadMesh(std::uint64_t key, const void* quads, std::size_t quad_count, const std::uint32_t* indices,
@@ -129,6 +134,7 @@ public:
         Put(&key, 8);
         End();
     }
+#endif
     bool StartScene() override {
         Drain(2);
         return inner_->StartScene();
@@ -184,6 +190,7 @@ public:
         Put(vertices, count * sizeof *vertices);
         End();
     }
+#if !PS2HOST_NATIVE_ONLY
     void DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) override {
         Track(state);
         std::memcpy(&last_, &state, sizeof state);
@@ -208,6 +215,7 @@ public:
         Put(header, kMeshHeaderFloats * 4);
         End();
     }
+#endif
     void Kick() override {
         Op(kKick, 0);
         End();
@@ -223,6 +231,7 @@ public:
             std::memset(drains_, 0, sizeof drains_);
         }
     }
+#if !PS2HOST_NATIVE_ONLY
     // Answered from what the queue has made by then (the images known),
     // made in turn; the renderer's own answer counted when it differs.
     bool TargetToMemory(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint32_t cols,
@@ -244,6 +253,7 @@ public:
         End();
         return known != 0;
     }
+#endif
     void UploadTexture(std::uint64_t key, const std::uint32_t* pixels, std::uint32_t width,
                        std::uint32_t height) override {
         const std::size_t bytes = std::size_t(width) * height * 4;
@@ -282,6 +292,7 @@ public:
         Put(&what, 8);
         End();
     }
+#if !PS2HOST_NATIVE_ONLY
     void UploadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, const std::uint32_t* z) override {
         depths_.insert(DepthKey(zbp, width, height));
         const std::size_t bytes = std::size_t(width) * height * 4;
@@ -302,11 +313,13 @@ public:
         Put(pixels, bytes);
         End();
     }
+#endif
     void ReleaseTexture(std::uint64_t key) override {
         Op(kReleaseTexture, 8);
         Put(&key, 8);
         End();
     }
+#if !PS2HOST_NATIVE_ONLY
     void MemoryWrite(std::uint32_t begin, std::uint32_t end, const std::uint8_t* bytes) override {
         const std::size_t size = end > begin ? std::size_t(end - begin) * 256 : 0;
         Op(kMemoryWrite, 8 + size);
@@ -359,6 +372,7 @@ public:
         Put(&shuffle, sizeof shuffle);
         End();
     }
+#endif
     bool CanRunEffects() const override { return inner_->CanRunEffects(); }
     void SetScaleRule(std::uint32_t fbp_begin, std::uint32_t fbp_end, std::uint32_t max_fbw) override {
         if (fbp_begin == rule_[0] && fbp_end == rule_[1] && max_fbw == rule_[2]) return;
@@ -403,6 +417,7 @@ public:
         Put(&effect, sizeof effect);
         End();
     }
+#if !PS2HOST_NATIVE_ONLY
     void ClutRows(const std::uint32_t* clut, std::uint32_t rows) override {
         Op(kClutRows, 4 + 1024);
         Put(&rows, 4);
@@ -432,6 +447,7 @@ public:
         Put(a, sizeof a);
         End();
     }
+#endif
 
     // ---- answered: the queue first
 
@@ -490,10 +506,12 @@ public:
         Drain(4);
         return inner_->HasTarget(fbp, fbw, psm);
     }
+#if !PS2HOST_NATIVE_ONLY
     void MemoryRead(std::uint32_t begin, std::uint32_t end, std::uint8_t* bytes) override {
         Drain(5);
         inner_->MemoryRead(begin, end, bytes);
     }
+#endif
     bool ReadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,
                    std::vector<std::uint32_t>* z) override {
         Drain(8);
@@ -526,6 +544,7 @@ public:
     }
 
 private:
+#if !PS2HOST_NATIVE_ONLY
     /* A primitive of the last state: added to the run of them the open
        chunk ends with when it has as many vertices (3, or a sprite's 6) -
        one record for the run, and on the renderer's thread one
@@ -555,11 +574,14 @@ private:
         run_end_ = open_.size();
         End();
     }
+#endif
     // The run the open chunk ends with: where its record starts, the chunk
     // it is in (Submit counts them), where it ends, its primitives' size.
+#if !PS2HOST_NATIVE_ONLY
     std::size_t run_at_ = 0, run_end_ = 0;
     std::uint64_t run_chunk_ = ~0ull;
     std::uint32_t run_vertices_ = 0;
+#endif
     mutable std::uint64_t chunks_ = 0;
 
     enum : std::uint32_t {
@@ -699,6 +721,7 @@ private:
             const std::uint32_t size = Take<std::uint32_t>(at);
             const std::uint8_t* const next = at + size;
             switch (op) {
+#if !PS2HOST_NATIVE_ONLY
                 case kDrawRun: {
                     const std::uint32_t n = Take<std::uint32_t>(at), count = Take<std::uint32_t>(at);
                     vertices_.resize(std::size_t(n) * count);
@@ -715,6 +738,7 @@ private:
                     r.DrawTriangles(played_, vertices_.data(), n);
                     break;
                 }
+#endif
                 case kFlush: r.Flush(); break;
                 case kKick: r.Kick(); break;
                 case kUploadTexture: {
@@ -749,6 +773,7 @@ private:
                     r.UseSurface(key, id, std::uint8_t(Take<std::uint64_t>(at)));
                     break;
                 }
+#if !PS2HOST_NATIVE_ONLY
                 case kUploadDepth: {
                     const auto zbp = Take<std::uint32_t>(at), w = Take<std::uint32_t>(at), h = Take<std::uint32_t>(at);
                     words_.resize(std::size_t(w) * h);
@@ -765,7 +790,9 @@ private:
                     r.UploadTarget(a[0], a[1], a[2], words_.data(), a[3], a[4]);
                     break;
                 }
+#endif
                 case kReleaseTexture: r.ReleaseTexture(Take<std::uint64_t>(at)); break;
+#if !PS2HOST_NATIVE_ONLY
                 case kUploadMesh: {
                     const auto key = Take<std::uint64_t>(at);
                     const auto q = Take<std::uint64_t>(at), i = Take<std::uint64_t>(at);
@@ -776,6 +803,7 @@ private:
                     break;
                 }
                 case kReleaseMesh: r.ReleaseMesh(Take<std::uint64_t>(at)); break;
+#endif
                 case kReleaseSceneMesh: r.ReleaseSceneMesh(Take<std::uint64_t>(at)); break;
                 case kUploadSceneMesh: {
                     const auto key = Take<std::uint64_t>(at), n = Take<std::uint64_t>(at), i = Take<std::uint64_t>(at);
@@ -827,6 +855,7 @@ private:
                     r.DrawSceneFlat(played_flat_state_, played_flat_, vertices_.data(), vertices_.size());
                     break;
                 }
+#if !PS2HOST_NATIVE_ONLY
                 case kDrawMeshWith: {
                     std::memcpy(&played_, at, sizeof played_), at += sizeof played_;
                     const auto key = Take<std::uint64_t>(at);
@@ -889,6 +918,7 @@ private:
                 }
                 case kClutFromMemory: r.ClutFromMemory(Take<GsClutLoad>(at)); break;
                 case kChannelShuffle: r.ChannelShuffle(Take<GsShuffle>(at)); break;
+#endif
                 case kRunEffect: r.RunEffect(Take<GsEffect>(at)); break;
                 case kBeginWorld: r.BeginWorld(Take<World>(at)); break;
                 case kEndWorld: r.EndWorld(); break;
@@ -900,18 +930,21 @@ private:
                     r.UploadReplacement(id, a[0], a[1], a[2], a[3], at, std::size_t(next - at));
                     break;
                 }
+#if !PS2HOST_NATIVE_ONLY
                 case kClutRows: {
                     const auto rows = Take<std::uint32_t>(at);
                     std::memcpy(clut_, at, sizeof clut_);
                     r.ClutRows(clut_, rows);
                     break;
                 }
+#endif
                 case kCopyTarget: {
                     TargetCopy copy;
                     std::memcpy(&copy, at, sizeof copy);
                     r.CopyTarget(copy);
                     break;
                 }
+#if !PS2HOST_NATIVE_ONLY
                 case kReloadKeepsColour: r.ReloadKeepsColour(Take<std::uint32_t>(at) != 0); break;
                 case kTargetRowsFromMemory: {
                     std::uint32_t a[9];
@@ -937,6 +970,7 @@ private:
                     if (r.DepthToMemory(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[9]) != (a[8] != 0)) ++wrong_;
                     break;
                 }
+#endif
                 default: break;
             }
             at = next;

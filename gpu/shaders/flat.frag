@@ -10,6 +10,7 @@ layout(location = 0) in vec4 shade;
 layout(location = 1) noperspective in vec3 coordinate;
 layout(location = 2) flat in vec4 kept;
 layout(location = 3) flat in uint draw;
+layout(location = 4) noperspective in vec4 fog;
 
 layout(location = 0) out vec4 result;
 
@@ -75,6 +76,10 @@ void main() {
         const vec4 texel = Texel(d);
         c.rgb = min(Whole(texel.rgb * c.rgb / 128.0), vec3(255.0));
         c.a = min(Whole(texel.a * c.a / round(255.0 * d.fog_colour.w)), 255.0);
+    }
+    if ((d.flags & kFogged) != 0u) {
+        const float own = round(fog.a * 255.0);
+        c.rgb = Whole((own * c.rgb + (255.0 - own) * round(fog.rgb * 255.0)) / 256.0);
     }
 #ifdef HOLES
     if (c.a < float((d.flags >> 16) & 255u) || c.a > float(d.flags >> 24)) discard;

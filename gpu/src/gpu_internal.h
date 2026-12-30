@@ -60,7 +60,7 @@ enum VkPath { kVk13, kVk12Dynamic, kVk12RenderPass };
 inline VkPath g_vk_path = kVk13;
 /* Without VK_EXT_extended_dynamic_state (older phones' drivers): depth's test,
    write and comparison, the stencil's and the ranges' stride made into the
-   GS draws' pipelines rather than set per batch (gs_renderer.cpp's
+   GS draws' pipelines rather than set per batch (gs_draws.cpp's
    BakedPipelineFor). PS2HOST_VK_BAKED=1 takes it on any device. */
 inline bool g_vk_baked_states = false;
 /* VkImageFormatListCreateInfo may be chained (1.2, or VK_KHR_image_format_list

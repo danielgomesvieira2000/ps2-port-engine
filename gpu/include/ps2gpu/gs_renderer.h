@@ -374,6 +374,7 @@ public:
     virtual void UseSurface(std::uint64_t key, std::uint64_t id, std::uint8_t kind) { (void)key, (void)id, (void)kind; }
     /* Whether block-compressed replacements can be uploaded as they are. */
     virtual bool BlockCompression() const { return false; }
+#if !PS2HOST_NATIVE_ONLY
     /* A depth buffer's contents, one Z per pixel, rows top-down: what local
        memory holds there (the GS's Z, unsigned). */
     virtual void UploadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,
@@ -382,10 +383,12 @@ public:
        this size, if there was none). */
     virtual void UploadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, const std::uint32_t* pixels,
                               std::uint32_t width, std::uint32_t height) = 0;
+#endif
     /* Forgets a texture (after what is recorded has used it). */
     virtual void ReleaseTexture(std::uint64_t key) = 0;
     /* Whether a target exists for (FBP, FBW, PSM) - what a draw can sample. */
     virtual bool HasTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm) const = 0;
+#if !PS2HOST_NATIVE_ONLY
     /* Triangles, three vertices each, in GS order. */
     virtual void DrawTriangles(const GsDrawState& state, const GsVertex* vertices, std::size_t count) = 0;
     /* The same, where the caller knows `state` is the last DrawTriangles'
@@ -409,9 +412,11 @@ public:
     virtual bool DrawsMeshes() const { return false; }
     /* Whether a decode's auto_levels are made (GsTextureDecode). */
     virtual bool MakesTextureLevels() const { return false; }
+#endif
     /* How many bytes of textures the bridge's cache may keep on the GPU (TextureFromMemory's images): a share
        of the device's own memory - past it, the least recently drawn go. */
     virtual std::uint64_t TextureBudget() const { return std::uint64_t(512) << 20; }
+#if !PS2HOST_NATIVE_ONLY
     /* ...and their enhanced draws (gs_mesh_enhanced.glsl: the device's clip distances) - a header whose ext asks
        for them (its y, the enhancements the game made it for) drawn so. */
     virtual bool DrawsEnhancedMeshes() const { return false; }
@@ -427,6 +432,7 @@ public:
         (void)key, (void)quads, (void)quad_count, (void)indices, (void)index_count;
     }
     virtual void ReleaseMesh(std::uint64_t key) { (void)key; }
+#endif
     /* The own renderer beside this one (scene.h; src/scene_renderer.h), drawing into the same picture in turn with
        everything else: a draw in its terms, `state` saying only where this renderer keeps the picture, the depth and
        the image (its filter too: scene::Filter::kGame and the state's tag make the one drawn with). Its meshes are its
@@ -448,16 +454,12 @@ public:
     virtual void DrawSceneFlat(const GsDrawState& state, const scene::Flat& flat, const GsVertex* vertices, std::size_t count) {
         (void)state, (void)flat, (void)vertices, (void)count;
     }
-    /* The mesh's triangles drawn in `state`, in turn with DrawTriangles';
-       `header` kMeshHeaderFloats floats (gs_mesh.vert's Header: VU1 data
-       rows 0-23, vf11-vf17, XYOFFSET). */
+    /* The headers of a native mesh's draw (gs_mesh.vert's Header: VU1 data rows 0-23, vf11-vf17, XYOFFSET), in floats, and
+       the draw as a renderer is given it. */
     static constexpr std::size_t kMeshHeaderFloats = 200;      // (rows 0-23, vf11-vf17, XYOFFSET, the kept vertices, ext)
     /* The headers' ext (gs_mesh_enhanced.glsl), twelve quadwords: the room's at kMeshHeaderFloats - 48, the
        characters' at kMeshCharactersExt (their matrices' rows after it). */
     static constexpr std::size_t kMeshRoomExt = 152, kMeshCharactersExt = 128;
-    virtual void DrawMesh(const GsDrawState& state, std::uint64_t key, const float* header) {
-        DrawMeshWith(state, key, MeshCall{kMeshRoom, header, kMeshHeaderFloats, nullptr, 0});
-    }
     /* A mesh drawn by a program of its own - kMeshRoom gs_mesh.vert (a vertex
        four quadwords), kMeshCharacters gs_mesh_chars.vert (five) - its header
        `header_floats` floats (at most kMeshHeaderMost), its triangles this
@@ -476,15 +478,24 @@ public:
            rules): no indices, so many vertices for each place of the strips (3). 0: by the indices. */
         std::uint32_t judged = 0;
     };
+#if !PS2HOST_NATIVE_ONLY
+    /* The mesh's triangles drawn in `state`, in turn with DrawTriangles';
+       `header` kMeshHeaderFloats floats (gs_mesh.vert's Header: VU1 data
+       rows 0-23, vf11-vf17, XYOFFSET). */
+    virtual void DrawMesh(const GsDrawState& state, std::uint64_t key, const float* header) {
+        DrawMeshWith(state, key, MeshCall{kMeshRoom, header, kMeshHeaderFloats, nullptr, 0});
+    }
     virtual void DrawMeshWith(const GsDrawState& state, std::uint64_t key, const MeshCall& call) {
         (void)state, (void)key, (void)call;
     }
+#endif
     /* Runs what has been drawn. */
     virtual void Flush() = 0;
     /* Hands what has been recorded to the GPU without waiting for it (once a
        frame, say), so that the GPU draws while the CPU goes on rather than
        all at once when something next waits. */
     virtual void Kick() {}
+#if !PS2HOST_NATIVE_ONLY
     /* GS local memory on the GPU: 4 MB, as the GS lays it out, which targets
        and depth buffers are swizzled into and out of without the CPU. Blocks
        are 256 bytes; [begin, end) in blocks. Nothing waits but MemoryRead. */
@@ -526,6 +537,7 @@ public:
        this renderer cannot, the draw then made as it is. */
     virtual bool CanShuffle() const { return false; }
     virtual void ChannelShuffle(const GsShuffle& shuffle) { (void)shuffle; }
+#endif
     /* GsEffect, in turn with what is recorded; false when this renderer
        has none (the picture is then as the game drew it). */
     virtual bool CanRunEffects() const { return false; }
@@ -541,6 +553,7 @@ public:
        been drawn is handed to the GPU first, and the target's image (its
        64-bit handle), its layout (a VkImageLayout) and size are given; false
        if there is none or it has not been drawn. */
+#if !PS2HOST_NATIVE_ONLY
     /* For the TargetFromMemory / TargetRowsFromMemory calls that follow: an
        image drawn larger (the internal resolution) keeps its own colour
        where memory differs from it in alpha alone - another view's write
@@ -563,6 +576,7 @@ public:
         (void)first_row, (void)rows;
         DepthFromMemory(zbp, width, height, fbw, zpsm);
     }
+#endif
     virtual bool DisplayTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::uint64_t* image,
                                int* layout, std::uint32_t* width, std::uint32_t* height) {
         (void)fbp, (void)fbw, (void)psm, (void)image, (void)layout, (void)width, (void)height;
@@ -593,6 +607,7 @@ std::unique_ptr<GsRenderer> CreateGsRenderer(Gpu& gpu, std::string* error);
    start, from the cache, so none is built in the middle of a race. Set
    before CreateGsRenderer; "" (a scripted run) keeps nothing. */
 void SetPipelineCacheDir(const std::string& dir);
+#if !PS2HOST_NATIVE_ONLY
 /* Pipelines a game is known to draw with (keys as gpu_pipelines.txt has
    them), made by the renderer's worker from the start as the last runs'
    are - a player's first run then makes none in the middle of a race. Keys
@@ -602,6 +617,7 @@ void SetPipelineHints(const std::uint32_t* keys, std::size_t count);
    draws then with its textures too). The hints for it are made first and
    counted by PipelineWarmProgress; the rest after them, unwaited for. Set before CreateGsRenderer. */
 void SetPipelineHintsFor(std::uint32_t scale, bool enhanced, bool replaced);
+#endif
 /* The start's pipelines (the last runs', the hints) being made: true while
    some are still to come, with how many are made of how many. */
 bool PipelineWarmProgress(std::size_t* made, std::size_t* total);

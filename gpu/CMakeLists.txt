@@ -347,6 +347,8 @@ add_library(ps2gpu STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/gfx_vulkan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/vk_device.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_renderer.cpp
+    $<$<NOT:$<BOOL:${PS2HOST_NATIVE_ONLY}>>:${CMAKE_CURRENT_LIST_DIR}/src/gs_draws.cpp>
+    $<$<NOT:$<BOOL:${PS2HOST_NATIVE_ONLY}>>:${CMAKE_CURRENT_LIST_DIR}/src/gs_memory.cpp>
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_renderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_shadows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/scene_motion.cpp
@@ -361,11 +363,14 @@ target_link_libraries(ps2gpu PUBLIC SDL3::SDL3-static PRIVATE volk::volk Vulkan:
 if(PS2GPU_D3D11)
     target_compile_definitions(ps2gpu PRIVATE PS2GPU_D3D11=1)
 endif()
+if(PS2HOST_NATIVE_ONLY)          # (host/CMakeLists.txt: all is drawn by the own renderer, scene_renderer.cpp)
+    target_compile_definitions(ps2gpu PUBLIC PS2HOST_NATIVE_ONLY=1)
+endif()
 if(MSVC)
     target_compile_options(ps2gpu PRIVATE /W3 /Z7)        # symbols for --sample, as ps2host has
 endif()
 
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT PS2HOST_NATIVE_ONLY)
     add_executable(ps2gpu_smoke ${CMAKE_CURRENT_LIST_DIR}/tests/display_smoke.cpp)
     target_link_libraries(ps2gpu_smoke PRIVATE ps2gpu)
     add_executable(ps2gpu_tests ${CMAKE_CURRENT_LIST_DIR}/tests/renderer_tests.cpp)

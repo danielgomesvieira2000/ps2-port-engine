@@ -1702,7 +1702,17 @@ u64 g_draws = 0;
 
 void DrawOn(Bridge& s, const ps2gpu::GsDrawState& state, const ps2gpu::GsVertex* v, std::size_t n) {
     ++g_draws;
+#if PS2HOST_NATIVE_ONLY
+    // (what the own renderer does not take: there is no other here)
+    static u64 left = 0;
+    if (++left <= 8 || left % 100000 == 0)
+        std::fprintf(stderr, "[gpu] a draw the own renderer does not take, left out: number %llu, into %X (psm %02X), %s, blend %d (%d %d %d %d), test %d, fog %d, %zu vertices\n",
+                     (unsigned long long)left, unsigned(state.fbp), unsigned(state.psm), state.texture_target ? "a picture" : state.textured ? "an image" : "plain",
+                     int(state.blend), int(state.a), int(state.b), int(state.c), int(state.d), int(state.alpha_test), int(state.fog), n);
+    (void)s, (void)v;
+#else
     s.renderer->DrawTriangles(state, v, n);
+#endif
 }
 
 /* A native draw going through OnDraw (OnNative's): OnDraw's state, target and
@@ -1746,16 +1756,20 @@ void OwnMeshGone(Bridge& s, u64 key) {
     if (found->second.most_alpha >= 0.0f) s.renderer->ReleaseSceneMesh(key);
     g_own_meshes.erase(found);
 }
+#if !PS2HOST_NATIVE_ONLY
 /* The rooms and characters drawn by the other renderer from here on: why. */
 void NoOwnRenderer(const char* why) {
     if (g_own_rooms || g_own_figures || g_own_flat) std::fprintf(stderr, "[own renderer] off: %s - the other one draws\n", why);
     g_own_rooms = false, g_own_figures = false, g_own_flat = false;
 }
+#endif
 /* A room's draw by the own renderer. False: it is not one of its own. `chosen`: its triangles are not the whole mesh's. */
 bool OwnRoom(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float* header, const u32* indices, u32 index_count, float casts = 0.0f, bool unseen = false) {
     ps2gpu::scene::Draw draw;
     bool nothing = false;
+#if !PS2HOST_NATIVE_ONLY                   // (else: what that pipeline would draw is missing, the rest is there)
     if (ps2gpu::SceneBroken()) return NoOwnRenderer("a pipeline of its could not be made"), false;
+#endif
     if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
@@ -1774,7 +1788,9 @@ bool OwnFigure(Bridge& s, const ps2gpu::GsDrawState& state, u64 key, const float
     ps2gpu::scene::Draw draw;
     ps2gpu::scene::FigureLight light;
     ps2gpu::scene::Extra extra;
+#if !PS2HOST_NATIVE_ONLY
     if (ps2gpu::SceneBroken()) return NoOwnRenderer("a pipeline of its could not be made"), false;
+#endif
     if (!scene_own::Wanted(key)) return false;
     const auto mesh = g_own_meshes.find(key);
     auto why = ps2gpu::scene::Declined::kMesh;
@@ -1819,7 +1835,10 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
     const u64 key = u64(n.words[1]) | u64(n.words[2]) << 32;
     const u32 quads = n.words[5], indices = n.words[6];
     if (n.count < 7 + quads * 4 + indices || quads * 4 > ps2gpu::GsRenderer::kMeshHeaderMost) return false;
-    if (!g_meshes.count(key) || !s.renderer->MeshDrawable(state)) return false;
+    if (!g_meshes.count(key)) return false;
+#if !PS2HOST_NATIVE_ONLY
+    if (!s.renderer->MeshDrawable(state)) return false;
+#endif
     static std::vector<float> header;
     header.resize(std::size_t(quads) * 4);
     std::memcpy(header.data(), n.words + 7, header.size() * 4);
@@ -1834,6 +1853,9 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
         ++g_draws;
         return true;
     }
+#if PS2HOST_NATIVE_ONLY
+    return false;
+#else
     ps2gpu::GsRenderer::MeshCall mc;
     mc.program = rw ? ps2gpu::GsRenderer::kMeshRenderWare : ps2gpu::GsRenderer::kMeshCharacters;
     mc.header = header.data();
@@ -1852,6 +1874,7 @@ bool NativeCharacters(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset,
     ++g_draws;
     s.renderer->DrawMeshWith(state, key, mc);
     return true;
+#endif
 }
 
 /* A native draw declined (drawn some other way): why, and the state it had, for the first few - an item picked
@@ -1887,10 +1910,12 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
         NoteDeclined("its mesh not held", state, n);
         return false;
     }
+#if !PS2HOST_NATIVE_ONLY
     if (!s.renderer->MeshDrawable(state)) {
         NoteDeclined("not drawable so (feedback, the shader's blending, two passes or a sprite)", state, n);
         return false;
     }
+#endif
     float header[ps2gpu::GsRenderer::kMeshHeaderFloats] = {};
     std::memcpy(header, n.words + 5, 124 * 4);
     (void)c;
@@ -1911,6 +1936,11 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
         OwnRoom(s, state, key, header, whole ? nullptr : draw, whole ? 0 : draw_count, std::fabs(casts), unseen))
         return true;
     if (unseen) return true;
+#if PS2HOST_NATIVE_ONLY
+    if (draw && !draw_count) return true;
+    NoteDeclined("not the own renderer's", state, n);
+    return false;
+#else
     if (draw) {
         ps2gpu::GsRenderer::MeshCall mc;
         mc.program = ps2gpu::GsRenderer::kMeshRoom;
@@ -1923,6 +1953,7 @@ bool NativeMesh(Bridge& s, const ps2gpu::GsDrawState& state, u32 x_offset, u32 y
     }
     s.renderer->DrawMesh(state, key, header);
     return true;
+#endif
 }
 
 #if !PS2HOST_NATIVE_ONLY
@@ -2444,9 +2475,11 @@ void OnDraw(const gs::Gs::DrawCall& call) {
                    (!fast.flat_by_vertices || scene_own::FlatOf(st, v, n, &fast.flat, &fast.flat_by_vertices) == ps2gpu::scene::Declined::kNo)) {
             ++g_draws;
             if (!fast.flat.nothing) s.renderer->DrawSceneFlat(st, fast.flat, v, n);
+#if !PS2HOST_NATIVE_ONLY
         } else if (fast.last_draw == g_draws) {
             ++g_draws;
             s.renderer->DrawTrianglesAgain(st, v, n);
+#endif
         } else {
             DrawOn(s, st, v, n);
         }
@@ -2632,9 +2665,14 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         // every one): levels made from it (GsTextureDecode::auto_levels) and filtered as a modern GPU would - not
         // for a region mode's (an atlas: its neighbours would bleed in) or a small texture.
         u32 auto_levels = 1;
+#if PS2HOST_NATIVE_ONLY
+        const bool makes_levels = true;             // (from the image's own pixels: SceneTextureFor)
+#else
+        const bool makes_levels = s.renderer->MakesTextureLevels();
+#endif
         if (s.primary && !state.texture_target && type != 6 && g_texture_filter.load(std::memory_order_relaxed) >= 3 &&
             !gs::MipMode(c) && Bits(c.clamp, 0, 2) < 2 && Bits(c.clamp, 2, 2) < 2 && std::min(tw, th) >= 8 &&
-            s.renderer->MakesTextureLevels() && !g_no_auto_levels) {
+            makes_levels && !g_no_auto_levels) {
             u32 n = 0;
             while ((2u << n) <= std::min(tw, th)) ++n;
             auto_levels = std::min(7u, n + 1);
@@ -2814,10 +2852,13 @@ void OnDraw(const gs::Gs::DrawCall& call) {
         // Not timed apart: tens of millions of primitives a race, and a timer's
         // two clock reads each cost as much as recording one.
         fast.flat_own = false;
+#if !PS2HOST_NATIVE_ONLY
         if (g_flat_now && !z_as_colour && ps2gpu::SceneBroken()) {
             NoOwnRenderer("a pipeline of its could not be made");
             g_flat_now = false;
-        } else if (g_flat_now && !z_as_colour) {
+        } else
+#endif
+        if (g_flat_now && !z_as_colour) {
             const auto why = scene_own::FlatOf(state, v, n, &fast.flat, &fast.flat_by_vertices);
             scene_own::Count(why, state);
             fast.flat_own = why == ps2gpu::scene::Declined::kNo;
@@ -3708,7 +3749,9 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         const bool chars = (flags & 0x100) != 0;
         for (auto it = g_meshes.begin(); it != g_meshes.end();) {
             if (((*it >> 63) != 0) == chars) {
+#if !PS2HOST_NATIVE_ONLY
                 s.renderer->ReleaseMesh(*it);
+#endif
                 OwnMeshGone(s, *it);
                 it = g_meshes.erase(it);
             } else {
@@ -3724,7 +3767,9 @@ bool OnNative(const gs::Gs::NativeCall& given) {
             if (call.count >= at + 2 && !g_meshes.count(key)) {
                 const u32 vertices = call.words[at], own = call.words[at + 1];
                 if (call.count >= at + 2 + vertices * 4 + own) {
+#if !PS2HOST_NATIVE_ONLY
                     s.renderer->UploadMesh(key, call.words + at + 2, vertices, call.words + at + 2 + vertices * 4, own);
+#endif
                     if (!(flags & 0x200)) OwnFigureMesh(s, key, call.words + at + 2, vertices, call.words + at + 2 + vertices * 4, own);
                     g_meshes.insert(key);
                 }
@@ -3732,7 +3777,9 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         } else if ((flags & 1) && call.count >= at + 1 && !g_meshes.count(key)) {
             const u32 vertices = call.words[at];
             if (call.count >= at + 1 + vertices * 4) {
+#if !PS2HOST_NATIVE_ONLY
                 s.renderer->UploadMesh(key, call.words + at + 1, vertices, nullptr, 0);
+#endif
                 g_meshes.insert(key);
             }
         }
@@ -3743,7 +3790,9 @@ bool OnNative(const gs::Gs::NativeCall& given) {
         const u32 quads = call.words[kNativeHead], indices = call.words[kNativeHead + 1];
         if (call.count >= kNativeHead + 2 + quads * 4 + indices && !g_meshes.count(key)) {
             const u32* at = call.words + kNativeHead + 2;
+#if !PS2HOST_NATIVE_ONLY
             s.renderer->UploadMesh(key, at, quads, at + quads * 4, indices);
+#endif
             OwnMesh(s, key, at, quads, at + quads * 4, indices);
             g_meshes.insert(key);
         }
@@ -3817,6 +3866,8 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     }
     g_declined_material = draw.material;
     if (triangles_given) {
+        g_flat_now = g_own_flat && s.primary;       // (triangles made by the port, placed already)
+        struct Flat { ~Flat() { g_flat_now = false; } } flat;
         // (each vertex as GifDecode's Register makes a packet's: gs_decode.h)
         const u32* w = call.words + scene::kTrianglesHead;
         for (u32 i = 0; i + 2 < call.words[5]; i += 3) {
@@ -4151,17 +4202,25 @@ bool RecoverLostGpu(Bridge& b, u64 frame) {
     // and the native meshes again, from the CPU's copies (TheVerify's, kept for a declined draw).
     g_meshes.clear();
     g_own_meshes.clear();
+#if PS2HOST_NATIVE_ONLY
+    if (!b.renderer->StartScene()) std::fprintf(stderr, "[own renderer] not made again after the lost device: nothing is drawn\n");
+#else
     if ((g_own_rooms || g_own_figures || g_own_flat) && !b.renderer->StartScene()) NoOwnRenderer("not made again after the lost device");
+#endif
     std::size_t meshes = 0;
     for (const auto& [key, m] : TheVerify().meshes) {
         if (key >> 63) {                // the characters': their vertices, four words a quadword, and the triangles of their own
             const auto own = TheVerify().indices.find(key);
             const bool has = own != TheVerify().indices.end() && !own->second.empty();
+#if !PS2HOST_NATIVE_ONLY
             b.renderer->UploadMesh(key, m.data(), m.size() / 4, has ? own->second.data() : nullptr, has ? own->second.size() : 0);
+#endif
             if (has) OwnFigureMesh(b, key, m.data(), u32(m.size() / 4), own->second.data(), u32(own->second.size()));
         } else {                        // the room's: quadwords, indices, then them
             if (m.size() < 2 || m.size() < 2 + std::size_t(m[0]) * 4 + m[1]) continue;
+#if !PS2HOST_NATIVE_ONLY
             b.renderer->UploadMesh(key, m.data() + 2, m[0], m.data() + 2 + std::size_t(m[0]) * 4, m[1]);
+#endif
             OwnMesh(b, key, m.data() + 2, m[0], m.data() + 2 + std::size_t(m[0]) * 4, m[1]);
         }
         g_meshes.insert(key);
@@ -4548,8 +4607,10 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         if (!bridge.gpu) return false;
         device = bridge.gpu.get();
     }
+#if !PS2HOST_NATIVE_ONLY
     ps2gpu::SetPipelineHints(g_pipeline_hints.data(), g_pipeline_hints.size());
     ps2gpu::SetPipelineHintsFor(WantedScale(WindowDisplay()), true, SettingOn("texture_pack", true) && TexturesThere());
+#endif
     ApplyGraphicsEnhancements();            // (MSAA's pipelines are among those the start waits for)
     // The renderer's thread named, for --frame-times' CPU of each thread (the
     // sampler's own start names it too: --sample-renderer).
@@ -4621,12 +4682,25 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
 #endif
         // Native draws (docs/NATIVE_RENDERER.md): on where the renderer draws meshes - every scripted run of both
         // Files' pictures as recorded with them; PC SETTINGS' NATIVE RENDERER, PS2HOST_NATIVE_DRAW=0 off.
+#if PS2HOST_NATIVE_ONLY
+        g_meshes_drawn = g_enhanced_drawn = true;       // (the own renderer's)
+#else
         g_meshes_drawn = bridge.renderer->DrawsMeshes();
         g_enhanced_drawn = bridge.renderer->DrawsEnhancedMeshes();
+#endif
         g_own_rooms = scene_own::Asked(scene_own::kRooms), g_own_figures = scene_own::Asked(scene_own::kFigures);
         g_own_flat = scene_own::Asked(scene_own::kFlat);
+#if PS2HOST_NATIVE_ONLY
+        g_own_rooms = g_own_figures = g_own_flat = true;
+        if (!bridge.renderer->StartScene()) {
+            if (error) *error = "the renderer could not be started";
+            return false;
+        }
+#else
         if ((g_own_rooms || g_own_figures || g_own_flat) && !bridge.renderer->StartScene()) NoOwnRenderer("it could not be started");
-        else if (g_own_rooms || g_own_figures || g_own_flat)
+        else
+#endif
+        if (g_own_rooms || g_own_figures || g_own_flat)
             std::fprintf(stderr, "[own renderer] on:%s%s%s\n", g_own_rooms ? " rooms and props" : "", g_own_figures ? " figures" : "",
                          g_own_flat ? " what is flat" : "");
         else
@@ -4837,10 +4911,14 @@ void SavePicture(const std::string& path, const std::vector<u32>& pixels, u32 wi
 void GpuReplayMesh(u64 key, const u32* words, u32 count) {
     if (!g_bridge || !g_bridge->primary || g_meshes.count(key)) return;
     if (key >> 63) {
+#if !PS2HOST_NATIVE_ONLY
         g_bridge->renderer->UploadMesh(key, words, count / 4, nullptr, 0);
+#endif
     } else {
         if (count < 2 || count < 2 + words[0] * 4 + words[1]) return;
+#if !PS2HOST_NATIVE_ONLY
         g_bridge->renderer->UploadMesh(key, words + 2, words[0], words + 2 + words[0] * 4, words[1]);
+#endif
         OwnMesh(*g_bridge, key, words + 2, words[0], words + 2 + words[0] * 4, words[1]);
     }
     g_meshes.insert(key);
@@ -5022,7 +5100,11 @@ bool ShownPicture(std::vector<u32>* pixels, u32* width, u32* height) {
 
 #endif
 
+#if PS2HOST_NATIVE_ONLY
+bool OwnFiguresDrawn() { return g_own_figures; }
+#else
 bool OwnFiguresDrawn() { return g_own_figures && !ps2gpu::SceneBroken(); }
+#endif
 
 bool RendererDraws() { return g_meshes_drawn; }
 

@@ -11,7 +11,7 @@ a graphics API is included there, nor by what uses it.
 | `gpu_shared.h` | What the sources share whatever the API: the device lost, the GPU's time and waits as counted |
 | `gpu.cpp`, `gfx_vulkan.cpp`, `gpu_internal.h` | Vulkan: the device and its ring; objects and commands; the class |
 | `gfx_d3d11.cpp`, `d3d11_gpu.cpp`, `d3d11_renderer.cpp` | Direct3D 11: the same, on the display's device |
-| `gs_renderer.cpp`, `effects.cpp` | The users: the GS's renderer and the enhancements' passes |
+| `gs_renderer.cpp`, `gs_draws.cpp`, `gs_memory.cpp`, `effects.cpp` | The users: the GS's renderer and the enhancements' passes |
 | `scene_renderer.cpp`, `ps2gpu/scene.h` | The other user: a renderer in a game's own terms (things, meshes, materials), begun; it draws into the GS renderer's picture in turn with it |
 
 ## The shape of it

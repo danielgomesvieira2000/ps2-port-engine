@@ -32,7 +32,7 @@
 namespace ps2gpu {
 
 /* Pipelines asked for at a start and those of them made (PipelineWarmProgress). */
-extern std::atomic<std::size_t> g_scene_pipelines_made, g_scene_pipelines_asked;
+extern std::atomic<std::size_t> g_scene_pipelines_made, g_scene_pipelines_asked, g_scene_pipelines_done;     // (waited for: made, asked; and all that were made)
 
 class SceneRenderer {
 public:

@@ -12,6 +12,8 @@ The ordinary build has both ways and stays the one to test with: its recorded ru
 | The vector units and what feeds them | `vu`, `vu_native`, `vif`, the translated microprograms | draws of the port's own (`scene_2d.h`, `scene_own.h`) |
 | The graphics chip: packets, its memory, drawing by the processor | `gs`, `gs_draw`, `gs_blend`, the packet half of `gs_thread` | `gs_state.cpp`: the state that native draws carry, and which picture is shown |
 
+| The renderer's way of drawing by the chip's rules, and the chip's memory on the GPU | `gpu/src/gs_draws.cpp`, `gpu/src/gs_memory.cpp`, their shaders and pipelines | the own renderer (`scene_renderer.cpp`), which draws all there is |
+
 ## Sound
 
 - In native play nothing is written to the SPU2's registers and nothing read back, so there is no store of them either:
@@ -27,6 +29,12 @@ The ordinary build has both ways and stays the one to test with: its recorded ru
 - `gs::Gs` is a small class here: native draws in (`Native`), the picture shown out (`Picture`, `Displayed`). There are
   no 4 MB of local memory: the renderer's images are all there is (`gpu_bridge.cpp`, the short `Use` and `Drew`). A new
   image is empty; a change of resolution starts them all anew.
+- The renderer's class is in three files (`gpu/src/gs_renderer_class.h`): pictures, passes, textures and effects
+  (`gs_renderer.cpp`), and the two left out here. Of `GsRenderer`'s calls those that only they answer are not there
+  either, so what asks for one does not compile. A first start prepares the own renderer's pipelines alone.
+- What the own renderer does not take is not drawn: `a draw the own renderer does not take, left out` in the log, with
+  its state. A pipeline of its that cannot be made: what it would draw is missing, the rest is there. One that cannot
+  start: no renderer.
 - A draw whose texture is not an image the port gave is not drawn. The log says so once ("a draw without an image").
 - `scene::DirectWords` and `OwnWords` draw what carries a number of the port's and leave out the rest, said once.
 - DMA: a transfer to VIF1 or the GIF is the port's (`SetDmaTaker`) or nobody's. One that nobody takes is followed to its

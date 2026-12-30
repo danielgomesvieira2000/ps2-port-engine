@@ -61,14 +61,14 @@ layout(push_constant) uniform Params {
     uint scale;         // a target drawn larger (the internal resolution): its pixels to a GS texel
     uint blend_ops;     // bits 0-7, SHADER_BLEND: ALPHA's A, B, C, D, two bits each; 8-15: Snap's scale;
                         // 16: a 16-bit target (five bits a channel stored); 17-18: its blend made
-                        // by the blender (gs_renderer.cpp's Blender16): 1 S written, 2 added, 3 taken away;
+                        // by the blender (gs_draws.cpp's Blender16): 1 S written, 2 added, 3 taken away;
                         // 19 the paint's Fresnel term; 20 modern filtering, 22-24 log2 of its most taps;
                         // 21 a soft particle; 25-26 the player's filter (1 nearest, 2 bilinear,
                         // 3 trilinear or anisotropic: a replacement's too)
     uint soft;          // a soft particle's distance, in quarters of a unit (0: Burnout 3's, in metres)
 } p;
 
-// What a draw may use, from its parameters (gs_renderer.cpp's Features): a
+// What a draw may use, from its parameters (gs_draws.cpp's Features): a
 // pipeline made for a kind of draw leaves out the rest - the same results,
 // the work and registers of what it never does gone (an integrated GPU's
 // time at 2x was this shader's: the whole of it, everything a draw might
@@ -155,7 +155,7 @@ vec4 Texel(int u, int v) {
 
 // A texel of mipmap level n (n > 0: a texture from memory, never a target):
 // TW-n by TH-n, below the levels before it at the image's left edge
-// (gs_renderer.cpp's TextureFromMemory), a region's bounds shifted as its
+// (gs_memory.cpp's TextureFromMemory), a region's bounds shifted as its
 // coordinates are.
 vec4 Texel(int u, int v, int n) {
     if (n == 0) return Texel(u, v);
@@ -287,7 +287,7 @@ vec4 ReplacedSample(vec2 r, vec2 dx, vec2 dy) {
     const int last = int((p.tex_format >> 9) & 7u);
     const uint forced = (p.blend_ops >> 25) & 3u;
     const float lx = length(dx), ly = length(dy);
-    // REPEAT or CLAMP: the GPU's sampler filters it (gs_renderer.cpp's
+    // REPEAT or CLAMP: the GPU's sampler filters it (gs_draws.cpp's
     // ReplacementSampler: linear in and between levels, the player's
     // anisotropy) - one sample, where the levels by hand were 4 to 8 texels
     // (and anisotropy's taps each); the region modes by hand still.
@@ -343,7 +343,7 @@ vec4 ReplacedSample(vec2 r, vec2 dx, vec2 dy) {
    the level the footprint's as it is - finer would shimmer, nothing to
    calm it). */
 // Level n bilinear at uv (level 0's texels) for SampleModern, by the GPU's
-// sampler (binding 0 linear for it: gs_renderer.cpp's Flush) - one fetch,
+// sampler (binding 0 linear for it: gs_draws.cpp's Flush) - one fetch,
 // where Sample's GS-exact sixteenths are a gather and their arithmetic: the
 // difference was MODERN's cost (a 3x explosion 7.35 ms a picture against
 // 6.8 as the game filters; 6.9 so). The level's texels only, never its
@@ -578,7 +578,7 @@ void main() {
         vec2 uv = coordinate.xy / coordinate.z * vec2(TextureSize());
         // A sprite on a target drawn larger: sampled as finely as the target
         // is drawn, within the coordinates the GS reads at its first and last
-        // pixels (gs_renderer.cpp's DrawTriangles: further, where it meets
+        // pixels (gs_draws.cpp's DrawTriangles: further, where it meets
         // another), and - REPEAT, the sprite within one copy of the texture -
         // not wrapping round to its far side (a tile's edge: seams).
         const uint snap = (p.blend_ops >> 8) & 255u;
@@ -758,7 +758,7 @@ void main() {
     colour = c / 255.0;
 #ifdef SHADER_BLEND
     // What FBMSK keeps, from the target (a channel masked in part, on a GPU
-    // without logic ops: gs_renderer.cpp's MaskedInShader). Nothing where no
+    // without logic ops: gs_draws.cpp's MaskedInShader). Nothing where no
     // channel is: a channel kept whole isn't written, one written whole keeps
     // no bit.
     if (p.logic == 0u && p.keep != 0u)

@@ -8,11 +8,13 @@ layout(location = 1) in vec4 colour;
 layout(location = 2) in vec3 uvq;           // (divided by its third at each pixel)
 layout(location = 3) in vec4 kept_in;       // the least and most of them it reads
 layout(location = 4) in uint draw_in;
+layout(location = 5) in vec4 fog_in;        // the fog's colour, and how much of its own is left
 
 layout(location = 0) out vec4 shade;
 layout(location = 1) noperspective out vec3 coordinate;
 layout(location = 2) flat out vec4 kept;
 layout(location = 3) flat out uint draw;
+layout(location = 4) noperspective out vec4 fog;
 
 void main() {
     // (a pixel is the game's at its corner, the GPU's at its middle)
@@ -21,4 +23,5 @@ void main() {
     coordinate = uvq;
     kept = kept_in;
     draw = draw_in;
+    fog = fog_in;
 }
