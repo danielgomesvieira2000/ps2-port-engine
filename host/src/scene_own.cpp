@@ -389,13 +389,22 @@ Declined DrawOf(const GsDrawState& s, const float* header, const MeshFacts& mesh
     // How far beyond the picture it is drawn: the guard band's x is so many of the picture's and so many w. (Seen in the
     // fog, which is mixed flat between the corners there are: where a triangle is cut counts.)
     for (int l = 0; l < 2; ++l) {
-        double xx = 0, xw = 0, vv = 0, gx = 0, gw = 0, gg = 0;
-        for (int c = 0; c < 4; ++c) {
-            const double x = t.to_picture[c][l], w = t.to_picture[c][3], g = row(7 + c)[l];
-            xx += x * x, xw += x * w, vv += w * w, gx += g * x, gw += g * w, gg += g * g;
-        }
-        const double d = xx * vv - xw * xw, m = d != 0 ? (gx * vv - gw * xw) / d : 0, n = d != 0 ? (gw * xx - gx * xw) / d : 0;
-        if (m == 0 || !(gg - m * gx - n * gw <= 1e-4 * gg)) return Away(row(3), row(7));
+        double m = 0, n = 0;
+        // (from the picture's edge; and where that says nothing - a thing shrunk nearly away, whose places differ in their
+        // last digits only - from the thing's own middle)
+        const auto edges = [&](double middle) {
+            double xx = 0, xw = 0, vv = 0, gx = 0, gw = 0, gg = 0;
+            for (int c = 0; c < 4; ++c) {
+                const double w = t.to_picture[c][3], x = t.to_picture[c][l] - middle * w, g = row(7 + c)[l];
+                xx += x * x, xw += x * w, vv += w * w, gx += g * x, gw += g * w, gg += g * g;
+            }
+            const double d = xx * vv - xw * xw;
+            m = d != 0 ? (gx * vv - gw * xw) / d : 0, n = d != 0 ? (gw * xx - gx * xw) / d : 0;
+            if (m == 0 || !(gg - m * gx - n * gw <= 1e-4 * gg)) return false;
+            n -= m * middle;
+            return true;
+        };
+        if (!edges(0) && !(t.to_picture[3][3] != 0 && edges(double(t.to_picture[3][l]) / t.to_picture[3][3]))) return Away(row(3), row(7));
         const double one = (-1 - n) / m, other = (1 - n) / m;
         t.bounds[l] = float(std::min(one, other)), t.bounds[2 + l] = float(std::max(one, other));
     }
