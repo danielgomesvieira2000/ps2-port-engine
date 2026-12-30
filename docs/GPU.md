@@ -341,3 +341,14 @@ environment):
 
 Burnout 3's use of all this: games/burnout3/port/graphics.cpp, FINDINGS
 "Modern graphics".
+
+## Forcing a failure
+
+What happens when something cannot be made is tried with switches, on any PC:
+
+| Switch | |
+|---|---|
+| `PS2HOST_NO_MEMORY=WHAT:TIMES[,...]` | that thing cannot be made so many times: `picture`, `paced`, `submit`, `paced-submit`, `anti-aliasing`, `smaa`, `labels`, `motion`, `lamps` |
+| `PS2HOST_EFFECT_IMAGES_NONE=N` | the first N images of the effects cannot be made |
+| `PS2HOST_SURFACE_LOST=N` | the window's surface is lost every N pictures (Vulkan) |
+| `PS2HOST_REPLACEMENT_BUDGET_MB=N` | the memory for texture packs' images |
