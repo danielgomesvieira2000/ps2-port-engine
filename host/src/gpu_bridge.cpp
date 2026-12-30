@@ -3723,8 +3723,9 @@ bool OnNative(const gs::Gs::NativeCall& given) {
     gs::Gs::NativeCall call = given;
     scene::Material material;
     bool own_material = false;
-    if ((call.words[0] & scene::kPayloadMaterial) && !(call.words[0] & 0x200) &&
-        call.count >= ((call.words[0] & scene::kPayloadTriangles) ? scene::kTrianglesHead : kNativeHead) + scene::kMaterialWords) {
+    // (a figure of few bones is shorter than any room's mesh)
+    const u32 head = (call.words[0] & scene::kPayloadTriangles) ? scene::kTrianglesHead : (call.words[0] & 0x100) ? 7 : kNativeHead;
+    if ((call.words[0] & scene::kPayloadMaterial) && !(call.words[0] & 0x200) && call.count >= head + scene::kMaterialWords) {
         call.count -= scene::kMaterialWords;
         std::memcpy(&material, call.words + call.count, sizeof material);
 #if !PS2HOST_NATIVE_ONLY
