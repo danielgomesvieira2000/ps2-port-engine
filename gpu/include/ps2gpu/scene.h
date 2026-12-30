@@ -196,7 +196,8 @@ struct RoomLight {
     }
     float Seen(const Lamp& lamp, const float place[3]) const;
 };
-/* Known from now on (GsEffectId::kLamps names it); the last some hundred are kept. Any thread. */
+/* Known from now on (GsEffectId::kLamps names it): each room's last one stays, and those
+   before it that the drawing may not have come to yet. Any thread. */
 void PutRoomLight(std::shared_ptr<const RoomLight> light);
 std::shared_ptr<const RoomLight> FindRoomLight(std::uint32_t number);
 

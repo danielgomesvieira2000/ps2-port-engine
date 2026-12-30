@@ -175,7 +175,10 @@ private:
     float lamps_camera_[4][3] = {};             // across, up, behind; where the world's middle is
     gfx::Buffer lights_ = nullptr;              // the maps, a slot after the other (or a few bytes, as long as there is none)
     bool lights_whole_ = false, lights_ready_ = false;
-    std::uint64_t lights_held_[scene::RoomLight::kSlots] = {};
+    struct HeldLight {
+        std::uint64_t number = 0;
+        std::shared_ptr<const std::vector<std::uint32_t>> texels;
+    } lights_held_[scene::RoomLight::kSlots];   // what is there of each
     bool keep_casters_ = false;
     Casters casters_;
     void Hold(std::uint64_t key, const void* vertices, std::size_t count, std::size_t stride, const std::uint32_t* indices,
