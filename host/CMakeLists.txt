@@ -31,6 +31,7 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/fiber.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/platform.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/system.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/high_fps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/world_scale.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/display_list.cpp

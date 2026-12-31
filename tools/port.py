@@ -264,6 +264,97 @@ def generate(game) -> str:
     return out
 
 
+def replaced_functions(generated: str) -> dict:
+    """{overlay or "": addresses} of the functions the port installs in readable form in place of the
+    translated one: decomp.py --emit's list."""
+    path = os.path.join(generated, "decomp_verified.cpp")
+    found = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            for m in re.finditer(r'\{(nullptr|"([^"]*)"), 0x([0-9A-F]{8})u\}', handle.read()):
+                found.setdefault(m.group(2) or "", set()).add(int(m.group(3), 16))
+    return found
+
+
+def without_functions(text: str, gone: set) -> str:
+    """A translated source without the functions at the addresses `gone`."""
+    kept, inside = [], False
+    for line in text.split("\n"):
+        begins = _FUNCTION.match(line)
+        if begins:
+            inside = int(begins.group(1), 16) in gone
+            if inside:
+                while kept and not kept[-1].startswith("}") and (kept[-1] == "" or kept[-1].startswith(("/*", " *"))):
+                    kept.pop()              # what is said of it goes too
+                kept.append("")
+        if not inside:
+            kept.append(line)
+        elif line == "}":
+            inside = False
+    return "\n".join(kept)
+
+
+def without_replaced(game, generated: str) -> tuple:
+    """For a build that never runs the translated form of a function the port replaces: the generated
+    folder and the translated sources again, those functions left out of both, their places in the
+    dispatch tables empty. Returns (generated folder, translated folder)."""
+    gone = replaced_functions(generated)
+    out = os.path.join(os.path.dirname(generated), "generated_native")
+    lifted_out = os.path.join(out, "lifted")
+    os.makedirs(lifted_out, exist_ok=True)
+    wanted, left_out = set(), 0
+
+    def put(folder, name, text):
+        wanted.add(os.path.join(folder, name))
+        _write_if_changed(os.path.join(folder, name), text)
+
+    lifted = game.path(os.path.join(os.path.dirname(game.generated), "lifted"))
+    for name in sorted(os.listdir(lifted)):
+        if name.endswith(".cpp"):
+            with open(os.path.join(lifted, name), encoding="utf-8") as handle:
+                put(lifted_out, name, without_functions(handle.read(), gone.get("", set())))
+    spaces = {}
+    for relative in game.overlays:
+        directory = game_config.load(game.path(relative)).directory
+        spaces[overlay.namespace(directory)] = gone.get(os.path.basename(os.path.normpath(directory)), set())
+    for name in sorted(os.listdir(generated)):
+        path = os.path.join(generated, name)
+        if not os.path.isfile(path):
+            # A folder of the port's own (what its build makes there it makes again).
+            for inner in sorted(os.listdir(path)):
+                if os.path.isfile(os.path.join(path, inner)):
+                    os.makedirs(os.path.join(out, name), exist_ok=True)
+                    with open(os.path.join(path, inner), encoding="utf-8") as handle:
+                        put(os.path.join(out, name), inner, handle.read())
+            continue
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        if name in ("dispatch.cpp", "dispatch_overlays.cpp"):
+            def entry(m):
+                nonlocal left_out
+                space = m.group(2)
+                if int(m.group(1), 16) not in (gone.get("", set()) if space is None else spaces.get(space[:-2], set())):
+                    return m.group(0)
+                left_out += 1
+                return "{0x%su, nullptr," % m.group(1)
+            text = re.sub(r"\{0x([0-9A-F]{8})u, (\w+::)?F_[0-9A-F]{8},", entry, text)
+        elif name.startswith("overlay_"):
+            space = next((s for s in sorted(spaces, key=len, reverse=True) if name.startswith(s + "_")), None)
+            include = re.search(r'^namespace \w+ \{\n#include "([^"]+)"\n\}', text, re.M)
+            if include:
+                with open(os.path.join(generated, include.group(1)), encoding="utf-8") as handle:
+                    body = without_functions(handle.read(), spaces.get(space, set()))
+                text = text.replace('#include "%s"' % include.group(1), body)
+        put(out, name, text)
+    for folder in (out, lifted_out):
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and path not in wanted:
+                os.remove(path)
+    print("native only: %d translated functions left out, the port has their readable form" % left_out)
+    return os.path.abspath(out), os.path.abspath(lifted_out)
+
+
 def vu_manifest_path(game) -> str:
     """Where runs record the microprograms they start (--vu-record): game-derived, in build/."""
     return game.path(os.path.join(game.build, "vu_programs.txt"))
@@ -382,6 +473,9 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "", native_only: 
     (PS2HOST_NATIVE_ONLY, docs/NATIVE_ONLY.md), in cmake-native - its sse4
     build in cmake-sse4-native, copied beside it."""
     source = game.path("port")
+    translated = ""
+    if native_only and _game_json(game).get("native_only_without_replaced"):
+        generated, translated = without_replaced(game, generated)
     folder = "cmake-pgo-generate" if pgo == "generate" else "cmake-sse4" if sse4 else "cmake"
     if native_only:
         folder += "-native"
@@ -409,9 +503,9 @@ def build(game, generated: str, sse4: bool = False, pgo: str = "", native_only: 
     with open(script, "w", encoding="utf-8") as handle:
         handle.write('@echo off\ncall "%s" >nul\n' % cppcheck.find_vcvars())
         handle.write('"%s" -S "%s" -B "%s" -G Ninja -DCMAKE_BUILD_TYPE=Release '
-                     '-DCMAKE_MAKE_PROGRAM="%s" -DPS2_GENERATED_DIR="%s" -DPS2HOST_AVX2=%s "-DPS2HOST_PGO=%s"'
+                     '-DCMAKE_MAKE_PROGRAM="%s" -DPS2_GENERATED_DIR="%s" "-DPS2_TRANSLATED_DIR=%s" -DPS2HOST_AVX2=%s "-DPS2HOST_PGO=%s"'
                      ' -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d -DPS2HOST_NATIVE_ONLY=%s%s >nul || exit /b 1\n'
-                     % (cmake, source, binary, ninja, generated.replace("\\", "/"), "OFF" if sse4 else "ON",
+                     % (cmake, source, binary, ninja, generated.replace("\\", "/"), translated.replace("\\", "/"), "OFF" if sse4 else "ON",
                         profile, lto, _build_jobs(), "ON" if native_only else "OFF", compilers))
         handle.write('"%s" --build "%s" -j %d || exit /b 1\n' % (cmake, binary, _build_jobs()))
     result = subprocess.run(["cmd", "/c", script], capture_output=True, text=True)
