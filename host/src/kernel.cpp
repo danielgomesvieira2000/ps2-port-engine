@@ -147,7 +147,7 @@ void KernelSyscall(lifted::Context& c) {
             const u32 stack = Arg(c, 1), size = Arg(c, 2);
             // A stack of -1 means "at the top of RAM"; the thread's stack pointer
             // is the top of its stack, less the kernel's argument area.
-            const u32 base = stack == 0xFFFFFFFFu ? kRdramSize - size : stack;
+            const u32 base = stack == 0xFFFFFFFFu ? kConsoleRamSize - size : stack;
             k.stack_base = base;
             Return(c, base + size - 0x2A0);
             return;

@@ -22,8 +22,10 @@
 #define PS2HOST_MEMORY_H
 
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "ps2rt/generated.h"
@@ -31,7 +33,8 @@
 
 namespace ps2host {
 
-constexpr u32 kRdramSize = 32u << 20;
+constexpr u32 kRdramSize = generated::kRamSize;         /* (a port may have more than the console's: generated.h) */
+constexpr u32 kConsoleRamSize = 32u << 20;              /* where the system puts the first stack and ends the heap */
 constexpr u32 kScratchpadBase = 0x70000000u, kScratchpadSize = 16u << 10;
 constexpr u32 kEeRegisterBase = 0x10000000u, kEeRegisterSize = 64u << 10;
 constexpr u32 kVuMemoryBase = 0x11000000u, kVuMemorySize = 64u << 10;
@@ -84,7 +87,7 @@ public:
     u8* rdram() { return ram_; }
     u8* scratchpad() { return scratch_; }
 
-    /* Another 32 MB and another scratchpad in the place of the ones in use, the
+    /* Another main RAM (kRdramSize) and another scratchpad in the place of the ones in use, the
        caller's own (a port that holds several states of its game: two rooms at
        once), generated::ram_base and scratchpad_base with them; null: the first
        again. On the game's thread, with nothing under way that reads them. */
@@ -123,7 +126,9 @@ public:
     std::map<u32, u64> RegisterCounts(bool written) const;
 
 private:
-    std::vector<u8> rdram_, scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_, port_data_;
+    struct Freed { void operator()(u8* p) const { std::free(p); } };
+    std::unique_ptr<u8, Freed> rdram_;      /* (calloc's: what no one touches costs no memory) */
+    std::vector<u8> scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_, port_data_;
     u8* windows_[generated::kPortWindows] = {};     /* the port's own; generated::port_windows, but there while no access is guarded */
     std::vector<u64> in_windows_;           /* a bit a byte of them that is in use, for the guard; empty: not guarded */
     u8* ram_;                               /* main RAM and the scratchpad in use: rdram_ and scratchpad_, or UseRam's */

@@ -846,7 +846,7 @@ void Report(const Options& options, const std::string& outcome) {
     iop_census::Report();
     if (!options.dump_ram.empty()) {
         if (std::FILE* f = std::fopen(options.dump_ram.c_str(), "wb")) {
-            std::fwrite(GuestMemory().whole(), 1, 32u << 20, f);
+            std::fwrite(GuestMemory().whole(), 1, kRdramSize, f);
             std::fclose(f);
             std::printf("EE RAM written to %s\n", options.dump_ram.c_str());
         }
@@ -956,7 +956,7 @@ public:
                 // PS2HOST_STUCK_RAM=file: EE RAM as it stands, to look into.
                 if (const char* path = std::getenv("PS2HOST_STUCK_RAM")) {
                     if (std::FILE* f = std::fopen(path, "wb")) {
-                        std::fwrite(GuestMemory().Translate(0, 32u << 20), 1, 32u << 20, f);
+                        std::fwrite(GuestMemory().Translate(0, kRdramSize), 1, kRdramSize, f);
                         std::fclose(f);
                         std::fprintf(stderr, "EE RAM written to %s\n", path);
                     }
@@ -1131,7 +1131,7 @@ int Run(const Options& options) {
         const u32 entry = options.elf_path.empty() ? LoadBootElf() : LoadElf(options.elf_path);
         // The kernel enters a program with a stack at the top of RAM; the program's
         // own start-up code then asks for its real one (SetupThread).
-        c.r[29] = kRdramSize - 0x10;
+        c.r[29] = kConsoleRamSize - 0x10;
         c.r[31] = 0;
         std::fprintf(stderr, "[host] entry %s\n", Describe(entry).c_str());
         RunThreads(c, entry, options.loop_budget);

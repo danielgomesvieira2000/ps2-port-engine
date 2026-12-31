@@ -46,6 +46,12 @@ namespace generated {
  * port's functions above. `ram_watched` sends writes through them too, for a
  * port watching addresses.
  */
+/* How much main RAM there is: the console's 32 MB, unless a port is compiled with more (up to 128 MB, where its windows begin), for what its
+   game loads. The game's own addresses stay as they are. */
+#ifndef PS2RT_RAM_SIZE
+#define PS2RT_RAM_SIZE 0x02000000u
+#endif
+constexpr u32 kRamSize = PS2RT_RAM_SIZE;
 extern u8* ram_base;
 extern bool ram_watched;
 /* The scratchpad's 16 KB at 0x70000000, given the same way (or null). */
@@ -75,14 +81,14 @@ PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size) {
     }
     if (!ram_base || (window != 0 && window != 2 && window != 3)) return nullptr;
     const u32 offset = address & 0x0FFFFFFFu;
-    return offset + size <= (32u << 20) ? ram_base + offset : nullptr;
+    return offset + size <= kRamSize ? ram_base + offset : nullptr;
 }
 
 /* Main RAM at 0 - nearly every access the game makes - in one comparison;
    the rest as RamPointerElsewhere has them (a fifth of the EE's time in a
    race was spent here, every load and store through all of it). */
 inline u8* RamPointer(u32 address, u32 size) {
-    if (address <= (32u << 20) - size && ram_base) return ram_base + address;
+    if (address <= kRamSize - size && ram_base) return ram_base + address;
     if (const u32 at = address - kPortWindow; at < (kPortWindows << kPortWindowBits)) {
         const u32 offset = at & ((1u << kPortWindowBits) - 1);
         u8* const shown = port_windows[at >> kPortWindowBits];

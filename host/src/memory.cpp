@@ -35,15 +35,15 @@ int HookIndex(u32 address) {
 constexpr u32 kWindowSize = 1u << generated::kPortWindowBits, kWindowsSize = generated::kPortWindows * kWindowSize;
 
 Memory::Memory()
-    : rdram_(kRdramSize), scratchpad_(kScratchpadSize), ee_registers_(kEeRegisterSize),
+    : rdram_(static_cast<u8*>(std::calloc(kRdramSize, 1))), scratchpad_(kScratchpadSize), ee_registers_(kEeRegisterSize),
       vu_memory_(kVuMemorySize), gs_registers_(kGsRegisterSize), iop_ram_(kIopRamSize),
-      bios_(kBiosSize), ram_(rdram_.data()), scratch_(scratchpad_.data()),
+      bios_(kBiosSize), ram_(rdram_.get()), scratch_(scratchpad_.data()),
       read_hooks_(kEeWords + kGsWords), write_hooks_(kEeWords + kGsWords),
       read_counts_(kEeWords + kGsWords), write_counts_(kEeWords + kGsWords) {}
 
 void Memory::UseRam(u8* rdram, u8* scratchpad) {
     if (put_) put_();
-    ram_ = rdram ? rdram : rdram_.data();
+    ram_ = rdram ? rdram : rdram_.get();
     scratch_ = scratchpad ? scratchpad : scratchpad_.data();
     if (guarded_.empty()) generated::ram_base = ram_;
     generated::scratchpad_base = scratch_;
