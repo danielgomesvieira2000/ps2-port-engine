@@ -63,6 +63,15 @@ extern u8* scratchpad_base;
  */
 constexpr u32 kPortWindow = 0x08000000u, kPortWindowBits = 23, kPortWindows = 2;
 extern u8* port_windows[kPortWindows];
+/*
+ * And objects of a port's own, each in memory of its own, at addresses from 0x0A000000 to 0x0FFFFFFF - where a console has nothing, and which come
+ * whole through the 28 bits a packet has for an address: what a port keeps as a thing of its own while code still reaches it by an address.
+ * `port_objects` finds the `size` bytes at an address, null when they are not all in one object; `write`: they may be written (a port that shares
+ * one between several states makes the writer's own then).
+ */
+constexpr u32 kPortObjects = 0x0A000000u, kPortObjectsEnd = 0x10000000u;
+inline u8* (*port_objects)(u32 address, u32 size, bool write) = nullptr;
+constexpr bool InPortObjects(u32 address) { return address - kPortObjects < kPortObjectsEnd - kPortObjects; }
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define PS2RT_NOINLINE __declspec(noinline)
@@ -72,7 +81,7 @@ extern u8* port_windows[kPortWindows];
 
 /* Every address but main RAM's own: the kernel segments' and uncached
    mirrors, the scratchpad, an access running off the end. */
-PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size) {
+PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size, bool write = true) {
     if (address - 0x80000000u < 0x40000000u) address &= 0x1FFFFFFFu;
     const u32 window = address >> 28;
     if (window == 7) {
@@ -81,27 +90,29 @@ PS2RT_NOINLINE inline u8* RamPointerElsewhere(u32 address, u32 size) {
     }
     if (!ram_base || (window != 0 && window != 2 && window != 3)) return nullptr;
     const u32 offset = address & 0x0FFFFFFFu;
+    if (InPortObjects(offset)) return port_objects ? port_objects(offset, size, write) : nullptr;
     return offset + size <= kRamSize ? ram_base + offset : nullptr;
 }
 
 /* Main RAM at 0 - nearly every access the game makes - in one comparison;
    the rest as RamPointerElsewhere has them (a fifth of the EE's time in a
    race was spent here, every load and store through all of it). */
-inline u8* RamPointer(u32 address, u32 size) {
+inline u8* RamPointer(u32 address, u32 size, bool write = true) {
     if (address <= kRamSize - size && ram_base) return ram_base + address;
     if (const u32 at = address - kPortWindow; at < (kPortWindows << kPortWindowBits)) {
         const u32 offset = at & ((1u << kPortWindowBits) - 1);
         u8* const shown = port_windows[at >> kPortWindowBits];
         return shown && offset + size <= (1u << kPortWindowBits) ? shown + offset : nullptr;
     }
+    if (InPortObjects(address)) return port_objects ? port_objects(address, size, write) : nullptr;
     // The scratchpad (the game builds its packets there): one more.
     if (address - 0x70000000u <= 0x4000u - size && scratchpad_base) return scratchpad_base + (address - 0x70000000u);
-    return RamPointerElsewhere(address, size);
+    return RamPointerElsewhere(address, size, write);
 }
 
 template <typename T>
 inline bool RamLoad(u32 address, T* value) {
-    const u8* p = RamPointer(address, sizeof(T));
+    const u8* p = RamPointer(address, sizeof(T), false);
     if (!p) return false;
     std::memcpy(value, p, sizeof(T));
     return true;

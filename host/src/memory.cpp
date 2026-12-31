@@ -92,7 +92,7 @@ std::map<u32, u64> Memory::RegisterCounts(bool written) const {
     return seen;
 }
 
-u8* Memory::Translate(u32 address, u32 size) {
+u8* Memory::Translate(u32 address, u32 size, bool write) {
     // kseg0 (0x80000000) and kseg1 (0xA0000000) see the whole low 512 MB of the
     // physical address space - RDRAM and the device registers alike.
     address = Physical(address);
@@ -106,6 +106,7 @@ u8* Memory::Translate(u32 address, u32 size) {
                 if (!guarded_.empty()) Guarded(offset, size);
                 return ram_ + offset;
             }
+            if (generated::InPortObjects(offset)) return generated::port_objects ? generated::port_objects(offset, size, write) : nullptr;
             if (const u32 at = address - generated::kPortWindow; at < kWindowsSize) {
                 const u32 inside = at & (kWindowSize - 1);
                 u8* const shown = windows_[at / kWindowSize];
@@ -166,7 +167,7 @@ u64 Memory::Read(u32 address, u32 size) {
 #else
     if (Vif1Busy() && Vif1Sees(address, false)) JoinVif1("read", address);
 #endif
-    u8* bytes = Translate(address, size);
+    u8* bytes = Translate(address, size, false);
     if (!bytes) throw MemoryFault{address, false};
     u64 value = 0;
     std::memcpy(&value, bytes, size);        // the EE and the host are both little-endian
@@ -227,9 +228,9 @@ void Memory::Write(u32 address, u64 value, u32 size) {
 }
 
 namespace {
-/* Main RAM, the IOP's and the scratchpad: no hooks, no programs in them. */
+/* Main RAM, the IOP's, the scratchpad and a port's own objects: no hooks, no programs in them. */
 bool Plain(u32 physical) {
-    return physical < kRdramSize || (physical >= kIopRamBase && physical - kIopRamBase < kIopRamSize) ||
+    return physical < kRdramSize || generated::InPortObjects(physical) || (physical >= kIopRamBase && physical - kIopRamBase < kIopRamSize) ||
            (physical >= kScratchpadBase && physical - kScratchpadBase < kScratchpadSize);
 }
 }  // namespace
@@ -237,7 +238,7 @@ bool Plain(u32 physical) {
 void Memory::ReadBytes(u32 address, u8* bytes, std::size_t count) {
     if (!count) return;
     if (Plain(Physical(address)) && count <= 0xFFFFFFFFu)
-        if (const u8* from = Translate(address, u32(count))) {
+        if (const u8* from = Translate(address, u32(count), false)) {
             std::memcpy(bytes, from, count);
             return;
         }

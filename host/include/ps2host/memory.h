@@ -65,7 +65,7 @@ public:
     void MapPortData() { port_data_.resize(kPortDataSize); }
 
     /* Where `size` bytes at `address` live, or null if they span no memory. */
-    u8* Translate(u32 address, u32 size);
+    u8* Translate(u32 address, u32 size, bool write = true);      /* (`write` matters to a port's own objects alone: generated.h) */
 
     u64 Read(u32 address, u32 size);
     void Write(u32 address, u64 value, u32 size);
