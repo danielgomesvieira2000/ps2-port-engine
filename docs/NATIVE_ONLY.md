@@ -14,6 +14,16 @@ The ordinary build has both ways and stays the one to test with: its recorded ru
 
 | The renderer's way of drawing by the chip's rules, and the chip's memory on the GPU | `gpu/src/gs_draws.cpp`, `gpu/src/gs_memory.cpp`, their shaders and pipelines | the own renderer (`scene_renderer.cpp`), which draws all there is |
 
+## The translated code
+
+A port that has functions in readable form (`decomp.py`) installs them over the translated ones, and the translated form of
+those never runs again. With `"native_only_without_replaced": true` in `game.json` this build leaves them out: `port.py`
+writes the generated folder and the translated sources a second time (`build/port/generated_native`), without the functions
+of `decomp_verified.cpp`; their places in the dispatch tables are empty until the port installs its own. What the port
+installs must be the whole list, so there is no way back in such a build (a switch that asks for the translated form ends
+the program and says so). The port's CMakeLists takes the translated sources from `PS2_TRANSLATED_DIR` when it is set. A
+function of the port's that calls a translated one directly (`F_...`) which is left out does not link.
+
 ## Sound
 
 - In native play nothing is written to the SPU2's registers and nothing read back, so there is no store of them either:
