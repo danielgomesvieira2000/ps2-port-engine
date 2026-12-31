@@ -321,10 +321,11 @@ void Count(Kind kind, const u32* packet = nullptr, u32 size = 0) {
 u32 MaterialNumber(const Material& material, bool late) {
     static std::mutex lock;
     static std::unordered_map<std::string, u32> known;
-    std::string key(reinterpret_cast<const char*>(&material), sizeof material);
-    key += late ? '1' : '0';
+    static std::string key;                     // (kept: no room of its own for each question)
     std::lock_guard<std::mutex> hold(lock);
-    auto [it, fresh] = known.try_emplace(std::move(key), 0);
+    key.assign(reinterpret_cast<const char*>(&material), sizeof material);
+    key += late ? '1' : '0';
+    auto [it, fresh] = known.try_emplace(key, 0);
     if (!fresh) return it->second;
     if (g_count.load(std::memory_order_relaxed) >= 65535) return 0;
     const u32 number = g_count.fetch_add(1, std::memory_order_acq_rel) + 1;
