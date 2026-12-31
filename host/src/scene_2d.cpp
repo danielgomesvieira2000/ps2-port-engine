@@ -512,6 +512,7 @@ std::uint32_t FrameSetUpNumber(const FrameSetUp& s) {
     g_setups[++next & 1023] = s;
     return next & 1023;
 }
+void SetUpPayloads(const FrameSetUp& s, std::vector<u32>* state, std::vector<u32>* clear) { StateOf(s, state, clear); }
 bool FrameNative() { return g_frame_native.load(std::memory_order_relaxed); }
 bool FrameChecked() { return g_frame_check.load(std::memory_order_relaxed); }
 void SetFrameNative(bool native, bool check) { g_frame_native = native, g_frame_check = check; }

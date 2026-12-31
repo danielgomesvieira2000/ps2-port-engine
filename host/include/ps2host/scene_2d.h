@@ -147,6 +147,9 @@ struct FrameSetUp {
 constexpr std::uint64_t kFrameMagic = 0x2A9F;
 /* A number for it, good for the next 1,023. The EE's thread. */
 std::uint32_t FrameSetUpNumber(const FrameSetUp& s);
+/* What it says, for a port that puts it into its own list with no packet: the state (a kPayloadRegisters payload) and the start's
+   clear before it (a pass's; empty: no start). */
+void SetUpPayloads(const FrameSetUp& s, std::vector<std::uint32_t>* state, std::vector<std::uint32_t>* clear);
 /* PS2HOST_FRAME_NATIVE=1 and PS2HOST_FRAME_CHECK=1 (the packets and the
    registers used as ever, and the set-ups compared with them). */
 bool FrameNative();
