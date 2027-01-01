@@ -61,7 +61,7 @@ extern u8* scratchpad_base;
  * code still reaches by addresses. `port_windows[i]` is the memory window i shows now (null: none). A port that changes what is in play - whose
  * turn it is, of several players - sets the pointer; the addresses stay.
  */
-constexpr u32 kPortWindow = 0x08000000u, kPortWindowBits = 23, kPortWindows = 2;
+constexpr u32 kPortWindow = 0x08000000u, kPortWindowBits = 23, kPortWindows = 4;
 extern u8* port_windows[kPortWindows];
 /*
  * And objects of a port's own, each in memory of its own, at addresses from 0x0A000000 to 0x0FFFFFFF - where a console has nothing, and which come
