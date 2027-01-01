@@ -139,6 +139,9 @@ def build_library(game, generated: str, abi: str, t, pgo: str = "", native_only:
     if not pgo and os.path.isfile(pgo_profile(game)):
         pgo = os.path.abspath(pgo_profile(game))
     os.makedirs(binary, exist_ok=True)
+    translated = ""
+    if native_only and port._game_json(game).get("native_only_without_replaced"):
+        generated, translated = port.without_replaced(game, generated)      # (as port.py's own)
     cmake = port._visual_studio_tool("CMake", "bin", "cmake.exe") if os.name == "nt" else "cmake"
     ninja = port._visual_studio_tool("Ninja", "ninja.exe") if os.name == "nt" else "ninja"
     slash = lambda p: p.replace("\\", "/")
@@ -147,6 +150,7 @@ def build_library(game, generated: str, abi: str, t, pgo: str = "", native_only:
          "-DCMAKE_TOOLCHAIN_FILE=" + slash(os.path.join(t["ndk"], "build", "cmake", "android.toolchain.cmake")),
          "-DANDROID_ABI=" + abi, "-DANDROID_PLATFORM=android-%d" % MIN_SDK,
          "-DCMAKE_BUILD_TYPE=Release", "-DPS2_GENERATED_DIR=" + slash(generated),
+         "-DPS2_TRANSLATED_DIR=" + slash(translated),
          "-DPS2HOST_AVX2=OFF", "-DPS2_HOST_GLSLANG=" + slash(host_glslang),
          "-DPS2HOST_LTO_JOBS=%d" % port._build_jobs(), "-DPS2HOST_PGO=" + slash(pgo),
          "-DPS2HOST_NATIVE_ONLY=" + ("ON" if native_only else "OFF")])
