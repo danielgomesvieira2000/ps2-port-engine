@@ -85,7 +85,8 @@ rewriting published history is their decision.
    **Linux** (when the release has one): `python engine/tools/linux.py --game
    games/<name> build`, `... test --runs car_select` (the software GS's
    pictures as recorded on Windows), then `package.py --game games/<name>
-   --platform linux`: `build/release/<Name>-PC-<version>-linux-x64.tar.gz`,
+   --platform linux` (`--native-only` on both for a release without the
+   emulated parts): `build/release/<Name>-PC-<version>-linux-x64.tar.gz`,
    refused when it needs the C++ runtime installed or names a folder of the
    machine or the build container. It needs glibc 2.35+ (Ubuntu 22.04, Debian
    12, SteamOS); say so in the README.

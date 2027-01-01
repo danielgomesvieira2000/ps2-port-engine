@@ -91,13 +91,39 @@ def docker_up(wait_s: int = 30):
 def image():
     """The image, made (or brought up to date: Docker's cache) from tools/linux."""
     docker_up()
-    run(["docker", "build", "-q", "-t", IMAGE, os.path.join(HERE, "linux")], stdout=subprocess.DEVNULL)
+    run(["docker", "build", "-q", "-t", IMAGE, os.path.realpath(os.path.join(HERE, "linux"))], stdout=subprocess.DEVNULL)
+
+
+def links(root: str, game) -> list:
+    """The folders of the repository that are links to elsewhere (a work folder beside the main one borrows
+    its engine and its translated sources so): the container does not see through them, each is mounted."""
+    found = []
+
+    def look(folder, depth):
+        for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+            try:
+                if not os.path.isdir(entry.path):
+                    continue
+            except OSError:
+                continue
+            real = os.path.realpath(entry.path)
+            if os.path.normcase(real) != os.path.normcase(os.path.join(os.path.realpath(folder), entry.name)):
+                found.append((real, inside(root, entry.path)))
+            elif depth > 0 and entry.name not in (".git", "build"):
+                look(entry.path, depth - 1)
+
+    look(root, 0)
+    look(game.directory, 2)
+    return found
 
 
 def container(game, script: str, interactive: bool = False):
     root = root_of(game)
     target = port_target(game)
-    cmd = ["docker", "run", "--rm", "-v", root + ":/src", "-v", "ps2port_linux_%s:/build" % target, "-w", "/src"]
+    cmd = ["docker", "run", "--rm", "-v", root + ":/src"]
+    for real, mounted in links(root, game):
+        cmd += ["-v", "%s:%s:ro" % (real, mounted)]         # (read only: it is another folder's)
+    cmd += ["-v", "ps2port_linux_%s:/build" % target, "-w", "/src"]
     if interactive:
         cmd += ["-it", IMAGE, "bash"]
     else:
@@ -111,6 +137,11 @@ def port_target(game) -> str:
     return os.path.basename(os.path.normpath(game.directory))
 
 
+def programs(game) -> list:
+    """The programs that go with the game (game.json's release, "programs"), by their names here."""
+    return [os.path.splitext(name)[0] for name in (port._game_json(game).get("release") or {}).get("programs") or []]
+
+
 def build(game, jobs: int, sse4: bool = False, native_only: bool = False):
     """`sse4`: the build for processors without AVX2 (PS2HOST_AVX2=OFF),
     <target>-sse4 beside the main one - which starts it on such a processor
@@ -118,6 +149,9 @@ def build(game, jobs: int, sse4: bool = False, native_only: bool = False):
     processor and what belongs to it (PS2HOST_NATIVE_ONLY), built apart but
     put where the normal build is: the one of the two built last is there."""
     generated = port.generate(game)
+    translated = ""
+    if native_only and port._game_json(game).get("native_only_without_replaced"):
+        generated, translated = port.without_replaced(game, generated)      # (as port.py's own)
     root = root_of(game)
     target = port_target(game)
     folder = target + ("-sse4" if sse4 else "")
@@ -131,13 +165,13 @@ def build(game, jobs: int, sse4: bool = False, native_only: bool = False):
     lto = wanted == "on" or (wanted != "off" and bool(port._game_json(game).get("lto")))
     script = " && ".join([
         "cmake -S %s -B /build/%s -G Ninja -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 "
-        "-DCMAKE_BUILD_TYPE=Release -DPS2_GENERATED_DIR=%s -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d "
+        "-DCMAKE_BUILD_TYPE=Release -DPS2_GENERATED_DIR=%s '-DPS2_TRANSLATED_DIR=%s' -DPS2HOST_LTO=%s -DPS2HOST_LTO_JOBS=%d "
         "-DPS2HOST_AVX2=%s -DPS2HOST_NATIVE_ONLY=%s '-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc' > /build/configure.log"
-        % (inside(root, game.path("port")), tree, inside(root, generated), "ON" if lto else "OFF",
+        % (inside(root, game.path("port")), tree, inside(root, generated), inside(root, translated) if translated else "", "ON" if lto else "OFF",
            max(1, jobs // 2), "OFF" if sse4 else "ON", "ON" if native_only else "OFF"),
-        "cmake --build /build/%s -j %d" % (tree, jobs),
+        "cmake --build /build/%s -j %d -- -k 0" % (tree, jobs),      # (on past an error: all of them in one go)
         "cp /build/%s/%s %s/%s" % (tree, target, inside(root, out), folder),
-    ])
+    ] + ([] if sse4 else ["cp %s %s/" % (shlex.quote("/build/%s/%s" % (tree, name)), inside(root, out)) for name in programs(game)]))
     container(game, script)
     print("built %s%s" % (os.path.join(out, folder), " (ThinLTO)" if lto else ""))
 

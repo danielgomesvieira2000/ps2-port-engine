@@ -147,7 +147,8 @@ add_subdirectory(${av1_dir}/opus-1.5.2 ${CMAKE_CURRENT_BINARY_DIR}/opus EXCLUDE_
 if(MSVC)
     target_compile_options(opus PRIVATE /W0)
 else()
-    target_compile_options(opus PRIVATE -w)
+    # (its asserts name their file: without the folder it was built in, which may be a machine's own)
+    target_compile_options(opus PRIVATE -w "-ffile-prefix-map=${av1_dir}/=")
 endif()
 
 target_sources(ps2host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/webm_file.cpp)

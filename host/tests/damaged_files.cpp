@@ -344,7 +344,7 @@ void SettingsAreWholeOrAsBefore() {
     ps2host::SetSetting("resolution", "8");
     Check(Get(file) == before && ps2host::SettingsNotWritten(), "settings that cannot be written leave the file as it is");
     fs::remove(folder / "pc_settings.ini.new");
-    ps2host::SetSetting("fullscreen", "on");
+    ps2host::SetSetting("volume", "11");                             // (one that is a change on every system)
     Check(!ps2host::SettingsNotWritten() && Get(file).find("resolution=8") != std::string::npos, "they go with the next that can be");
     fs::remove(file);
     fs::remove(copy);

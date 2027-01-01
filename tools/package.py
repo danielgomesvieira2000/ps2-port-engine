@@ -205,10 +205,8 @@ def main():
     parser.add_argument("--game", required=True, help="the game's directory (with game.json)")
     parser.add_argument("--platform", default="windows", choices=("windows", "linux"))
     parser.add_argument("--native-only", action="store_true",
-                        help="windows: the builds of port.py build --native-only")
+                        help="the builds of port.py (or linux.py) build --native-only")
     args = parser.parse_args()
-    if args.native_only and args.platform != "windows":
-        fail("--native-only: the Windows package alone")
     game = os.path.abspath(args.game)
     root = os.path.normpath(os.path.join(ENGINE, ".."))
     target = os.path.basename(os.path.normpath(game))
@@ -283,9 +281,20 @@ def package_linux(game, target, title, version, release, build, cmake, root):
     for library in check_linux(exe_sse4, {os.path.expanduser("~"), root}):
         if library not in needed:
             needed.append(library)
-    text = notices(title, os.path.join(cmake, "_deps"), os.path.join(cmake, "ps2host", "third_party"))
+    programs = [os.path.join(build, "linux", os.path.splitext(name)[0]) for name in release.get("programs") or []]
+    for path in programs:
+        if not os.path.exists(path):
+            fail("no %s in %s: build it (linux.py build)" % (os.path.basename(path), os.path.dirname(path)))
+        needed += [n for n in check_linux(path, {os.path.expanduser("~"), root}) if n not in needed]
+    more = [(what, os.path.join(game, path)) for what, path in (release.get("notices") or {}).items()]
+    text = notices(title, os.path.join(cmake, "_deps"), os.path.join(cmake, "ps2host", "third_party"), more)
     with open(os.path.join(game, "port", "release", "README.txt"), encoding="utf-8") as f:
         readme = f.read().replace("{version}", version)
+    # Where Linux differs, a page of its own in front (port/release/README_LINUX.txt).
+    first = os.path.join(game, "port", "release", "README_LINUX.txt")
+    if os.path.exists(first):
+        with open(first, encoding="utf-8") as f:
+            readme = f.read().replace("{version}", version).rstrip() + "\n\n\n" + readme
     name = "%s-%s" % (release.get("name") or re.sub(r"[^A-Za-z0-9]", "", title) + "-PC", version)
     out_dir = os.path.join(build, "release")
     os.makedirs(out_dir, exist_ok=True)
@@ -303,6 +312,9 @@ def package_linux(game, target, title, version, release, build, cmake, root):
         for path, inside in ((exe, target), (exe_sse4, target + "-sse4")):
             with open(path, "rb") as f:
                 add_bytes(tar, "%s/%s" % (name, inside), f.read(), 0o755)
+        for path in programs:
+            with open(path, "rb") as f:
+                add_bytes(tar, "%s/%s" % (name, os.path.basename(path)), f.read(), 0o755)
         add_bytes(tar, "%s/README.txt" % name, readme.encode("utf-8"))
         add_bytes(tar, "%s/THIRD-PARTY-NOTICES.txt" % name, text.replace("\r\n", "\n").encode("utf-8"))
         for inside, source in (release.get("extras") or {}).items():

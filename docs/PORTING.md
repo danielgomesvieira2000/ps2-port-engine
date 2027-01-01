@@ -53,7 +53,9 @@ build beside it with the same command line, or says what is needed
 Linux the check is a `.preinit_array` function (run by the C library before
 every constructor) that hands the process to `<name>-sse4` (`execve`);
 `linux.py build --sse4` builds it, and `package.py --platform linux` ships
-both. `port.py`
+both, with the programs game.json's release names beside the game. With
+`--native-only`, `linux.py build` and `package.py` make the builds without
+the emulated parts, as `port.py` does on Windows. `port.py`
 builds with a compiler per 2.5 GB of memory: a file of compiled VU code
 takes one 2 GB and more.
 

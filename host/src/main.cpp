@@ -504,6 +504,7 @@ std::vector<std::string> PlayArguments(const char* self) {
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     const std::filesystem::path here = std::filesystem::path(exe).parent_path();
+    const std::filesystem::path& program = here;
 #else
     std::error_code error;
     const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", error);
@@ -515,13 +516,14 @@ std::vector<std::string> PlayArguments(const char* self) {
     std::string disc;
     if (!FirstStartDiscs(here, &disc)) return {};
 #else
-    const std::string disc = ChooseDisc("disc", PS2HOST_GAME_NAME, PS2HOST_GAME_EXECUTABLE, {here});
+    // (an image beside the program is found also where the player's files are elsewhere)
+    const std::string disc = ChooseDisc("disc", PS2HOST_GAME_NAME, PS2HOST_GAME_EXECUTABLE, {here, program});
     if (disc.empty()) return {};
 #endif
 #if defined(PS2HOST_SECOND_EXECUTABLE) && !defined(PS2HOST_FIRST_START)
     // The port plays parts of another game: its disc is needed as well.
     if (ChooseDisc("disc2", PS2HOST_SECOND_NAME, PS2HOST_SECOND_EXECUTABLE,
-                   {here, std::filesystem::path(disc).parent_path()}).empty()) return {};
+                   {here, program, std::filesystem::path(disc).parent_path()}).empty()) return {};
 #endif
     // No terminal to read: what the run says goes to a log beside it. Opened
     // once, shared (fopen's would lock the file to one stream), and given to
