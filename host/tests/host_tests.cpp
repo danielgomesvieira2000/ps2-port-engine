@@ -2309,6 +2309,12 @@ void OverlaysRunWhatIsLoaded() {
         refused = true;
     }
     Check(refused, "overlays: code neither overlay's is not run as either");
+    ps2host::OverlaysThere({"b"});
+    ps2host::Dispatch(c, 0x00500000u);
+    Check(g_overlay_ran == 2, "overlays: no code in memory, the one that is said to be there runs");
+    ps2host::OverlaysThere({"a"});
+    ps2host::Dispatch(c, 0x00500000u);
+    Check(g_overlay_ran == 1, "overlays: another said to be there: its function runs");
     ps2host::RegisterOverlays(nullptr, 0);
 }
 

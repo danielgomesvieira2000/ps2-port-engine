@@ -430,20 +430,23 @@ std::size_t g_overlay_count = 0;
 // address is in an overlay and one is: its first bytes there are the original's.
 // OverrideInOverlay's: (overlay name, address) -> the host's function.
 std::map<std::pair<std::string, u32>, FunctionEntry> g_overlay_overrides;
+bool g_code_away = false;                       // OverlaysThere: a port says which are there,
+std::vector<bool> g_there;                      // by g_overlays' order
 
 const FunctionEntry* FindInOverlay(u32 address, bool* in_overlay) {
     for (std::size_t i = 0; i < g_overlay_count; ++i) {
         const OverlayEntry& o = g_overlays[i];
         if (address < o.start || address >= o.end) continue;
         *in_overlay = true;
+        if (g_code_away && !(i < g_there.size() && g_there[i])) continue;
         const FunctionEntry* end = o.table + o.count;
         const FunctionEntry* at = std::lower_bound(
             o.table, end, address, [](const FunctionEntry& e, u32 a) { return e.address < a; });
         if (at == end || at->address != address) continue;
         const u32* check = o.checks + 4 * (at - o.table);
         const u32 length = at->size && at->size < 16 ? at->size : 16;
-        const u8* here = GuestMemory().Translate(address, length);
-        if (here && std::memcmp(here, check, length) == 0) {
+        const u8* here = g_code_away ? nullptr : GuestMemory().Translate(address, length);
+        if (g_code_away || (here && std::memcmp(here, check, length) == 0)) {
             if (!g_overlay_overrides.empty()) {
                 const auto mine = g_overlay_overrides.find({o.name, address});
                 if (mine != g_overlay_overrides.end()) return &mine->second;
@@ -523,6 +526,7 @@ namespace {
 // position-independent (their branches are relative and their calls absolute, so
 // they reach the same targets), so the translation behaves the same there.
 const FunctionEntry* FindCopy(u32 address) {
+    if (g_code_away) return nullptr;
     static std::unordered_map<u32, const FunctionEntry*> copies;
     auto known = copies.find(address);
     if (known != copies.end()) return known->second;
@@ -555,6 +559,7 @@ u32 FindSource(u32 address) {
     // So is code in an overlay's range: port.py translates it from the overlay.
     for (std::size_t i = 0; i < g_overlay_count; ++i)
         if (address >= g_overlays[i].start && address < g_overlays[i].end) return address;
+    if (g_code_away) return 0;
     constexpr u32 kPattern = 32;
     Memory& memory = GuestMemory();
     const u8* here = memory.Translate(address, kPattern);
@@ -580,6 +585,7 @@ void RegisterFunctions(const FunctionEntry* table, std::size_t count) {
 void RegisterOverlays(const OverlayEntry* overlays, std::size_t count) {
     g_overlays = overlays;
     g_overlay_count = count;
+    g_code_away = false;
     CodeChanged();
 }
 
@@ -593,6 +599,14 @@ void CodeChanged() {
     if (!g_overlay_count) return;           // the executable's code never moves
     for (CachedCall& line : g_call_cache) line = CachedCall{};
     EmptyCells(true);
+}
+
+void OverlaysThere(const std::vector<std::string>& names) {
+    g_code_away = true;
+    g_there.assign(g_overlay_count, false);
+    for (std::size_t i = 0; i < g_overlay_count; ++i)
+        g_there[i] = std::find(names.begin(), names.end(), g_overlays[i].name) != names.end();
+    CodeChanged();
 }
 
 void Override(u32 address, GuestFunction function, const char* name) {

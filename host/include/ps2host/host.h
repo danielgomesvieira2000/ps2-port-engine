@@ -63,6 +63,10 @@ bool HasOverlay(const char* name);
    call into an overlay finds the one now loaded. */
 void CodeChanged();
 
+/* A port that does not leave the programs' machine code in memory says itself which overlays are there, by their names: from then on their bytes
+   are not looked at, and a call to an address that has no function is no longer compared with the executable's code. */
+void OverlaysThere(const std::vector<std::string>& names);
+
 /* Runs `work` once a run's settings are loaded (pc_settings.ini beside the
    memory card, --setting), before the game starts: for overrides that a
    setting decides. A port's other overrides are registered before that. */
