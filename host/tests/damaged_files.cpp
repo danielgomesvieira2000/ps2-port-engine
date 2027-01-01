@@ -315,7 +315,12 @@ void SettingsAreWholeOrAsBefore() {
     fs::remove(copy);
     fs::rename(file, copy);
     ps2host::LoadSettings(file.string());
-    Check(!ps2host::SettingsWereNew() && ps2host::Setting("fullscreen") == "on" && ps2host::Setting("resolution") == "2",
+#ifdef __ANDROID__
+    const bool first = false;                                       // (there a first start is one until the app ends, and the settings above were new)
+#else
+    const bool first = ps2host::SettingsWereNew();
+#endif
+    Check(!first && ps2host::Setting("fullscreen") == "on" && ps2host::Setting("resolution") == "2",
           "settings gone, their copy there: the copy is used, and it is no first start");
     ps2host::SetSetting("volume", "7");
     ps2host::SetSetting("volume", "8");
